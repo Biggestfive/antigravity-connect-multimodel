@@ -9,6 +9,7 @@
 //   deepseek_manage_models— list/set enabled models for any connector route (yml enabledModelIds or channels.json defaultModels)
 //   deepseek_accounts     — cross-channel account status, official API key setup, QwenWork PAT login, login guidance
 //   multimodel_jobs       — live progress monitor & cancel for running worker jobs
+//   multimodel_orchestration — planner/executor/reviewer role bindings + built-in presets (auto by default)
 //   neon_dsh_panel        — opens the interactive panel (MCP Apps; side panel + full page)
 //   neon_dsh_state        — app-only tool to persist panel prefs & recent dispatch history in PLUGIN_DATA
 // Protocol: JSON-RPC 2.0, newline-delimited (MCP stdio), protocolVersion 2025-06-18.
@@ -441,6 +442,320 @@ function ensureDataDir() {
   try { fs.mkdirSync(DATA_DIR, { recursive: true }) } catch {}
 }
 
+// ---------- orchestration (planner / executor / reviewer) ----------
+// Three-stage model: the main model plans, a worker model executes, a reviewer audits.
+// A role spec of `null` means "let the main model pick the channel/model for that stage".
+const ORCHESTRATION_ROLE_NAMES = ['planner', 'executor', 'reviewer']
+const ORCHESTRATION_ROLE_LABELS = {
+  planner: '规划 planner',
+  executor: '编码执行 executor',
+  reviewer: '审核复核 reviewer',
+}
+const ORCHESTRATION_MODES = ['auto', 'preset', 'custom']
+
+const ORCHESTRATION_PRESETS = [
+  {
+    id: 'auto',
+    name: '大模型自主架构',
+    description:
+      '不固定绑定任何模型：主模型按任务类型、能力边界矩阵与实时额度，为规划/执行/审核三个阶段动态指派通道与模型。',
+    badge: '智能',
+    mode: 'auto',
+    // 仅作参考分工；auto 模式不会把它们写进 roles。
+    roles: { planner: null, executor: null, reviewer: null },
+  },
+  {
+    id: 'flagship-balanced',
+    name: '旗舰均衡',
+    description:
+      '规划用 Step-5（视觉多模态 + 复杂架构），执行用 deepseek-flash（x0.1 高性价比长程 Agent），审核用 GLM-5.4 max 严格复核。',
+    badge: '推荐',
+    mode: 'preset',
+    roles: {
+      planner: { route: 'workbuddy', model: 'step-5', thinkingEffort: 'high' },
+      executor: { route: 'qwenwork', model: 'deepseek-flash', thinkingEffort: 'high' },
+      reviewer: { route: 'workbuddy', model: 'glm-5.4', thinkingEffort: 'max' },
+    },
+  },
+  {
+    id: 'fast-frugal',
+    name: '极速省积分',
+    description:
+      '全程走低倍率 Flash 档：规划与审核用 qwenwork/deepseek-flash，执行用 trae/deepseek-v4.1-flash（x0.06，350k）。',
+    badge: '省积分',
+    mode: 'preset',
+    roles: {
+      planner: { route: 'qwenwork', model: 'deepseek-flash', thinkingEffort: 'high' },
+      executor: { route: 'trae', model: 'deepseek-v4.1-flash', thinkingEffort: 'high' },
+      reviewer: { route: 'qwenwork', model: 'deepseek-flash', thinkingEffort: 'high' },
+    },
+  },
+  {
+    id: 'fullstack-ui',
+    name: '全栈前端',
+    description:
+      '规划交给 MiniMax-M4 把握 UI 审美与多文件前端落地，执行用 deepseek-flash 写后端/终端，审核用 GLM-5.4 max 把关。',
+    badge: '前端',
+    mode: 'preset',
+    roles: {
+      planner: { route: 'workbuddy', model: 'minimax-m4', thinkingEffort: 'high' },
+      executor: { route: 'qwenwork', model: 'deepseek-flash', thinkingEffort: 'high' },
+      reviewer: { route: 'workbuddy', model: 'glm-5.4', thinkingEffort: 'max' },
+    },
+  },
+  {
+    id: 'zero-cost',
+    name: '零积分免费',
+    description:
+      '三个阶段全部落在 0 积分通道：规划 qwenwork/flash，执行 workbuddy/hy4flash-free，审核 qwenwork/flash xhigh。适合补单测、小改与试错。',
+    badge: '0 积分',
+    mode: 'preset',
+    roles: {
+      planner: { route: 'qwenwork', model: 'flash', thinkingEffort: 'high' },
+      executor: { route: 'workbuddy', model: 'hy4flash-free', thinkingEffort: 'high' },
+      reviewer: { route: 'qwenwork', model: 'flash', thinkingEffort: 'xhigh' },
+    },
+  },
+]
+
+function defaultOrchestration() {
+  return {
+    mode: 'auto',
+    presetId: 'auto',
+    roles: { planner: null, executor: null, reviewer: null },
+    updatedAt: null,
+  }
+}
+
+function findOrchestrationPreset(id) {
+  if (!id) return null
+  const key = String(id).trim().toLowerCase()
+  return ORCHESTRATION_PRESETS.find((p) => p.id === key) || null
+}
+
+// Stored role spec -> canonical shape, or null when unbound / unusable.
+function normalizeOrchestrationRole(spec) {
+  if (!spec || typeof spec !== 'object' || Array.isArray(spec)) return null
+  const route = typeof spec.route === 'string' ? spec.route.trim().toLowerCase() : ''
+  const model = typeof spec.model === 'string' ? spec.model.trim() : ''
+  if (!route || !model) return null
+  const out = { route, model }
+  if (typeof spec.thinkingEffort === 'string' && spec.thinkingEffort.trim()) {
+    out.thinkingEffort = spec.thinkingEffort.trim().toLowerCase()
+  }
+  if (spec.contextWindow !== undefined && spec.contextWindow !== null && spec.contextWindow !== '') {
+    const cw = Number(spec.contextWindow)
+    if (Number.isFinite(cw) && cw > 0) out.contextWindow = Math.round(cw)
+  }
+  return out
+}
+
+// Whatever is on disk must never break the panel: an unusable record degrades to auto.
+function normalizeStoredOrchestration(raw) {
+  const base = defaultOrchestration()
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return base
+  const mode = ORCHESTRATION_MODES.includes(String(raw.mode || '')) ? String(raw.mode) : 'auto'
+  const roles = {}
+  for (const role of ORCHESTRATION_ROLE_NAMES) {
+    const spec = raw.roles && typeof raw.roles === 'object' && !Array.isArray(raw.roles) ? raw.roles[role] : null
+    roles[role] = normalizeOrchestrationRole(spec)
+  }
+  const updatedAt = typeof raw.updatedAt === 'string' && raw.updatedAt ? raw.updatedAt : null
+  if (mode === 'auto') {
+    return { mode: 'auto', presetId: 'auto', roles: { planner: null, executor: null, reviewer: null }, updatedAt }
+  }
+  const preset = findOrchestrationPreset(raw.presetId)
+  return { mode, presetId: mode === 'preset' && preset ? preset.id : null, roles, updatedAt }
+}
+
+// null/undefined = legal ("let the main model decide"); otherwise the route must exist and the
+// model must already be enabled for it — the same "only enabled models can be dispatched" rule
+// as validateWorkerInput(), so a saved role binding is always dispatchable.
+function validateRoleSpec(roleName, spec) {
+  const role = ORCHESTRATION_ROLE_NAMES.includes(roleName) ? roleName : String(roleName || 'role')
+  const label = ORCHESTRATION_ROLE_LABELS[role] || role
+  if (spec === null || spec === undefined) return null
+  if (typeof spec !== 'object' || Array.isArray(spec)) {
+    return `${label}：角色设定必须是 { route, model, thinkingEffort?, contextWindow? } 对象或 null`
+  }
+  const route = typeof spec.route === 'string' ? spec.route.trim().toLowerCase() : ''
+  const model = typeof spec.model === 'string' ? spec.model.trim() : ''
+  if (!route) return `${label}：缺少 route`
+  if (!model) return `${label}：缺少 model`
+  if (route === 'auto') return `${label}：route 不能是 'auto'；该阶段交给大模型自主选择时请传 null`
+  let routes = []
+  try { routes = listRoutes() } catch { routes = [] }
+  const target = routes.find((r) => r && String(r.route || '').toLowerCase() === route)
+  if (!target) return `${label}：通道 '${route}' 不存在或当前不可用`
+  if (Array.isArray(target.models)) {
+    // A metadata-degraded route cannot answer "was this model enabled?", so leave it to the worker.
+    const canJudge = target.models.length > 0 || !target.metadataDegraded
+    const known = target.models.some((m) => m && m.id === model)
+    if (canJudge && !known) {
+      return `${label}：模型 '${model}' 未在通道 '${route}' 中启用，请先在「账号与模型」中启用后再编排。`
+    }
+  }
+  if (spec.thinkingEffort !== undefined && spec.thinkingEffort !== null && spec.thinkingEffort !== '') {
+    if (typeof spec.thinkingEffort !== 'string') return `${label}：thinkingEffort 必须是字符串`
+    const effort = spec.thinkingEffort.trim().toLowerCase()
+    if (effort && !THINKING_EFFORT_ORDER.includes(effort)) {
+      return `${label}：thinkingEffort '${spec.thinkingEffort}' 不受支持（可用：${THINKING_EFFORT_ORDER.join(' / ')}）`
+    }
+  }
+  if (spec.contextWindow !== undefined && spec.contextWindow !== null && spec.contextWindow !== '') {
+    const cw = Number(spec.contextWindow)
+    if (!Number.isFinite(cw) || cw <= 0) return `${label}：contextWindow 必须是正整数（tokens）`
+    if (target.supportsContextOverride === false) return `${label}：通道 '${route}' 不支持自定义上下文窗口`
+  }
+  return null
+}
+
+// Public read model for tools/panel: adds preset name & binding count on top of the stored record.
+function getOrchestrationState() {
+  let stored = null
+  try { stored = readPanelState().orchestration } catch {}
+  const orchestration = normalizeStoredOrchestration(stored)
+  const preset = findOrchestrationPreset(orchestration.presetId)
+  const boundRoleCount = ORCHESTRATION_ROLE_NAMES.filter((r) => !!orchestration.roles[r]).length
+  return {
+    mode: orchestration.mode,
+    presetId: orchestration.presetId,
+    presetName: preset ? preset.name : null,
+    roles: orchestration.roles,
+    boundRoleCount,
+    autoByModel: orchestration.mode === 'auto',
+    updatedAt: orchestration.updatedAt,
+  }
+}
+
+// Persist a new orchestration record. `presetId` applies that preset's roles, `mode: 'auto'`
+// clears every binding, explicit planner/executor/reviewer entries (null allowed) override.
+function updateOrchestrationState(patch) {
+  const input = patch && typeof patch === 'object' && !Array.isArray(patch) ? patch : {}
+  const warnings = []
+  const current = getOrchestrationState()
+  let mode = current.mode
+  let presetId = current.presetId
+  let roles = { ...current.roles }
+  let appliedPreset = null
+
+  const wantsMode = input.mode !== undefined && input.mode !== null && input.mode !== ''
+  let requestedMode = null
+  if (wantsMode) {
+    requestedMode = String(input.mode).trim().toLowerCase()
+    if (!ORCHESTRATION_MODES.includes(requestedMode)) {
+      throw new Error(`未知编排模式 '${input.mode}'（可用：${ORCHESTRATION_MODES.join(' / ')}）`)
+    }
+  }
+
+  if (input.presetId !== undefined && input.presetId !== null && input.presetId !== '') {
+    const preset = findOrchestrationPreset(input.presetId)
+    if (!preset) {
+      throw new Error(
+        `未知编排预设 '${input.presetId}'（可用：${ORCHESTRATION_PRESETS.map((p) => p.id).join('、')}）`,
+      )
+    }
+    appliedPreset = preset
+    mode = preset.mode === 'auto' ? 'auto' : 'preset'
+    presetId = preset.mode === 'auto' ? 'auto' : preset.id
+    roles = {}
+    for (const role of ORCHESTRATION_ROLE_NAMES) {
+      roles[role] = normalizeOrchestrationRole(preset.roles ? preset.roles[role] : null)
+      // A preset may reference a model the user has meanwhile disabled: keep the preset but warn,
+      // so the panel can show "先启用该模型" instead of failing the whole switch.
+      const err = validateRoleSpec(role, roles[role])
+      if (err) warnings.push(`${err}（预设 ${preset.id} 已保存；派单前请先启用该模型或换用其它预设）`)
+    }
+  }
+
+  if (requestedMode === 'auto') {
+    mode = 'auto'
+    presetId = 'auto'
+    roles = { planner: null, executor: null, reviewer: null }
+  } else if (requestedMode === 'preset') {
+    if (!appliedPreset) {
+      const preset = findOrchestrationPreset(presetId)
+      if (!preset || preset.mode === 'auto') {
+        const ids = ORCHESTRATION_PRESETS.filter((p) => p.mode !== 'auto').map((p) => p.id).join('、')
+        throw new Error(`preset 模式需要指定 presetId（可用：${ids}）`)
+      }
+      appliedPreset = preset
+      presetId = preset.id
+      roles = {}
+      for (const role of ORCHESTRATION_ROLE_NAMES) {
+        roles[role] = normalizeOrchestrationRole(preset.roles ? preset.roles[role] : null)
+        const err = validateRoleSpec(role, roles[role])
+        if (err) warnings.push(`${err}（预设 ${preset.id} 已保存；派单前请先启用该模型或换用其它预设）`)
+      }
+    }
+    mode = 'preset'
+  } else if (requestedMode === 'custom') {
+    mode = 'custom'
+    presetId = null
+  }
+
+  // Explicit role bindings: accept them from `roles: {...}` and/or top-level planner/executor/reviewer.
+  const rolePatch = {}
+  if (input.roles && typeof input.roles === 'object' && !Array.isArray(input.roles)) {
+    for (const role of ORCHESTRATION_ROLE_NAMES) {
+      if (Object.prototype.hasOwnProperty.call(input.roles, role)) rolePatch[role] = input.roles[role]
+    }
+  }
+  for (const role of ORCHESTRATION_ROLE_NAMES) {
+    if (Object.prototype.hasOwnProperty.call(input, role)) rolePatch[role] = input[role]
+  }
+  const patchedRoles = Object.keys(rolePatch)
+  if (patchedRoles.length) {
+    const errors = []
+    const nextRoles = { ...roles }
+    for (const role of patchedRoles) {
+      const err = validateRoleSpec(role, rolePatch[role])
+      if (err) errors.push(err)
+      else nextRoles[role] = normalizeOrchestrationRole(rolePatch[role])
+    }
+    if (errors.length) throw new Error(errors.join('；'))
+    const anyBound = ORCHESTRATION_ROLE_NAMES.some((r) => !!nextRoles[r])
+    if (mode === 'auto' && anyBound) {
+      if (requestedMode === 'auto') {
+        throw new Error('mode=auto 与固定角色设定冲突：auto 由大模型自主编排，请改用 mode=custom 或省略 mode')
+      }
+      mode = 'custom'
+      presetId = null
+    } else if (mode !== 'auto' && appliedPreset && requestedMode !== 'preset') {
+      // 预设被手工改过就不再等于预设本身，按自定义绑定记账，免得面板把差异显示成预设。
+      mode = 'custom'
+      presetId = null
+    }
+    roles = nextRoles
+  }
+
+  const allUnbound = ORCHESTRATION_ROLE_NAMES.every((r) => !roles[r])
+  if (allUnbound && mode !== 'auto') {
+    mode = 'auto'
+    presetId = 'auto'
+    roles = { planner: null, executor: null, reviewer: null }
+  }
+  if (mode === 'preset' && !findOrchestrationPreset(presetId)) {
+    mode = allUnbound ? 'auto' : 'custom'
+    presetId = mode === 'auto' ? 'auto' : null
+  }
+
+  const saved = {
+    mode,
+    presetId: mode === 'auto' ? 'auto' : (mode === 'preset' ? presetId : null),
+    roles: {
+      planner: roles.planner || null,
+      executor: roles.executor || null,
+      reviewer: roles.reviewer || null,
+    },
+    updatedAt: new Date().toISOString(),
+  }
+  const state = readPanelState()
+  state.orchestration = saved
+  writePanelState(state)
+  return { ok: true, orchestration: getOrchestrationState(), warnings }
+}
+
 function readPanelState() {
   try {
     if (fs.existsSync(STATE_FILE)) {
@@ -448,10 +763,11 @@ function readPanelState() {
       return {
         prefs: parsed && typeof parsed.prefs === 'object' && parsed.prefs ? parsed.prefs : {},
         history: Array.isArray(parsed && parsed.history) ? parsed.history.slice(0, MAX_HISTORY) : [],
+        orchestration: normalizeStoredOrchestration(parsed && parsed.orchestration),
       }
     }
   } catch {}
-  return { prefs: {}, history: [] }
+  return { prefs: {}, history: [], orchestration: defaultOrchestration() }
 }
 
 function writePanelState(state) {
@@ -459,6 +775,7 @@ function writePanelState(state) {
   const safe = {
     prefs: state && typeof state.prefs === 'object' && state.prefs ? state.prefs : {},
     history: Array.isArray(state && state.history) ? state.history.slice(0, MAX_HISTORY) : [],
+    orchestration: normalizeStoredOrchestration(state && state.orchestration),
   }
   const tmp = STATE_FILE + `.tmp-${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`
   fs.writeFileSync(tmp, JSON.stringify(safe, null, 2), 'utf8')
@@ -3776,6 +4093,28 @@ const APP_ONLY_META = {
   ui: { visibility: ['app'] },
 }
 
+// Shared JSON schema for one orchestration stage (planner / executor / reviewer).
+// `null` is the legal "let the main model decide" value, so the schema accepts an object or null.
+function orchestrationRoleSchema(label) {
+  return {
+    description: `${label} 阶段默认使用的通道与模型；传 null 表示该阶段交由大模型自动选择。`,
+    anyOf: [
+      {
+        type: 'object',
+        properties: {
+          route: { type: 'string', description: '通道 route id，必须是已启用且存在的通道。' },
+          model: { type: 'string', description: '模型 id，必须在「账号与模型」中已启用。' },
+          thinkingEffort: { type: 'string', description: '思考强度：minimal / low / medium / high / xhigh / max。' },
+          contextWindow: { type: 'integer', description: '上下文窗口（tokens），仅对支持覆盖的通道生效。' },
+        },
+        required: ['route', 'model'],
+        additionalProperties: false,
+      },
+      { type: 'null' },
+    ],
+  }
+}
+
 const TOOLS = [
   {
     name: 'multimodel_panel',
@@ -3794,6 +4133,35 @@ const TOOLS = [
       additionalProperties: true,
     },
     _meta: UI_META,
+  },
+  {
+    name: 'multimodel_orchestration',
+    description:
+      '读取或设定【规划架构 planner / 编码执行 executor / 审核复核 reviewer】三个阶段的默认模型、思考强度与上下文窗口，或切换内置预设（flagship-balanced / fast-frugal / fullstack-ui / zero-cost），或设为 auto 交由大模型自主编排。设定会持久化到插件数据；deepseek_code / deepseek_parallel 不会自动套用，需由主模型按这里的设定显式传 route/model。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['get', 'set', 'apply_preset', 'reset_auto'],
+          description: 'get：读取当前编排；set：写入角色绑定或模式；apply_preset：套用 presetId 预设；reset_auto：清空固定绑定交给大模型自主编排。',
+        },
+        mode: {
+          type: 'string',
+          enum: ['auto', 'preset', 'custom'],
+          description: 'auto = 大模型自主编排（清空固定绑定）；preset = 使用 presetId 预设；custom = 使用显式角色绑定。',
+        },
+        presetId: {
+          type: 'string',
+          description: `内置预设 id：${ORCHESTRATION_PRESETS.map((p) => p.id).join(' / ')}。`,
+        },
+        planner: orchestrationRoleSchema('规划架构 planner'),
+        executor: orchestrationRoleSchema('编码执行 executor'),
+        reviewer: orchestrationRoleSchema('审核复核 reviewer'),
+      },
+      required: ['action'],
+      additionalProperties: false,
+    },
   },
   {
     name: 'deepseek_models',
@@ -4003,7 +4371,7 @@ const TOOLS = [
   {
     name: 'neon_dsh_state',
     description:
-      'App-only tool to read/write panel preferences and dispatch history. Also acts as the app-visible fallback for model-catalog management (manageModelsList / manageModelsSet) when the host has not enabled the regular deepseek_manage_models tool, and for connector checks/updates and route sync (connectorsCheck / connectorsUpdate / syncRoutes) when the host has not enabled deepseek_connectors / deepseek_sync_routes. Third-party OpenAI/Anthropic/Gemini-compatible endpoints are managed here too: customProviderList / customProviderScan (auto-discover models from /models) / customProviderSave (persist channel + enabled models + context/effort, regenerate routes/<route>.yml) / customProviderDelete. API keys are stored in <DSH_HOME>/.env and only ever returned masked.',
+      'App-only tool to read/write panel preferences and dispatch history. Also acts as the app-visible fallback for model-catalog management (manageModelsList / manageModelsSet) when the host has not enabled the regular deepseek_manage_models tool, and for connector checks/updates and route sync (connectorsCheck / connectorsUpdate / syncRoutes) when the host has not enabled deepseek_connectors / deepseek_sync_routes. Third-party OpenAI/Anthropic/Gemini-compatible endpoints are managed here too: customProviderList / customProviderScan (auto-discover models from /models) / customProviderSave (persist channel + enabled models + context/effort, regenerate routes/<route>.yml) / customProviderDelete. The planner/executor/reviewer orchestration record is read/written here as well (getOrchestration / saveOrchestration) so the app-only panel can manage presets. API keys are stored in <DSH_HOME>/.env and only ever returned masked.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -4013,9 +4381,20 @@ const TOOLS = [
             'get', 'savePrefs', 'clearHistory', 'manageModelsList', 'manageModelsSet',
             'connectorsCheck', 'connectorsUpdate', 'syncRoutes',
             'customProviderList', 'customProviderScan', 'customProviderSave', 'customProviderDelete',
+            'getOrchestration', 'saveOrchestration',
           ],
         },
         prefs: { type: 'object' },
+        orchestration: {
+          type: 'object',
+          description: 'Used by saveOrchestration: { mode?, presetId?, roles?: { planner?, executor?, reviewer? } } — 侧边栏面板读写规划/执行/审核三角色编排。',
+          properties: {
+            mode: { type: 'string', enum: ['auto', 'preset', 'custom'] },
+            presetId: { type: 'string' },
+            roles: { type: 'object' },
+          },
+          additionalProperties: true,
+        },
         route: {
           type: 'string',
           description: 'Target route id (used by manageModelsList / manageModelsSet and by the customProvider* actions: lowercase [a-z0-9][a-z0-9_-]*, never a built-in route name).',
@@ -4093,8 +4472,59 @@ async function callTool(name, args) {
         history: saved.history,
         jobs: jobsSnapshot(),
         runtime: describeRuntime(),
+        orchestration: getOrchestrationState(),
+        orchestrationPresets: ORCHESTRATION_PRESETS,
       },
       isError: false,
+    }
+  }
+  if (name === 'multimodel_orchestration') {
+    const action = String(args.action || 'get').trim().toLowerCase()
+    try {
+      if (action === 'get') {
+        const res = {
+          ok: true,
+          action,
+          orchestration: getOrchestrationState(),
+          orchestrationPresets: ORCHESTRATION_PRESETS,
+        }
+        return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }], structuredContent: res, isError: false }
+      }
+      let patch = null
+      if (action === 'reset_auto') {
+        // Hand every stage back to the main model; any role bindings sent alongside are ignored.
+        patch = { mode: 'auto' }
+      } else if (action === 'apply_preset') {
+        if (!args.presetId) {
+          return { content: [{ type: 'text', text: 'apply_preset 需要 presetId' }], isError: true }
+        }
+        patch = { presetId: args.presetId }
+        if (args.mode !== undefined && args.mode !== null && args.mode !== '') patch.mode = args.mode
+      } else if (action === 'set') {
+        patch = {}
+        if (args.mode !== undefined && args.mode !== null && args.mode !== '') patch.mode = args.mode
+        if (args.presetId !== undefined && args.presetId !== null && args.presetId !== '') patch.presetId = args.presetId
+        const roles = {}
+        for (const role of ORCHESTRATION_ROLE_NAMES) {
+          if (args[role] !== undefined) roles[role] = args[role]
+        }
+        if (Object.keys(roles).length) patch.roles = roles
+        if (!Object.keys(patch).length) {
+          return {
+            content: [{ type: 'text', text: 'set 需要 mode / presetId / 至少一个 planner|executor|reviewer 角色设定' }],
+            isError: true,
+          }
+        }
+      } else {
+        return {
+          content: [{ type: 'text', text: `未知 action '${args.action}'（可用：get / set / apply_preset / reset_auto）` }],
+          isError: true,
+        }
+      }
+      const res = { action, ...updateOrchestrationState(patch) }
+      return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }], structuredContent: res, isError: false }
+    } catch (err) {
+      return { content: [{ type: 'text', text: String(err && err.message || err) }], isError: true }
     }
   }
   if (name === 'deepseek_models') {
@@ -4229,8 +4659,34 @@ async function callTool(name, args) {
         return { content: [{ type: 'text', text: String(err && err.message || err) }], isError: true }
       }
     }
+    // Orchestration record for the planner/executor/reviewer stages (app-only panel path).
+    if (action === 'getOrchestration') {
+      const res = {
+        ok: true,
+        action,
+        orchestration: getOrchestrationState(),
+        orchestrationPresets: ORCHESTRATION_PRESETS,
+      }
+      return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }], structuredContent: res, isError: false }
+    }
+    if (action === 'saveOrchestration') {
+      try {
+        const raw = args.orchestration && typeof args.orchestration === 'object' && !Array.isArray(args.orchestration)
+          ? args.orchestration
+          : {}
+        const res = { action, ...updateOrchestrationState(raw) }
+        return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }], structuredContent: res, isError: false }
+      } catch (err) {
+        return { content: [{ type: 'text', text: String(err && err.message || err) }], isError: true }
+      }
+    }
     const saved = readPanelState()
-    const withUsage = { ...saved, usageStats: buildUsageStats(saved.history) }
+    const withUsage = {
+      ...saved,
+      usageStats: buildUsageStats(saved.history),
+      orchestration: getOrchestrationState(),
+      orchestrationPresets: ORCHESTRATION_PRESETS,
+    }
     return {
       content: [{ type: 'text', text: JSON.stringify(withUsage) }],
       structuredContent: withUsage,

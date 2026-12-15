@@ -15,6 +15,7 @@ description: 多模型决策-执行编排。主模型规划/审计/验收，通�
 | `deepseek_code` | 单任务派单 | `workDir`, `task`, `route`, `model`, `thinkingEffort?`, `contextWindow?`, `sessionId?`, `timeoutMs?`, `async?`, `fallback?`, `autoFallback?`, `dryRun?` |
 | `deepseek_parallel` | 跨通道多模型并发（最多 8） | `defaultWorkDir`, `maxConcurrency?`(默认 4), `async?`, `tasks: [{id, role, route, model, allowPaths, task, thinkingEffort?, contextWindow?, fallback?, autoFallback?}]` |
 | `multimodel_jobs` | 异步任务进度、分段等待与取结果/中止 | `action: "list"|"status"|"result"|"wait"|"cancel"`, `jobId?`, `waitMs?`(默认 120000) |
+| `multimodel_orchestration` | 读/写【规划 planner / 执行 executor / 审核 reviewer】三角色默认模型与预设 | `action: "get"|"set"|"apply_preset"|"reset_auto"`, `mode?: "auto"|"preset"|"custom"`, `presetId?`(`auto`/`flagship-balanced`/`fast-frugal`/`fullstack-ui`/`zero-cost`), `planner?`/`executor?`/`reviewer?`: `{route, model, thinkingEffort?, contextWindow?} | null` |
 | `deepseek_quota` | 查多账号实时额度 | `force?`(默认 false，15s 缓存) |
 | `deepseek_accounts` | 查看全通道账号状态或配置登录 | `action: "list"|"add_apikey"|"qwenwork_pat"|"launch_login"` |
 | `deepseek_models` | 查全量通道与模型元数据 | `{}`（按需调用，勿每次都调） |
@@ -51,3 +52,4 @@ description: 多模型决策-执行编排。主模型规划/审计/验收，通�
 5. **异步防超时**：预计耗时 >2 分钟的大型重构或并发任务，派单传 `async: true` 立即取回 `jobId`，再用 `multimodel_jobs { action: "wait", jobId }` 分段等待（默认 120s），彻底绕开宿主单次 MCP 调用 3 分钟超时。
 6. **402/429 自动容错**：首轮 `toolCalls === 0` 遇 402 积分不足或 429 限流时，服务端按 `fallback`（或默认 `autoFallback: true` 自动匹配其他非官方通道）无缝切路重试，主模型无需重发任务单。
 7. **Session 续接边界**：**仅小修返工才续接 `sessionId`**；大文件分阶段生成（前阶段已产出数百/上千行代码）**不要盲目续接长 `sessionId`**，应新开轻量会话并只传关键接口/类名/选择器锚点，速度更快且更省积分。
+8. **角色编排设定**：用户在对话中指定规划/执行/审核模型或预设时，调 `multimodel_orchestration` 持久化（`set` / `apply_preset`，仅可选已启用模型）；若为 `auto`（或未指定），由主模型按上方能力边界矩阵自主架构分工，无需写入固定绑定。

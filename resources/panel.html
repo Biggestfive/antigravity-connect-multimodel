@@ -726,6 +726,150 @@ html[data-theme="dark"] .dot--live { animation-name: dot-pulse-dark; }
 .conn-row.is-missing .conn-name { color: var(--fg-muted); }
 
 /* ============================================================
+   §11  Tab 1 · 角色编排预设（规划 · 执行 · 审核）
+   ============================================================ */
+:root {
+  --role-plan:      #6d4aff;
+  --role-plan-weak: rgba(109, 74, 255, .12);
+  --role-plan-line: rgba(109, 74, 255, .34);
+  --role-exec:      #0b8a63;
+  --role-exec-weak: rgba(11, 138, 99, .12);
+  --role-exec-line: rgba(11, 138, 99, .34);
+  --role-rev:       #a86500;
+  --role-rev-weak:  rgba(217, 154, 28, .16);
+  --role-rev-line:  rgba(217, 154, 28, .42);
+}
+html[data-theme="dark"] {
+  --role-plan:      #a78bff;
+  --role-plan-weak: rgba(167, 139, 255, .16);
+  --role-plan-line: rgba(167, 139, 255, .40);
+  --role-exec:      #34d399;
+  --role-exec-weak: rgba(52, 211, 153, .14);
+  --role-exec-line: rgba(52, 211, 153, .36);
+  --role-rev:       #f5b83d;
+  --role-rev-weak:  rgba(245, 184, 61, .14);
+  --role-rev-line:  rgba(245, 184, 61, .36);
+}
+
+.orch-wrap { min-width: 0; margin-bottom: var(--gap); }
+.page--dispatch > .orch-wrap { grid-column: 1 / -1; }
+
+.orch {
+  min-width: 0; border: 1px solid var(--card-line); border-radius: var(--r-lg);
+  background: var(--surface-1); box-shadow: var(--shadow-card);
+}
+.orch-hd {
+  display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-3) var(--sp-4);
+  padding: var(--sp-4) var(--card-pad);
+}
+.orch-ico { flex: none; font-size: var(--text-lg); line-height: 1; }
+.orch-titles { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.orch-title { margin: 0; font: 600 var(--text-sm)/1.25 var(--font-sans); color: var(--fg); }
+.orch-sub { font-size: var(--text-xs); line-height: 1.2; color: var(--fg-subtle); white-space: nowrap; }
+.orch-mode {
+  display: inline-flex; align-items: center; gap: var(--sp-2); min-width: 0; max-width: 100%;
+  height: 22px; padding: 0 var(--sp-4); border: 1px solid var(--accent-line);
+  border-radius: var(--r-full); background: var(--accent-weak); color: var(--accent);
+  font: 600 var(--text-xs)/1 var(--font-sans);
+}
+.orch-mode > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.orch-bd {
+  display: flex; flex-direction: column; gap: var(--sp-6);
+  padding: var(--card-pad); border-top: 1px solid var(--line-subtle);
+}
+.orch-bd[hidden] { display: none; }
+.orch-sec { display: flex; flex-direction: column; gap: var(--sp-4); min-width: 0; }
+.orch-sec-hd { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--sp-2) var(--sp-4); min-width: 0; }
+.orch-sec-title { margin: 0; font: 600 var(--text-2xs)/1 var(--font-sans); letter-spacing: .06em; color: var(--fg-muted); }
+
+.orch-pills { display: flex; flex-wrap: wrap; gap: var(--sp-3); min-width: 0; }
+.orch-pill {
+  display: inline-flex; align-items: center; gap: var(--sp-2); min-width: 0; max-width: 100%;
+  min-height: 26px; padding: 3px var(--sp-5);
+  border: 1px solid var(--line); border-radius: var(--r-full);
+  background: var(--surface-0); color: var(--fg-muted);
+  font: 500 var(--text-xs)/1.3 var(--font-sans); text-align: left; cursor: pointer;
+  transition: background var(--dur-1) var(--ease), border-color var(--dur-1) var(--ease), color var(--dur-1) var(--ease);
+}
+.orch-pill:hover { background: var(--surface-2); border-color: var(--line-strong); color: var(--fg); }
+.orch-pill:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.orch-pill[aria-pressed="true"] {
+  background: var(--accent-weak); border-color: var(--accent-line); color: var(--accent); font-weight: 600;
+}
+.orch-pill-ico { flex: none; }
+.orch-pill-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.orch-roles {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: var(--gap); min-width: 0;
+}
+.orch-role {
+  position: relative; display: flex; flex-direction: column; gap: var(--sp-4); min-width: 0;
+  padding: var(--sp-5) var(--sp-5) var(--sp-5) var(--sp-6);
+  border: 1px solid var(--line); border-radius: var(--r-md); background: var(--surface-0);
+}
+.orch-role::before {
+  content: ""; position: absolute; left: 0; top: 8px; bottom: 8px; width: 3px;
+  border-radius: 0 3px 3px 0; background: var(--role-color, var(--fg-subtle));
+}
+.orch-role--planner  { --role-color: var(--role-plan); --role-weak: var(--role-plan-weak); --role-line: var(--role-plan-line); }
+.orch-role--executor { --role-color: var(--role-exec); --role-weak: var(--role-exec-weak); --role-line: var(--role-exec-line); }
+.orch-role--reviewer { --role-color: var(--role-rev);  --role-weak: var(--role-rev-weak);  --role-line: var(--role-rev-line); }
+.orch-role-hd { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-3); min-width: 0; }
+.orch-role-badge {
+  display: inline-flex; align-items: center; gap: 4px; height: 20px; padding: 0 var(--sp-4);
+  border: 1px solid var(--role-line); border-radius: var(--r-full);
+  background: var(--role-weak); color: var(--role-color);
+  font: 600 var(--text-xs)/1 var(--font-sans); white-space: nowrap;
+}
+.orch-role-ico { flex: none; }
+.orch-role-apply { margin-left: auto; }
+.orch-role-desc {
+  flex: 1 1 100%; margin: 0; font-size: var(--text-xs); line-height: var(--lh-base); color: var(--fg-subtle);
+}
+.orch-role-fields { display: flex; flex-direction: column; gap: var(--sp-4); min-width: 0; }
+.orch-role-fields[hidden] { display: none; }
+.orch-role-field { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.orch-role-k { font: 500 var(--text-2xs)/1.2 var(--font-sans); color: var(--fg-subtle); }
+.orch-role-hint { margin: 0; overflow-wrap: anywhere; word-break: break-word; }
+.select--sm { height: 26px; }
+.select--sm select { padding: 0 22px 0 var(--sp-4); font-size: var(--text-xs); }
+
+.orch-ft {
+  display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-3) var(--sp-4);
+  padding-top: var(--sp-4); border-top: 1px solid var(--line-subtle);
+}
+.orch-switch-label { font-size: var(--text-xs); color: var(--fg-muted); cursor: pointer; -webkit-user-select: none; user-select: none; }
+.orch-ft .hint { flex: 1 1 140px; min-width: 0; overflow-wrap: anywhere; }
+
+.orch-sum {
+  display: flex; flex-wrap: wrap; gap: var(--sp-3) var(--sp-6);
+  padding-top: var(--sp-4); border-top: 1px dashed var(--line-subtle);
+}
+.orch-sum .stat-v { min-width: 0; overflow-wrap: anywhere; }
+
+/* ============================================================
+   §12  侧边栏整体质感微调（Tab / 卡片 / 状态栏 / Toast / 窄屏）
+   ============================================================ */
+.col-main, .col-side { display: flex; flex-direction: column; gap: var(--gap); min-width: 0; }
+.pages, .page, .card { min-width: 0; }
+.app { max-width: 100%; }
+
+.tabbar { box-shadow: 0 1px 0 var(--line-subtle); }
+.tab { height: 28px; border-radius: var(--r-md); }
+.tab[aria-selected="true"]::after {
+  content: ""; position: absolute; left: var(--sp-5); right: var(--sp-5); bottom: 3px;
+  height: 2px; border-radius: var(--r-full); background: var(--accent);
+}
+
+.card-hd { gap: var(--sp-4); }
+.card-bd { gap: var(--sp-5); }
+.status-line { overflow-wrap: anywhere; word-break: break-word; }
+.toast { text-align: left; overflow-wrap: anywhere; word-break: break-word; }
+.hint { overflow-wrap: anywhere; }
+
+/* ============================================================
    §4.3  断点（320 基线 / 340 / 480 / 720 全页 / 960 两栏）
    ============================================================ */
 @media (max-width: 359px) {
@@ -757,6 +901,14 @@ html[data-theme="dark"] .dot--live { animation-name: dot-pulse-dark; }
   .card-hd .btn--xs { padding: 0 5px; }
   .model-row .mname { display: none; }
 }
+@media (max-width: 460px) {
+  .orch-hd { align-items: flex-start; }
+  .orch-mode { flex: 1 1 100%; }
+  .orch-ft .btn { flex: 1 1 auto; }
+  .orch-role-apply { margin-left: auto; }
+  .dispatch-footer { padding: var(--sp-3) var(--page-pad); }
+  .toast { bottom: calc(var(--btn-h) + var(--sp-9)); }
+}
 @media (min-width: 360px) {
   .pool-grid { grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); }
 }
@@ -775,6 +927,7 @@ html[data-theme="dark"] .dot--live { animation-name: dot-pulse-dark; }
 @media (min-width: 960px) {
   :root { --page-max: 1040px; }
   .page--dispatch { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, .85fr); gap: var(--sp-6); align-items: start; }
+  .page--dispatch > .orch-wrap { margin-bottom: 0; }
   .page--dispatch > .col-side { position: sticky; top: var(--sp-6); }
 }
 </style>
@@ -834,6 +987,48 @@ html[data-theme="dark"] .dot--live { animation-name: dot-pulse-dark; }
 
       <!-- ============ Tab 1 · 派单 ============ -->
       <section class="page page--dispatch" id="tab-dispatch" role="tabpanel" aria-labelledby="tabbtn-dispatch" data-tab="dispatch">
+        <div class="orch-wrap">
+          <section class="orch" id="orchCard" aria-label="角色编排预设">
+            <div class="orch-hd">
+              <span class="orch-ico" aria-hidden="true">🎭</span>
+              <div class="orch-titles">
+                <h2 class="orch-title">角色编排预设</h2>
+                <span class="orch-sub">规划 · 执行 · 审核</span>
+              </div>
+              <span class="orch-mode" id="orchModeChip" title="当前编排模式"><span id="orchModeText">🤖 大模型自主架构 (Auto)</span></span>
+              <span class="sp"></span>
+              <button class="btn btn--xs" type="button" id="orchExpandBtn" aria-expanded="false" aria-controls="orchBody">展开/配置</button>
+            </div>
+
+            <div class="orch-bd" id="orchBody" hidden>
+              <div class="orch-sec">
+                <div class="orch-sec-hd">
+                  <h3 class="orch-sec-title">预设</h3>
+                  <span class="hint">点击即切换并立即保存</span>
+                </div>
+                <div class="orch-pills" id="orchPresets" role="group" aria-label="编排预设"></div>
+                <p class="hint" id="orchPresetDesc"></p>
+              </div>
+
+              <div class="orch-sec">
+                <div class="orch-sec-hd">
+                  <h3 class="orch-sec-title">三角色分工</h3>
+                  <span class="hint">仅列出「账号与模型」中已启用的模型</span>
+                </div>
+                <div class="orch-roles" id="orchRoles"></div>
+              </div>
+
+              <div class="orch-ft">
+                <button class="switch" type="button" id="orchAttach" role="switch" aria-checked="false" aria-label="附带角色编排到对话"></button>
+                <span class="orch-switch-label" id="orchAttachLabel">附带角色编排到对话</span>
+                <span class="sp"></span>
+                <span class="hint" id="orchSaveStatus" role="status" aria-live="polite"></span>
+                <button class="btn btn--sm btn--primary" type="button" id="orchSaveBtn">保存编排设定</button>
+              </div>
+            </div>
+          </section>
+        </div>
+
         <div class="col-main">
 
           <div class="card">
@@ -1196,6 +1391,19 @@ html[data-theme="dark"] .dot--live { animation-name: dot-pulse-dark; }
     customProvidersLoaded: false,
     customCatalog: {},
     cp: { open: false, editing: '', api: 'openai-completions', models: [], selected: {}, settings: {}, rows: {}, busy: false },
+    orchestration: { mode: 'auto', presetId: 'auto', roles: { planner: null, executor: null, reviewer: null } },
+    orchPresets: [],
+    orchOpen: false,
+    orchAttach: false,
+    orchAttachTouched: false,
+    orchSaving: false,
+    orchQueued: false,
+    orchQueuedImmediate: false,
+    orchSaveTimer: null,
+    orchFocus: '',
+    orchNote: '',
+    orchFallbackSig: '',
+    orchFallbackList: [],
   };
 
   // ---------- JSON-RPC over postMessage ----------
@@ -1368,6 +1576,8 @@ html[data-theme="dark"] .dot--live { animation-name: dot-pulse-dark; }
         model: model,
         timeout: Math.max(1, Math.min(120, Number($('timeout').value) || 10)),
         modelOverrides: overrides,
+        orchAttach: !!state.orchAttach,
+        orchAttachTouched: !!state.orchAttachTouched,
       };
       state.prefs = prefs;
       callServerTool('neon_dsh_state', { action: 'savePrefs', prefs: prefs }, 10000).catch(function () {});
@@ -1380,13 +1590,23 @@ html[data-theme="dark"] .dot--live { animation-name: dot-pulse-dark; }
       state.prefs = saved.prefs;
       if (saved.prefs.workDir && !$('workdir').value && !state.prefill.workDir) $('workdir').value = saved.prefs.workDir;
       if (saved.prefs.timeout && $('timeout').value === '10') $('timeout').value = String(saved.prefs.timeout);
+      if (typeof saved.prefs.orchAttach === 'boolean') {
+        state.orchAttach = saved.prefs.orchAttach;
+        state.orchAttachTouched = typeof saved.prefs.orchAttachTouched === 'boolean'
+          ? saved.prefs.orchAttachTouched : true;
+      }
     }
     if (Array.isArray(saved.history)) {
       state.history = saved.history;
       renderHistory();
     }
     if (saved.usageStats) state.usageStats = saved.usageStats;
+    if (!state.orchSaving && !state.orchSaveTimer) {
+      var orchSaved = extractOrchPayload(saved);
+      if (orchSaved) applyOrchPayload(orchSaved);
+    }
     renderUsageTable();
+    renderOrchestration();
   }
 
   async function loadSavedState() {
@@ -1394,6 +1614,7 @@ html[data-theme="dark"] .dot--live { animation-name: dot-pulse-dark; }
       var sc = await callServerTool('neon_dsh_state', { action: 'get' }, 10000);
       if (sc) applySavedState(sc);
     } catch (e) {}
+    renderOrchestration();
   }
 
   // ---------- Tab 1: Dispatch ----------
@@ -1600,7 +1821,12 @@ html[data-theme="dark"] .dot--live { animation-name: dot-pulse-dark; }
     if (session) lines.push('- 续接 sessionId：' + session);
     if ($('noContract').checked) lines.push('- noContract: true');
     if ($('dryRun').checked) lines.push('- dryRun: true');
-    lines.push('- 超时：' + timeout + ' 分钟', '', '完成后请亲自 git diff 审计并运行测试验收。');
+    lines.push('- 超时：' + timeout + ' 分钟');
+    lines.push('', '完成后请亲自 git diff 审计并运行测试验收。');
+    if (shouldAttachOrchestration()) {
+      var orchLines = orchestrationPromptLines();
+      if (orchLines.length) { lines.push(''); lines.push(orchLines.join('\n')); }
+    }
     return lines.join('\n');
   }
 
@@ -1616,13 +1842,27 @@ html[data-theme="dark"] .dot--live { animation-name: dot-pulse-dark; }
         '<span class="stat"><span class="stat-k">上下文</span><span class="stat-v mono">' + esc(state.selectedCtx ? fmtTok(state.selectedCtx) : '默认') + '</span></span>' +
         '<span class="stat"><span class="stat-k">思考</span><span class="stat-v">' + esc(state.selectedEffort || '默认') + '</span></span>' +
         '</div>' +
+        '<div class="orch-sum">' +
+          '<span class="stat"><span class="stat-k">编排</span><span class="stat-v">' + esc(orchModeLabel(orchMode())) + '</span></span>' +
+          ORCH_ROLE_KEYS.map(function (k) {
+            var role = state.orchestration.roles[k];
+            return '<span class="stat"><span class="stat-k">' + esc(orchRoleDef(k).label) + '</span>' +
+              '<span class="stat-v mono">' + esc(orchRoleSpecified(role) ? (role.route + ' / ' + role.model) : '自动') + '</span></span>';
+          }).join('') +
+        '</div>' +
         '<p class="hint">工作目录：' + esc($('workdir').value.trim() || '未填写') + '</p>';
     }
   }
 
-  async function sendMessage() {
+  async function sendToConversation() {
     if (!state.hostCapabilities.message) { showToast('当前全局视图不支持发送到对话', 'warn'); return; }
-    var params = { role: 'user', content: { type: 'text', text: buildPrompt() } };
+    var text = buildPrompt();
+    if (shouldAttachOrchestration()) {
+      var orchLines = orchestrationPromptLines();
+      var block = orchLines.join('\n');
+      if (block && text.indexOf(block) < 0) text = text.replace(/\s+$/, '') + '\n\n' + block;
+    }
+    var params = { role: 'user', content: { type: 'text', text: text } };
     if ($('newConv').checked) params._meta = { 'com.google.antigravity/message': { target: 'new' } };
     try {
       await rpcRequest('ui/message', params, 20000);
@@ -1631,6 +1871,7 @@ html[data-theme="dark"] .dot--live { animation-name: dot-pulse-dark; }
       showToast('发送失败：' + err.message, 'err');
     }
   }
+  async function sendMessage() { return sendToConversation(); }
 
   async function runHere() {
     if (state.running) return;
@@ -3382,6 +3623,7 @@ html[data-theme="dark"] .dot--live { animation-name: dot-pulse-dark; }
     state.routes = routes || [];
     renderRoutePills();
     if (state.activeTab === 'manage') renderMgrRoutePills();
+    renderOrchestration();
   }
 
   function applyPrefill(args) {
@@ -3402,6 +3644,15 @@ html[data-theme="dark"] .dot--live { animation-name: dot-pulse-dark; }
     if (!sc) return;
     if (sc.prefs || sc.history || sc.usageStats) applySavedState(sc);
     if (Array.isArray(sc.routes) && sc.routes.length) setRoutes(sc.routes);
+    if (Array.isArray(sc.orchestrationPresets)) {
+      state.orchPresets = sc.orchestrationPresets.map(normOrchPreset).filter(Boolean);
+      state.orchFallbackSig = '';
+    }
+    if (sc.orchestration && !state.orchSaving && !state.orchSaveTimer) {
+      applyOrchPayload({ orchestration: sc.orchestration });
+    } else if (Array.isArray(sc.orchestrationPresets)) {
+      renderOrchestration();
+    }
     if (sc.prefill) applyPrefill(sc.prefill);
     if (sc.workbuddy) renderQuota(sc);
   }
@@ -3435,6 +3686,700 @@ html[data-theme="dark"] .dot--live { animation-name: dot-pulse-dark; }
     }
   }
 
+  // ---------- Tab 1: 角色编排预设（规划 planner / 执行 executor / 审核 reviewer） ----------
+  // 服务端契约：orchestration = { mode, presetId, roles: { planner|executor|reviewer:
+  // { route, model, thinkingEffort?, contextWindow? } | null } }；角色为 null = 该阶段交给大模型自主选择。
+  var ORCH_ROLE_DEFS = [
+    { key: 'planner',  label: '规划架构', icon: '🧭', desc: '拆解任务、产出方案与验收标准' },
+    { key: 'executor', label: '编码执行', icon: '🛠️', desc: '按方案落地代码改动与自测' },
+    { key: 'reviewer', label: '审核复核', icon: '🔍', desc: '审计 diff、跑测试与最终验收' },
+  ];
+  var ORCH_ROLE_KEYS = ['planner', 'executor', 'reviewer'];
+  var ORCH_AUTO_ID = 'auto';
+  var ORCH_AUTO_PRESET = {
+    id: ORCH_AUTO_ID, name: '大模型自主架构 (Auto)', icon: '🤖', mode: 'auto',
+    desc: '不固定绑定模型：由对话中的大模型按任务类型与实时额度，自主指派规划 / 执行 / 审核三个阶段。',
+  };
+  // 服务端未返回预设时的兜底（按关键词从已启用模型里挑，挑不到就回退自动）
+  var ORCH_FALLBACK_PRESETS = [
+    { id: 'flagship-balanced', name: '旗舰均衡', icon: '🏆', badge: '推荐',
+      desc: '规划与审核用最强模型，执行用高性价比主力，质量优先。',
+      pick: { planner:  { kw: ['opus', 'gpt-5', 'o3', 'reasoner', 'pro', 'max'] },
+              executor: { kw: ['sonnet', 'gpt-5', 'deepseek', 'gemini', 'flash'] },
+              reviewer: { kw: ['opus', 'gpt-5', 'o3', 'reasoner', 'pro', 'max'] } } },
+    { id: 'fast-frugal', name: '极速省积分', icon: '⚡', badge: '省积分',
+      desc: '三个阶段全部走低倍率快速模型，优先速度与成本。',
+      pick: { planner:  { kw: ['flash', 'mini', 'haiku', 'turbo', 'lite'], cheap: true },
+              executor: { kw: ['flash', 'mini', 'haiku', 'turbo', 'lite'], cheap: true },
+              reviewer: { kw: ['flash', 'mini', 'haiku', 'turbo', 'lite'], cheap: true } } },
+    { id: 'fullstack-ui', name: '全栈前端', icon: '🧩', badge: '前端',
+      desc: '面向前端 / 全栈实现：执行位优先代码与 UI 表现力强的模型。',
+      pick: { planner:  { kw: ['gemini', 'claude', 'gpt-5', 'sonnet'] },
+              executor: { kw: ['claude', 'sonnet', 'gemini', 'gpt-5', 'deepseek'] },
+              reviewer: { kw: ['gemini', 'claude', 'gpt-5', 'sonnet'] } } },
+    { id: 'zero-cost', name: '零积分免费', icon: '🆓', badge: '0 积分',
+      desc: '三个阶段全部使用 0 倍率免费模型，零积分消耗。',
+      pick: { planner:  { freeOnly: true, kw: ['free', 'flash'] },
+              executor: { freeOnly: true, kw: ['free', 'flash'] },
+              reviewer: { freeOnly: true, kw: ['free', 'flash'] } } },
+  ];
+  var ORCH_CARET_SVG = '<svg class="select-caret" viewBox="0 0 12 12" aria-hidden="true">' +
+    '<path d="M3 4.5 6 7.5 9 4.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+
+  function orchRoleDef(key) {
+    for (var i = 0; i < ORCH_ROLE_DEFS.length; i++) {
+      if (ORCH_ROLE_DEFS[i].key === key) return ORCH_ROLE_DEFS[i];
+    }
+    return ORCH_ROLE_DEFS[0];
+  }
+  function blankOrchRole() {
+    return { auto: true, route: '', model: '', thinkingEffort: '', contextWindow: null };
+  }
+  function orchRoleSpecified(r) { return !!(r && !r.auto && r.route && r.model); }
+
+  // 状态自愈：roles 里的 null / 缺字段一律补成「自动」对象，避免后续就地修改丢失
+  function ensureOrchRoles() {
+    var o = state.orchestration;
+    if (!o || typeof o !== 'object') o = state.orchestration = { mode: 'auto', presetId: ORCH_AUTO_ID, roles: {} };
+    if (!o.roles || typeof o.roles !== 'object') o.roles = {};
+    ORCH_ROLE_KEYS.forEach(function (k) {
+      if (!o.roles[k] || typeof o.roles[k] !== 'object') o.roles[k] = blankOrchRole();
+    });
+    if (typeof o.presetId !== 'string') o.presetId = '';
+    return o;
+  }
+
+  function normOrchRole(raw) {
+    var r = blankOrchRole();
+    if (!raw || typeof raw !== 'object') return r;
+    var route = typeof raw.route === 'string' ? raw.route.trim() : '';
+    var model = typeof raw.model === 'string' ? raw.model.trim() : '';
+    if (!route || !model) return r;
+    r.auto = false;
+    r.route = route;
+    r.model = model;
+    r.thinkingEffort = typeof raw.thinkingEffort === 'string' ? raw.thinkingEffort : '';
+    r.contextWindow = (typeof raw.contextWindow === 'number' && isFinite(raw.contextWindow) && raw.contextWindow > 0)
+      ? raw.contextWindow : null;
+    return r;
+  }
+
+  function normOrchPreset(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    var id = String(raw.id === null || raw.id === undefined ? '' : raw.id).trim();
+    if (!id) return null;
+    var src = (raw.roles && typeof raw.roles === 'object') ? raw.roles : {};
+    var roles = {};
+    ORCH_ROLE_KEYS.forEach(function (k) { roles[k] = normOrchRole(src[k]); });
+    return {
+      id: id,
+      name: String(raw.name || id),
+      icon: typeof raw.icon === 'string' && raw.icon ? raw.icon : (id === ORCH_AUTO_ID ? '🤖' : '🎯'),
+      badge: typeof raw.badge === 'string' ? raw.badge : '',
+      desc: typeof raw.description === 'string' ? raw.description : (typeof raw.desc === 'string' ? raw.desc : ''),
+      mode: raw.mode === 'auto' ? 'auto' : 'preset',
+      roles: roles,
+    };
+  }
+
+  function orchRoutesSig() {
+    return (state.routes || []).map(function (r) {
+      return r.route + ':' + enabledModels(r).map(function (m) { return m.id; }).join(',');
+    }).join('|');
+  }
+  function orchPool() {
+    var pool = [];
+    (state.routes || []).forEach(function (r) {
+      enabledModels(r).forEach(function (m) {
+        pool.push({
+          route: r.route, id: m.id, name: m.name || m.id, free: !!m.free,
+          multiplier: typeof m.multiplier === 'number' ? m.multiplier : null,
+        });
+      });
+    });
+    return pool;
+  }
+  function orchCost(c) { return c.free ? 0 : (c.multiplier === null ? 1 : c.multiplier); }
+  function pickOrchModel(pool, spec) {
+    var s = spec || {};
+    var list = s.freeOnly ? pool.filter(function (c) { return c.free; }) : pool.slice();
+    if (!list.length) return null;
+    var kws = s.kw || [];
+    for (var i = 0; i < kws.length; i++) {
+      var kw = String(kws[i]).toLowerCase();
+      for (var j = 0; j < list.length; j++) {
+        if ((list[j].id + ' ' + list[j].name).toLowerCase().indexOf(kw) >= 0) return list[j];
+      }
+    }
+    var sorted = list.slice().sort(function (a, b) { return orchCost(a) - orchCost(b); });
+    return s.cheap ? sorted[0] : sorted[sorted.length - 1];
+  }
+  function resolveFallbackOrchPreset(def) {
+    var pool = orchPool();
+    if (!pool.length) return null;
+    var roles = {};
+    var any = false;
+    ORCH_ROLE_KEYS.forEach(function (k) {
+      var cand = pickOrchModel(pool, def.pick[k]);
+      if (cand) {
+        any = true;
+        roles[k] = { auto: false, route: cand.route, model: cand.id, thinkingEffort: '', contextWindow: null };
+      } else {
+        roles[k] = blankOrchRole();
+      }
+    });
+    if (!any) return null;
+    return { id: def.id, name: def.name, icon: def.icon, badge: def.badge || '', desc: def.desc, mode: 'preset', roles: roles };
+  }
+
+  function availableOrchPresets() {
+    var list = (state.orchPresets || []).filter(function (p) { return p && p.id !== ORCH_AUTO_ID; });
+    if (list.length) return list;
+    var sig = orchRoutesSig();
+    if (state.orchFallbackSig !== sig) {
+      state.orchFallbackSig = sig;
+      state.orchFallbackList = ORCH_FALLBACK_PRESETS.map(resolveFallbackOrchPreset).filter(Boolean);
+    }
+    return state.orchFallbackList || [];
+  }
+  function orchPresetById(id) {
+    if (!id || id === ORCH_AUTO_ID) return null;
+    var list = availableOrchPresets();
+    for (var i = 0; i < list.length; i++) {
+      if (list[i].id === id) return list[i];
+    }
+    return null;
+  }
+
+  function orchMode() {
+    var o = ensureOrchRoles();
+    var any = ORCH_ROLE_KEYS.some(function (k) { return orchRoleSpecified(o.roles[k]); });
+    if (o.mode === 'preset' && o.presetId && o.presetId !== ORCH_AUTO_ID && orchPresetById(o.presetId)) {
+      return 'preset';
+    }
+    if (!any) return 'auto';
+    return orchPresetById(o.presetId) ? 'preset' : 'custom';
+  }
+  function orchModeLabel(mode) {
+    if (mode === 'preset') {
+      var p = orchPresetById(state.orchestration.presetId);
+      return '🎯 预设：' + (p ? p.name : state.orchestration.presetId);
+    }
+    if (mode === 'custom') return '⚙️ 自定义三角色';
+    return '🤖 大模型自主架构 (Auto)';
+  }
+  function orchRoleSummary(r) {
+    var parts = [r.route + ' / ' + r.model];
+    if (typeof r.contextWindow === 'number' && r.contextWindow > 0) parts.push('上下文 ' + fmtTok(r.contextWindow));
+    parts.push('思考 ' + (r.thinkingEffort || '默认'));
+    return parts.join(' · ');
+  }
+
+  // 丢弃「模型已不在启用列表里」的角色绑定，并清理越界参数（只在通道已加载时执行，避免误删）
+  function sanitizeOrchestration() {
+    var o = ensureOrchRoles();
+    if (!state.routes || !state.routes.length) { state.orchNote = ''; return; }
+    var dropped = [];
+    ORCH_ROLE_KEYS.forEach(function (k) {
+      var r = o.roles[k];
+      if (!r || r.auto) return;
+      if (!r.route || !r.model) { o.roles[k] = blankOrchRole(); return; }
+      var m = modelById(r.route, r.model);
+      if (!m) {
+        dropped.push(orchRoleDef(k).label + '（' + r.route + ' / ' + r.model + '）');
+        o.roles[k] = blankOrchRole();
+        return;
+      }
+      var effs = Array.isArray(m.supportedEfforts) ? m.supportedEfforts : [];
+      if (r.thinkingEffort && effs.indexOf(r.thinkingEffort) < 0) r.thinkingEffort = '';
+      var opts = Array.isArray(m.contextOptions) ? m.contextOptions : [];
+      if (typeof r.contextWindow === 'number' && (!opts.length || opts.indexOf(r.contextWindow) < 0)) r.contextWindow = null;
+    });
+    state.orchNote = dropped.length
+      ? ('以下角色的模型未启用，已回退为自动：' + dropped.join('、') + '。请先在「账号与模型」中启用。')
+      : '';
+  }
+
+  function orchToolFailed(sc) {
+    if (!sc || typeof sc !== 'object') return true;
+    if (sc.ok === false) return true;
+    if (typeof sc.error === 'string' && sc.error) return true;
+    if (typeof sc.text === 'string' && sc.text && !sc.orchestration && !sc.orchestrationPresets) return true;
+    return false;
+  }
+  function orchToolErrorText(sc) {
+    if (!sc) return '宿主未返回结果';
+    return String(sc.error || sc.text || '未知错误');
+  }
+  function extractOrchPayload(sc) {
+    if (!sc || typeof sc !== 'object' || orchToolFailed(sc)) return null;
+    var out = null;
+    if (sc.orchestration && typeof sc.orchestration === 'object') out = { orchestration: sc.orchestration };
+    else if (sc.mode || sc.roles || sc.presetId) out = { orchestration: sc };
+    if (Array.isArray(sc.orchestrationPresets)) {
+      out = out || {};
+      out.orchestrationPresets = sc.orchestrationPresets;
+    }
+    return out;
+  }
+  function applyOrchPayload(p) {
+    if (!p) return;
+    if (Array.isArray(p.orchestrationPresets)) {
+      state.orchPresets = p.orchestrationPresets.map(normOrchPreset).filter(Boolean);
+    }
+    if (p.orchestration) {
+      var o = p.orchestration;
+      var roles = {};
+      ORCH_ROLE_KEYS.forEach(function (k) {
+        roles[k] = normOrchRole(o.roles && typeof o.roles === 'object' ? o.roles[k] : null);
+      });
+      state.orchestration = {
+        mode: typeof o.mode === 'string' ? o.mode : 'auto',
+        presetId: typeof o.presetId === 'string' ? o.presetId : '',
+        roles: roles,
+      };
+    }
+    renderOrchestration();
+  }
+
+  // 写回服务端的补丁：一次只表达一种语义（auto / preset / custom），避免与预设角色互相覆盖
+  function orchRolePatch(key) {
+    var r = ensureOrchRoles().roles[key];
+    if (!orchRoleSpecified(r)) return null;
+    var out = { route: r.route, model: r.model };
+    if (r.thinkingEffort) out.thinkingEffort = r.thinkingEffort;
+    if (typeof r.contextWindow === 'number' && r.contextWindow > 0) out.contextWindow = r.contextWindow;
+    return out;
+  }
+  function orchPatch() {
+    var mode = orchMode();
+    if (mode === 'auto') return { mode: 'auto' };
+    if (mode === 'preset') return { mode: 'preset', presetId: state.orchestration.presetId };
+    var roles = {};
+    ORCH_ROLE_KEYS.forEach(function (k) { roles[k] = orchRolePatch(k); });
+    return { mode: 'custom', roles: roles };
+  }
+  function orchFallbackArgs(patch) {
+    if (patch.mode === 'auto') return { action: 'reset_auto' };
+    if (patch.mode === 'preset' && patch.presetId) return { action: 'apply_preset', presetId: patch.presetId };
+    var args = { action: 'set', mode: 'custom' };
+    ORCH_ROLE_KEYS.forEach(function (k) { args[k] = (patch.roles && patch.roles[k]) || null; });
+    return args;
+  }
+
+  function setOrchStatus(text) {
+    var el = $('orchSaveStatus');
+    if (el) el.textContent = text || '';
+  }
+
+  // 统一走 neon_dsh_state（getOrchestration / saveOrchestration），失败回退到
+  // App-only 的 multimodel_orchestration。
+  async function callOrchestrationTool(action, payload) {
+    var act = String(action || 'getOrchestration').trim();
+    var isSave = act === 'saveOrchestration' || act === 'save' || act === 'set';
+    var p = payload || {};
+    if (!isSave) {
+      var firstErr = null;
+      try {
+        var sc = await callServerTool('neon_dsh_state', { action: 'getOrchestration' }, 12000);
+        if (!orchToolFailed(sc) && extractOrchPayload(sc)) return sc;
+        firstErr = new Error(orchToolErrorText(sc));
+      } catch (e) { firstErr = e; }
+      try {
+        var sc2 = await callServerTool('multimodel_orchestration', { action: 'get' }, 12000);
+        if (!orchToolFailed(sc2) && extractOrchPayload(sc2)) return sc2;
+        throw new Error(orchToolErrorText(sc2));
+      } catch (e2) {
+        throw new Error((e2 && e2.message) || (firstErr && firstErr.message) || '获取编排设定失败');
+      }
+    }
+    var patch = (p && typeof p === 'object' && p.orchestration && typeof p.orchestration === 'object')
+      ? p.orchestration
+      : ((p && typeof p === 'object') ? p : {});
+    var saveErr = null;
+    try {
+      var sc3 = await callServerTool('neon_dsh_state', { action: 'saveOrchestration', orchestration: patch }, 15000);
+      if (!orchToolFailed(sc3)) return sc3;
+      saveErr = new Error(orchToolErrorText(sc3));
+    } catch (e3) { saveErr = e3; }
+    try {
+      var sc4 = await callServerTool('multimodel_orchestration', orchFallbackArgs(patch), 15000);
+      if (!orchToolFailed(sc4)) return sc4;
+      throw new Error(orchToolErrorText(sc4));
+    } catch (e4) {
+      throw new Error((e4 && e4.message) || (saveErr && saveErr.message) || '保存编排设定失败');
+    }
+  }
+
+  async function persistOrchestration(immediate) {
+    if (state.orchSaving) {
+      state.orchQueued = true;
+      state.orchQueuedImmediate = !!immediate || !!state.orchQueuedImmediate;
+      return;
+    }
+    var patch = orchPatch();
+    state.orchSaving = true;
+    var btn = $('orchSaveBtn');
+    if (btn) { btn.disabled = true; btn.setAttribute('aria-busy', 'true'); }
+    setOrchStatus('正在保存…');
+    var ok = false, errMsg = '', res = null;
+    try {
+      res = await callOrchestrationTool('saveOrchestration', { orchestration: patch });
+      ok = true;
+    } catch (e) { errMsg = (e && e.message) || String(e); }
+    state.orchSaving = false;
+    if (btn) { btn.disabled = false; btn.removeAttribute('aria-busy'); }
+    if (ok) {
+      var payload = {};
+      if (res && res.orchestration) payload.orchestration = res.orchestration;
+      if (res && Array.isArray(res.orchestrationPresets)) payload.orchestrationPresets = res.orchestrationPresets;
+      if (payload.orchestration || payload.orchestrationPresets) applyOrchPayload(payload);
+      var warns = (res && Array.isArray(res.warnings)) ? res.warnings : [];
+      setOrchStatus(warns.length ? ('已保存，但有 ' + warns.length + ' 项提醒：' + warns[0]) : '已保存到服务端');
+      if (immediate) showToast(warns.length ? warns[0] : '角色编排设定已保存', warns.length ? 'warn' : 'ok');
+    } else {
+      setOrchStatus('保存失败：' + errMsg);
+      if (immediate) showToast('保存失败：' + errMsg, 'err');
+    }
+    if (state.orchQueued) {
+      var nextImmediate = !!state.orchQueuedImmediate;
+      state.orchQueued = false;
+      state.orchQueuedImmediate = false;
+      persistOrchestration(nextImmediate);
+    }
+  }
+
+  function scheduleSaveOrchestration() {
+    if (state.orchSaveTimer) clearTimeout(state.orchSaveTimer);
+    state.orchSaveTimer = setTimeout(function () {
+      state.orchSaveTimer = null;
+      if (!state.connected) { setOrchStatus('尚未连接宿主，暂未保存'); return; }
+      persistOrchestration(false);
+    }, 400);
+  }
+
+  async function loadOrchestration() {
+    var got = null;
+    try {
+      var sc = await callOrchestrationTool('getOrchestration');
+      got = extractOrchPayload(sc);
+    } catch (e) {}
+    if (got) applyOrchPayload(got);
+    else renderOrchestration();
+  }
+
+  function applyOrchPreset(id) {
+    if (id === ORCH_AUTO_ID) {
+      state.orchestration = {
+        mode: 'auto', presetId: ORCH_AUTO_ID,
+        roles: { planner: blankOrchRole(), executor: blankOrchRole(), reviewer: blankOrchRole() },
+      };
+      sanitizeOrchestration();
+      renderOrchestration();
+      persistOrchestration(true);
+      return;
+    }
+    var p = orchPresetById(id);
+    if (!p) { showToast('预设不可用：' + id, 'err'); return; }
+    var roles = {};
+    ORCH_ROLE_KEYS.forEach(function (k) {
+      var src = p.roles[k] || blankOrchRole();
+      roles[k] = {
+        auto: src.auto, route: src.route, model: src.model,
+        thinkingEffort: src.thinkingEffort, contextWindow: src.contextWindow,
+      };
+    });
+    state.orchestration = { mode: 'preset', presetId: p.id, roles: roles };
+    sanitizeOrchestration();
+    renderOrchestration();
+    persistOrchestration(true);
+  }
+
+  function setOrchRoleMode(key, toAuto) {
+    var o = ensureOrchRoles();
+    if (toAuto) {
+      o.roles[key] = blankOrchRole();
+    } else {
+      var role = o.roles[key];
+      if (!orchRoleSpecified(role)) {
+        var next = blankOrchRole();
+        next.auto = false;
+        next.route = state.selectedRoute || ((state.routes[0] && state.routes[0].route) || '');
+        next.model = ($('model') && $('model').value) || '';
+        if (!modelById(next.route, next.model)) {
+          var ms = enabledModels(routeById(next.route));
+          next.model = ms.length ? ms[0].id : '';
+        }
+        if (!next.model) { showToast('当前没有可用的已启用模型', 'warn'); return; }
+        role = next;
+      } else {
+        role.auto = false;
+      }
+      o.roles[key] = role;
+    }
+    afterOrchRoleChange(key, '');
+  }
+
+  function afterOrchRoleChange(key, focusKey) {
+    var o = ensureOrchRoles();
+    var any = ORCH_ROLE_KEYS.some(function (k) { return orchRoleSpecified(o.roles[k]); });
+    o.mode = any ? 'custom' : 'auto';
+    o.presetId = any ? '' : ORCH_AUTO_ID;   // 手工改动后不再等于任何预设
+    state.orchFocus = focusKey || '';
+    sanitizeOrchestration();
+    renderOrchestration();
+    scheduleSaveOrchestration();
+  }
+
+  function applyOrchRoleToDispatch(key) {
+    var role = ensureOrchRoles().roles[key];
+    if (!orchRoleSpecified(role)) { showToast('该角色为「自动」，请先指定模型', 'warn'); return; }
+    if (!routeById(role.route) || !modelById(role.route, role.model)) {
+      showToast('该角色的模型已不可用', 'err');
+      return;
+    }
+    state.selectedRoute = role.route;
+    state.prefill.route = undefined;
+    state.prefill.model = role.model;
+    state.prefill.contextWindow = (typeof role.contextWindow === 'number' && role.contextWindow > 0)
+      ? role.contextWindow : undefined;
+    state.prefill.thinkingEffort = role.thinkingEffort || undefined;
+    renderRoutePills();
+    scheduleSavePrefs();
+    updatePreview();
+    showToast('已套用「' + orchRoleDef(key).label + '」到派单表单', 'ok');
+  }
+
+  function buildOrchPill(p, on) {
+    var b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'orch-pill';
+    b.setAttribute('aria-pressed', on ? 'true' : 'false');
+    b.title = p.desc || p.name;
+    b.innerHTML = '<span class="orch-pill-ico" aria-hidden="true">' + esc(p.icon || '🎯') + '</span>' +
+      '<span class="orch-pill-name">' + esc(p.name) + '</span>';
+    b.addEventListener('click', function () { applyOrchPreset(p.id); });
+    return b;
+  }
+
+  function buildOrchSelect(label, options, value, ariaLabel, focusKey, onChange) {
+    var field = document.createElement('label');
+    field.className = 'orch-role-field';
+    var k = document.createElement('span');
+    k.className = 'orch-role-k';
+    k.textContent = label;
+    var box = document.createElement('span');
+    box.className = 'select select--sm';
+    var sel = document.createElement('select');
+    sel.setAttribute('aria-label', ariaLabel);
+    sel.setAttribute('data-f', focusKey);
+    var matched = false;
+    options.forEach(function (o) {
+      var opt = document.createElement('option');
+      opt.value = String(o.value);
+      opt.textContent = o.label;
+      if (String(o.value) === String(value)) matched = true;
+      sel.appendChild(opt);
+    });
+    if (matched) sel.value = String(value);
+    sel.addEventListener('change', function () { onChange(sel.value); });
+    box.appendChild(sel);
+    box.insertAdjacentHTML('beforeend', ORCH_CARET_SVG);
+    field.appendChild(k);
+    field.appendChild(box);
+    return field;
+  }
+
+  function renderOrchRole(key) {
+    var def = orchRoleDef(key);
+    var role = ensureOrchRoles().roles[key];
+    var specified = orchRoleSpecified(role);
+    var card = document.createElement('section');
+    card.className = 'orch-role orch-role--' + key;
+
+    var hd = document.createElement('header');
+    hd.className = 'orch-role-hd';
+    hd.innerHTML =
+      '<span class="orch-role-badge"><span class="orch-role-ico" aria-hidden="true">' + esc(def.icon) + '</span>' + esc(def.label) + '</span>' +
+      '<button class="btn btn--xs orch-role-apply" type="button" title="把该角色的通道 / 模型 / 参数填入下方派单表单"' +
+        (specified ? '' : ' disabled') + '>套用到派单</button>' +
+      '<p class="orch-role-desc">' + esc(def.desc) + '</p>';
+    card.appendChild(hd);
+    hd.querySelector('.orch-role-apply').addEventListener('click', function () { applyOrchRoleToDispatch(key); });
+
+    var seg = document.createElement('div');
+    seg.className = 'seg seg--compact';
+    seg.setAttribute('role', 'radiogroup');
+    seg.setAttribute('aria-label', def.label + ' 模型来源');
+    [['auto', '自动', '由大模型决定该角色使用的模型'], ['manual', '指定', '指定通道 / 模型 / 参数']].forEach(function (item) {
+      var b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'seg-item';
+      b.setAttribute('role', 'radio');
+      b.setAttribute('aria-checked', ((item[0] === 'auto') !== specified) ? 'true' : 'false');
+      b.textContent = item[1];
+      b.title = item[2];
+      b.addEventListener('click', function () { setOrchRoleMode(key, item[0] === 'auto'); });
+      seg.appendChild(b);
+    });
+    card.appendChild(seg);
+
+    var fields = document.createElement('div');
+    fields.className = 'orch-role-fields';
+
+    var routeOpts = [{ value: '', label: '自动（由大模型决定）' }].concat((state.routes || []).map(function (r) {
+      return { value: r.route, label: (r.displayName || r.route) + '（' + enabledModels(r).length + '）' };
+    }));
+    fields.appendChild(buildOrchSelect('通道', routeOpts, role.route || '', def.label + ' 通道', key + ':route', function (v) {
+      var target = ensureOrchRoles().roles[key];
+      target.auto = !v;
+      target.route = v || '';
+      target.model = '';
+      target.thinkingEffort = '';
+      target.contextWindow = null;
+      if (v) {
+        var ms = enabledModels(routeById(v));
+        if (ms.length) target.model = ms[0].id;
+      }
+      afterOrchRoleChange(key, key + ':route');
+    }));
+
+    if (role.route) {
+      var models = enabledModels(routeById(role.route));
+      var modelOpts = models.length
+        ? models.map(function (m) {
+            var suffix = [];
+            if (m.free) suffix.push('免费');
+            else if (m.multiplier != null) suffix.push('x' + m.multiplier);
+            return { value: m.id, label: m.id + (suffix.length ? '  [' + suffix.join(' · ') + ']' : '') };
+          })
+        : [{ value: '', label: '（该通道无启用模型）' }];
+      fields.appendChild(buildOrchSelect('模型', modelOpts, role.model, def.label + ' 模型', key + ':model', function (v) {
+        var target = ensureOrchRoles().roles[key];
+        if (!v) {
+          target.auto = true;
+          target.route = '';
+          target.model = '';
+        } else {
+          target.auto = false;
+          target.model = v;
+        }
+        target.thinkingEffort = '';
+        target.contextWindow = null;
+        afterOrchRoleChange(key, key + ':model');
+      }));
+
+      var cur = modelById(role.route, role.model);
+      var effs = (cur && Array.isArray(cur.supportedEfforts)) ? cur.supportedEfforts : [];
+      var effOpts = [{ value: '', label: '默认' }].concat(effs.map(function (e) { return { value: e, label: e }; }));
+      fields.appendChild(buildOrchSelect('思考强度', effOpts, role.thinkingEffort, def.label + ' 思考强度', key + ':effort', function (v) {
+        var target = ensureOrchRoles().roles[key];
+        target.thinkingEffort = v;
+        afterOrchRoleChange(key, key + ':effort');
+      }));
+
+      var ctxOpts = (cur && Array.isArray(cur.contextOptions)) ? cur.contextOptions : [];
+      var ctxList = [{ value: '', label: '默认' }].concat(ctxOpts.map(function (v) {
+        return { value: String(v), label: fmtTok(v) + ((cur && cur.contextWindow && v === cur.contextWindow) ? ' 原生' : '') };
+      }));
+      fields.appendChild(buildOrchSelect('上下文窗口', ctxList,
+        role.contextWindow === null ? '' : String(role.contextWindow),
+        def.label + ' 上下文窗口', key + ':ctx', function (v) {
+          var target = ensureOrchRoles().roles[key];
+          target.contextWindow = v ? Number(v) : null;
+          afterOrchRoleChange(key, key + ':ctx');
+        }));
+    }
+
+    card.appendChild(fields);
+
+    var hint = document.createElement('p');
+    hint.className = 'hint orch-role-hint';
+    hint.textContent = specified ? orchRoleSummary(role) : '由大模型自主选择该角色使用的模型。';
+    card.appendChild(hint);
+    return card;
+  }
+
+  function renderOrchestration() {
+    if (!$('orchCard')) return;
+    sanitizeOrchestration();
+    var mode = orchMode();
+    var presets = availableOrchPresets();
+
+    var label = orchModeLabel(mode);
+    var chipText = $('orchModeText');
+    if (chipText) chipText.textContent = label;
+    var chip = $('orchModeChip');
+    if (chip) chip.title = '当前编排模式：' + label;
+
+    var pills = $('orchPresets');
+    pills.innerHTML = '';
+    var activeDesc = mode === 'custom' ? '自定义：三个角色使用下方各自指定的通道 / 模型 / 参数。' : '';
+    pills.appendChild(buildOrchPill(ORCH_AUTO_PRESET, mode === 'auto'));
+    if (mode === 'auto') activeDesc = ORCH_AUTO_PRESET.desc;
+    presets.forEach(function (p) {
+      var on = (mode === 'preset' && state.orchestration.presetId === p.id);
+      pills.appendChild(buildOrchPill(p, on));
+      if (on) activeDesc = p.desc || '';
+    });
+    var descEl = $('orchPresetDesc');
+    if (descEl) descEl.textContent = (activeDesc + (state.orchNote ? ('　' + state.orchNote) : '')).trim();
+
+    var rolesWrap = $('orchRoles');
+    rolesWrap.innerHTML = '';
+    ORCH_ROLE_KEYS.forEach(function (k) { rolesWrap.appendChild(renderOrchRole(k)); });
+
+    var attach = $('orchAttach');
+    if (attach) attach.setAttribute('aria-checked', effectiveOrchAttach() ? 'true' : 'false');
+
+    var body = $('orchBody');
+    if (body) body.hidden = !state.orchOpen;
+    var expandBtn = $('orchExpandBtn');
+    if (expandBtn) {
+      expandBtn.setAttribute('aria-expanded', state.orchOpen ? 'true' : 'false');
+      expandBtn.textContent = state.orchOpen ? '收起' : '展开/配置';
+    }
+
+    if (state.orchFocus) {
+      var target = rolesWrap.querySelector('[data-f="' + state.orchFocus + '"]');
+      if (target && target.focus) { try { target.focus(); } catch (e) {} }
+      state.orchFocus = '';
+    }
+    updatePreview();
+  }
+
+  function effectiveOrchAttach() {
+    if (state.orchAttachTouched) return !!state.orchAttach;
+    if (state.orchAttach) return true;
+    return orchMode() !== 'auto';
+  }
+  function shouldAttachOrchestration() {
+    return effectiveOrchAttach();
+  }
+  function orchestrationPromptLines() {
+    var o = ensureOrchRoles();
+    var mode = orchMode();
+    var lines = ['[角色编排设定]'];
+    if (mode === 'preset') {
+      var p = orchPresetById(o.presetId);
+      lines.push('- 编排模式：预设「' + (p ? p.name : o.presetId) + '」');
+    } else if (mode === 'custom') {
+      lines.push('- 编排模式：自定义三角色');
+    } else {
+      lines.push('- 编排模式：大模型自主架构 (Auto)');
+    }
+    ORCH_ROLE_KEYS.forEach(function (k) {
+      var r = o.roles[k];
+      var def = orchRoleDef(k);
+      if (!orchRoleSpecified(r)) { lines.push('- ' + def.label + '：由大模型自主选择'); return; }
+      var seg = '- ' + def.label + '：route=' + r.route + '，model=' + r.model;
+      if (typeof r.contextWindow === 'number' && r.contextWindow > 0) seg += '，上下文窗口=' + r.contextWindow;
+      if (r.thinkingEffort) seg += '，思考强度=' + r.thinkingEffort;
+      lines.push(seg);
+    });
+    return lines;
+  }
+
   // ---------- event bindings ----------
   Array.prototype.forEach.call(document.querySelectorAll('.tab[data-tab]'), function (btn) {
     btn.addEventListener('click', function () { switchTab(btn.getAttribute('data-tab')); });
@@ -3454,6 +4399,7 @@ html[data-theme="dark"] .dot--live { animation-name: dot-pulse-dark; }
     refreshQuota(true);
     refreshJobs();
     loadSavedState();
+    loadOrchestration();
     if (state.activeTab === 'manage') ensureManageLoaded();
     if (state.activeTab === 'connectors') checkConnectors();
     showToast('已刷新全部数据', 'ok');
@@ -3525,6 +4471,21 @@ html[data-theme="dark"] .dot--live { animation-name: dot-pulse-dark; }
   $('checkConnBtn').addEventListener('click', checkConnectors);
   $('updateAllConnBtn').addEventListener('click', function () { updateConnectors(); });
 
+  // 角色编排预设（规划 / 执行 / 审核）
+  $('orchExpandBtn').addEventListener('click', function () {
+    state.orchOpen = !state.orchOpen;
+    renderOrchestration();
+  });
+  $('orchAttach').addEventListener('click', function () {
+    state.orchAttach = !effectiveOrchAttach();
+    state.orchAttachTouched = true;
+    renderOrchestration();
+    scheduleSavePrefs();
+  });
+  $('orchAttachLabel').addEventListener('click', function () { $('orchAttach').click(); });
+  $('orchSaveBtn').addEventListener('click', function () { persistOrchestration(true); });
+  renderOrchestration();
+
   // Live 1s elapsed timer for running job cards
   state.clockTimer = setInterval(function () {
     if (!state.activeJobs.length) return;
@@ -3562,12 +4523,14 @@ html[data-theme="dark"] .dot--live { animation-name: dot-pulse-dark; }
       setConn('ok', '已连接');
       await loadSavedState();
       await refreshModels();
+      loadOrchestration();
       refreshQuota(false);
       refreshJobs();
     } catch (err) {
       setConn('err', '未连接');
       setStatus('与宿主连通失败：' + err.message, 'err');
       renderRoutePills();
+      renderOrchestration();
     }
   }
 
