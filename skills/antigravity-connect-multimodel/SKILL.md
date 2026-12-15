@@ -1,11 +1,12 @@
 ---
 name: antigravity-connect-multimodel
-description: 多模型决策-执行编排。主模型规划/审计/验收，通过 antigravity-connect-multimodel_multimodel MCP 调度 WorkBuddy/QwenWork/Trae/Doubao 编码。写代码/改代码/修 bug/重构且用户未要求“自己改”时触发。
+description: 多模型决策-执行编排。主模型规划/审计/验收，通过 antigravity-connect-multimodel_multimodel MCP 按模型能力边界调度 WorkBuddy/QwenWork/Trae/Doubao 最新旗舰模型单兵或并发编码。写代码/改代码/修 bug/重构且用户未要求“自己改”时触发。
 ---
 
-# MultiModel 极速编排指南（省 Token 版）
+# MultiModel 旗舰分工与极速编排指南（省 Token 版）
 
-> **零探测原则**：直接用下方速查表派单，**不要每次先调 `deepseek_models` 拉大段 JSON**（仅当用户问可用模型、选型报错或需换冷门模型时再查）。打开面板后勿在对话复述 JSON。
+> **零探测原则**：直接按下方矩阵选型派单，**不要每次先调 `deepseek_models` 拉大段 JSON**（仅当用户问可用模型、选型报错或需换冷门模型时再查）。打开面板后勿在对话复述 JSON。
+> **额度红线**：严格优先非官方通道（`workbuddy` / `qwenwork` / `trae` / `doubao`）；**非用户明确要求，禁止使用 `apikey` / `account` 官方付费额度**。
 
 ## 1. MCP 工具速查（server: `antigravity-connect-multimodel_multimodel`）
 
@@ -20,12 +21,22 @@ description: 多模型决策-执行编排。主模型规划/审计/验收，通�
 | `deepseek_connectors` | 检查/一键更新连接器 | `action: "check"|"update"`, `packages?` |
 | `multimodel_panel` | 打开可视化侧边栏面板 | 可选预填 `workDir`, `task`, `route`, `model`, `thinkingEffort`, `contextWindow` |
 
-## 2. 默认通道与模型速查（直选免查）
+## 2. 各厂商最新旗舰模型能力边界与分工矩阵
 
-- **红线**：优先用非官方通道（`workbuddy` / `qwenwork` / `trae` / `doubao`）；**非用户明确要求，禁止使用 `apikey` / `account` 官方付费额度**。
-- **简单/单测/文档（免费）**：`route: "workbuddy"`, `model: "hy4flash-free"`（仅支持 `high`）或 `route: "qwenwork"`, `model: "flash"`（支持 `low/medium/high/xhigh`）。
-- **主力编码/重构（高性价比）**：`route: "qwenwork"`, `model: "deepseek-v4-pro"`（x0.2，支持 `low/high/max`，上下文 `200000/400000/1000000`）或 `qwenwork/deepseek-flash`（x0.1）、`workbuddy/deepseek-v4.1-flash`。
-- **并发分治/避限流**：用 `deepseek_parallel` 跨通道混跑（如 `workbuddy` + `qwenwork` + `trae/minimax-m4` + `doubao/5`），**每个子任务必须指定互不重叠的 `allowPaths`**，回收后先检查 `conflicts`。
+| 角色 / 擅长场景 | 首选通道与旗舰模型（倍率 / 上下文） | 备选通道 | 能力长板 | 能力边界（勿派） |
+| :--- | :--- | :--- | :--- | :--- |
+| **主力后端 / 算法 / 疑难排错** | `workbuddy/deepseek-v4.1-flash`（x0.11, 1M, high/max） | `trae/deepseek-v4.1-flash`（x0.06）<br>`qwenwork/deepseek-v4-pro`（x0.2, 1M） | DeepSWE 77.0 / Terminal-Bench 4.0 顶级；极高性价比推理与终端 Agent 执行 | 审美敏感的精细 UI 视觉设计 |
+| **前端 UI / 整仓超长上下文** | `workbuddy/kimi-k3.1-pro`（x0.97, 1M, high） | `trae/kimi-k3.1-pro`（x1.2）<br>`qwenwork/kimi-k3.1-pro`（x2.4） | 2.8T MoE + 1M+ 上下文；前端页面/动效生成与整仓级跨文件理解最强 | 简单 CRUD 或小文件改动（倍率偏高） |
+| **大型架构 / 复杂多文件特性** | `qwenwork/qwen4-max`（x1.6, 1M, high/max） | `trae/qwen4-max`（x0.69，目录可选） | 2.4T MoE，DeepSWE 75.7 / Vibe Code 74.0；长程规划与复杂业务状态机强 | 琐碎小改（思考冗长、耗时/倍率高） |
+| **代码审计 / 安全与边界复核** | `qwenwork/glm-5.4`（x1.2, 1M, max） | `workbuddy/glm-5.4`（x0.69，目录可选） | Loop Transformer 双轮反思，KingBench 4 55.3%；抓并发/安全/隐蔽 Bug 最稳 | 高频脚手架或纯文档批量生成 |
+| **全栈联调 / 多步 Web Agent** | `workbuddy/minimax-m4`（x0.35, 1M, high/xhigh） | `trae/minimax-m4`（x0.37, 350k）<br>`qwenwork/minimax-m4`（x0.64, 500k） | 多步工具调用极稳、响应快、性价比均衡，适合前后端联调与脚本工具链 | 极端底层算法难题（交 DeepSeek/Qwen4） |
+| **中文文档 / 方案 / 独立小模块** | `doubao/5`（豆包 2.1 Pro 工作任务, high） | `doubao/3`（2.1 Turbo 专家） | 中文表达自然、结构化文档与独立中小模块快，走豆包独立套餐池 | 超大仓库上下文（256KB body 上限）或高频并发（8s 串行节流） |
+| **免费快活 / 单测 / 注释 / 格式化** | `workbuddy/hy4flash-free`（x0 免费, 960k, high） | `qwenwork/flash`（x0 免费, 1M, low~xhigh） | 0 积分消耗，适合补单测、类型标注、简单重构、配置文件与高频试错 | 复杂架构设计或跨模块疑难 Bug |
+
+### 典型跨通道并发组合（`deepseek_parallel`）
+- **全栈新功能**：`workbuddy/deepseek-v4.1-flash`（后端 API） + `workbuddy/kimi-k3.1-pro` 或 `trae/minimax-m4`（前端 UI） + `qwenwork/flash`（单元测试） + `doubao/5`（README/文档）。
+- **高风险重构 + 双重把关**：`qwenwork/qwen4-max` 或 `workbuddy/deepseek-v4.1-flash` 执行改造 → `qwenwork/glm-5.4`（`max`）独立审计边界漏洞。
+- **并发防撞车**：尽量**跨不同通道**分配子代理（避免同通道争抢账号池或限流），且**必须**为每个子任务指定互不重叠的 `allowPaths`，回收后先检查 `conflicts`。
 
 ## 3. 执行闭环（严格遵守）
 
