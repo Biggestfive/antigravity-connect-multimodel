@@ -30,14 +30,35 @@ function resolveEnvPath(val, fallback) {
   return trimmed
 }
 
-const WORKER_SCRIPT = resolveEnvPath(process.env.NEON_DSH_WORKER, path.join(__dirname, 'scripts', 'dsh-worker.ps1'))
-const SYNC_SCRIPT = resolveEnvPath(process.env.NEON_DSH_SYNC_SCRIPT, path.join(__dirname, 'scripts', 'sync-routes.ps1'))
 const ROUTES_DIR = resolveEnvPath(process.env.NEON_DSH_ROUTES, path.join(__dirname, 'routes'))
 const DATA_DIR = resolveEnvPath(process.env.NEON_DSH_DATA_DIR, path.join(os.homedir(), '.neon-dsh-data'))
 const DESKTOP_HOME = resolveEnvPath(process.env.NEON_DSH_DESKTOP_HOME, path.join(os.homedir(), '.dsh'))
 const DSH_ROOT = resolveEnvPath(process.env.NEON_DSH_ROOT, path.join(os.homedir(), 'deepseek-harness'))
 const WEB_BASE = resolveEnvPath(process.env.NEON_DSH_WEB_URL, 'http://127.0.0.1:65031')
 const POWER_SHELL = 'powershell.exe'
+
+// Bundled cross-platform runners: plain node, so they work on Windows/macOS/Linux without PowerShell.
+const WORKER_MJS = path.join(__dirname, 'scripts', 'dsh-worker.mjs')
+const SYNC_MJS = path.join(__dirname, 'scripts', 'sync-routes.mjs')
+const WORKER_PS1 = path.join(__dirname, 'scripts', 'dsh-worker.ps1')
+const SYNC_PS1 = path.join(__dirname, 'scripts', 'sync-routes.ps1')
+
+// NEON_DSH_WORKER / NEON_DSH_SYNC_SCRIPT stay supported: an explicit `.ps1` keeps using
+// POWER_SHELL, otherwise the bundled .mjs runner wins and runs on process.execPath (standalone mode).
+function pickScriptRunner(envValue, mjsPath, ps1Path) {
+  const explicit = resolveEnvPath(envValue, '')
+  if (explicit && /\.ps1$/i.test(explicit)) return { script: explicit, mode: 'powershell' }
+  if (fs.existsSync(mjsPath)) return { script: mjsPath, mode: 'node' }
+  if (explicit) return { script: explicit, mode: 'node' }
+  return { script: ps1Path, mode: 'powershell' }
+}
+
+const WORKER_RUNNER = pickScriptRunner(process.env.NEON_DSH_WORKER, WORKER_MJS, WORKER_PS1)
+const SYNC_RUNNER = pickScriptRunner(process.env.NEON_DSH_SYNC_SCRIPT, SYNC_MJS, SYNC_PS1)
+const WORKER_SCRIPT = WORKER_RUNNER.script
+const WORKER_MODE = WORKER_RUNNER.mode
+const SYNC_SCRIPT = SYNC_RUNNER.script
+const SYNC_MODE = SYNC_RUNNER.mode
 
 const PROTOCOL_VERSION = '2025-06-18'
 const PANEL_PATH = resolveEnvPath(process.env.NEON_DSH_PANEL_HTML, path.join(__dirname, 'resources', 'panel.html'))
@@ -52,6 +73,61 @@ const JOB_POLL_INTERVAL_MS = 800
 const QUOTA_SAMPLE_TIMEOUT_MS = 4000
 const CONNECTORS_DIR_ENV = resolveEnvPath(process.env.NEON_DSH_CONNECTORS_DIR, '')
 const DESKTOP_PROFILE_DIR = path.join(DESKTOP_HOME, 'profiles', 'desktop')
+
+// Standalone fallback home. Without the DSH desktop there is no ~/.dsh, so credential and
+// .env writes (qwenwork_pat / add_apikey / headless logins) land in a plugin-owned home
+// instead of failing with ENOENT.
+const STANDALONE_DSH_HOME = path.join(DATA_DIR, 'dsh-home')
+const EFFECTIVE_DSH_HOME = fs.existsSync(DESKTOP_HOME) ? DESKTOP_HOME : STANDALONE_DSH_HOME
+let EFFECTIVE_DSH_HOME_READY = EFFECTIVE_DSH_HOME === DESKTOP_HOME
+
+// Value for read paths; `create` also materialises the standalone fallback on demand.
+function effectiveDshHome({ create = false } = {}) {
+  const home = fs.existsSync(DESKTOP_HOME) ? DESKTOP_HOME : STANDALONE_DSH_HOME
+  if (create && !EFFECTIVE_DSH_HOME_READY) {
+    try {
+      fs.mkdirSync(home, { recursive: true })
+      EFFECTIVE_DSH_HOME_READY = true
+    } catch {}
+  }
+  return home
+}
+
+function ensureEffectiveDshHome() {
+  return effectiveDshHome({ create: true })
+}
+
+// Locate a usable `dsh` CLI entry point: env override -> DSH source checkout -> bundled dependency.
+function resolveDshBin() {
+  const candidates = [
+    ['env', resolveEnvPath(process.env.NEON_DSH_BIN, '')],
+    ['dsh-root', path.join(DSH_ROOT, 'apps', 'cli', 'lib', 'bin.js')],
+    ['bundled', path.join(__dirname, 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js')],
+  ]
+  for (const [source, binPath] of candidates) {
+    if (!binPath) continue
+    try {
+      if (fs.existsSync(binPath)) return { found: true, binPath, source }
+    } catch {}
+  }
+  return { found: false, binPath: null, source: null }
+}
+
+// Runtime mode hint shared by deepseek_accounts / multimodel_panel so the UI can tell
+// "standalone" (no DSH desktop) apart from "DSH desktop协同" mode.
+function describeRuntime() {
+  const bin = resolveDshBin()
+  return {
+    standalone: !fs.existsSync(path.join(DSH_ROOT, 'apps', 'cli', 'lib', 'bin.js')),
+    dshCliFound: bin.found,
+    dshCliSource: bin.source,
+    desktopInstalled: fs.existsSync(DESKTOP_PROFILE_DIR),
+    platform: process.platform,
+    dshHome: EFFECTIVE_DSH_HOME,
+    workerMode: WORKER_MODE,
+    syncMode: SYNC_MODE,
+  }
+}
 
 function resolveConnectorPkgDir(pkgName) {
   const candidates = [
@@ -758,7 +834,7 @@ function listRoutes() {
 // ---------- quota ----------
 
 function readCredentialFile() {
-  const file = path.join(DESKTOP_HOME, '.credentials.yaml')
+  const file = path.join(effectiveDshHome(), '.credentials.yaml')
   if (!fs.existsSync(file)) return null
   const yaml = loadYaml()
   if (!yaml) return null
@@ -1209,7 +1285,7 @@ function upsertEnvFileVar(file, name, value) {
 }
 
 function detectApiKey() {
-  const envFile = path.join(DESKTOP_HOME, '.env')
+  const envFile = path.join(effectiveDshHome(), '.env')
   const homeEnvFile = path.join(os.homedir(), '.dsh', '.env')
   let key = process.env.DEEPSEEK_API_KEY ? String(process.env.DEEPSEEK_API_KEY).trim() : null
   let source = key ? 'env:DEEPSEEK_API_KEY' : null
@@ -1233,7 +1309,8 @@ function saveApiKey(apiKey) {
   if (!raw) throw new Error('apiKey is required for action=add_apikey')
   if (/\s/.test(raw)) throw new Error('apiKey must not contain whitespace or line breaks')
   if (raw.length < 8) throw new Error('apiKey looks too short')
-  const envFile = path.join(DESKTOP_HOME, '.env')
+  // Standalone (no DSH desktop): write into the plugin-owned fallback home instead.
+  const envFile = path.join(ensureEffectiveDshHome(), '.env')
   const homeEnvFile = path.join(os.homedir(), '.dsh', '.env')
   let target = envFile
   if (!readEnvFileValue(envFile, 'DEEPSEEK_API_KEY') && homeEnvFile !== envFile && readEnvFileValue(homeEnvFile, 'DEEPSEEK_API_KEY')) {
@@ -1257,7 +1334,7 @@ function runNodeJsonCli(scriptPath, args, timeoutMs = 15000) {
       child = spawn(process.execPath, [scriptPath, ...args], {
         windowsHide: true,
         stdio: ['ignore', 'pipe', 'pipe'],
-        env: { ...process.env, DSH_HOME: DESKTOP_HOME },
+        env: { ...process.env, DSH_HOME: ensureEffectiveDshHome() },
       })
     } catch (e) {
       resolve({ ok: false, error: String(e) })
@@ -1456,7 +1533,7 @@ async function collectAccounts() {
   })()
 
   const qwenworkPromise = (async () => {
-    const file = path.join(DESKTOP_HOME, '.credentials.yaml')
+    const file = path.join(effectiveDshHome(), '.credentials.yaml')
     const info = {
       route: 'qwenwork', displayName: '千问办公 (QwenWork)', credentialFile: file,
       exists: fs.existsSync(file), loggedIn: false, sites: [],
@@ -1581,10 +1658,13 @@ async function collectAccounts() {
       route: 'account',
       displayName: 'DeepSeek 账号',
       loggedIn: !!token,
-      credentialFile: path.join(DESKTOP_HOME, '.credentials.yaml'),
+      credentialFile: path.join(effectiveDshHome(), '.credentials.yaml'),
       hint: '官方账号登录态由 DSH 桌面端维护，本工具只读取本地凭据令牌是否存在。',
     }
   })()
+
+  // Lets the panel UI tell "standalone" from "DSH desktop" mode.
+  out.runtime = describeRuntime()
 
   return out
 }
@@ -1605,6 +1685,7 @@ function compareSemver(a, b) {
 
 async function checkConnectors() {
   const { list } = loadChannelRegistry()
+  const desktopPresent = fs.existsSync(DESKTOP_PROFILE_DIR)
   const seen = new Set()
   const pkgs = []
   for (const ch of list) {
@@ -1613,17 +1694,21 @@ async function checkConnectors() {
     seen.add(ch.pluginPackage)
     pkgs.push({ route: ch.route, displayName: ch.displayName || ch.route, packageName: ch.pluginPackage })
   }
+  // A missing package — or a machine without the DSH desktop profile at all — still resolves
+  // package name + npm latest, so the panel can offer a one-click install instead of erroring.
   const results = await Promise.all(pkgs.map(async (item) => {
     const dir = resolveConnectorPkgDir(item.packageName)
     let installed = false
     let currentVersion = null
     let location = 'missing'
     const pkgJson = path.join(dir, 'package.json')
-    if (fs.existsSync(pkgJson)) {
-      installed = true
-      location = dir.startsWith(__dirname) ? 'plugin' : 'desktop'
-      try { currentVersion = JSON.parse(fs.readFileSync(pkgJson, 'utf8')).version || null } catch {}
-    }
+    try {
+      if (fs.existsSync(pkgJson)) {
+        installed = true
+        location = dir.startsWith(__dirname) ? 'plugin' : 'desktop'
+        try { currentVersion = JSON.parse(fs.readFileSync(pkgJson, 'utf8')).version || null } catch {}
+      }
+    } catch {}
     let latestVersion = null
     let checkError = null
     try {
@@ -1640,14 +1725,42 @@ async function checkConnectors() {
       checkError = String(err && err.message || err)
     }
     const hasUpdate = !!(installed && currentVersion && latestVersion && compareSemver(currentVersion, latestVersion) < 0)
-    return { ...item, installed, location, currentVersion, latestVersion, hasUpdate, checkError }
+    return {
+      ...item,
+      installed,
+      location,
+      needsInstall: !installed,
+      currentVersion,
+      latestVersion,
+      hasUpdate,
+      checkError,
+      pkgDir: dir,
+      installTarget: resolveInstallWorkDir({ location }),
+    }
   }))
   return {
     ok: true,
     checkedAt: new Date().toISOString(),
     updatesAvailable: results.filter((r) => r.hasUpdate).length,
+    missing: results.filter((r) => r.needsInstall).length,
+    desktopPresent,
+    standalone: !desktopPresent,
+    runtime: describeRuntime(),
     connectors: results,
   }
+}
+
+// Where a connector should be installed. Standalone machines (no DSH desktop profile) install
+// into the plugin's own node_modules; otherwise the desktop profile is used when it is a real
+// npm project, and the plugin dir remains the last resort.
+function resolveInstallWorkDir(target) {
+  const location = (target && target.location) || 'missing'
+  if (location === 'plugin') return __dirname
+  if (location === 'desktop') return DESKTOP_PROFILE_DIR
+  if (fs.existsSync(DESKTOP_PROFILE_DIR) && fs.existsSync(path.join(DESKTOP_PROFILE_DIR, 'package.json'))) {
+    return DESKTOP_PROFILE_DIR
+  }
+  return __dirname
 }
 
 async function updateConnectors({ packages } = {}) {
@@ -1657,12 +1770,20 @@ async function updateConnectors({ packages } = {}) {
     : status.connectors.filter((c) => c.hasUpdate)
 
   if (!targets.length) {
-    return { ok: true, updated: [], message: '所有连接器均已是最新版本', status }
+    const missing = status.connectors.filter((c) => c.needsInstall).map((c) => c.packageName)
+    return {
+      ok: true,
+      updated: [],
+      message: missing.length
+        ? `已安装的连接器均为最新版本；尚未安装：${missing.join(', ')}（传 packages 可一键安装）`
+        : '所有连接器均已是最新版本',
+      status,
+    }
   }
 
   const byDir = new Map()
   for (const t of targets) {
-    const workDir = t.location === 'plugin' ? __dirname : DESKTOP_PROFILE_DIR
+    const workDir = resolveInstallWorkDir(t)
     if (!byDir.has(workDir)) byDir.set(workDir, [])
     byDir.get(workDir).push({ packageName: t.packageName, latestVersion: t.latestVersion || null })
   }
@@ -1672,15 +1793,28 @@ async function updateConnectors({ packages } = {}) {
     const usePnpm = workDir === DESKTOP_PROFILE_DIR && fs.existsSync(path.join(workDir, 'pnpm-lock.yaml'))
     // 有精确最新版本时直接钉版本号，绕开 pnpm minimumReleaseAge 对 @latest 的静默拦截
     const specs = items.map((item) => item.latestVersion ? `${item.packageName}@${item.latestVersion}` : `${item.packageName}@latest`)
-    const cmdLine = usePnpm
-      ? `pnpm add --reporter=append-only ${specs.join(' ')}`
-      : `npm install --no-audit --no-fund ${specs.join(' ')}`
+    const pkgMgr = usePnpm ? 'pnpm' : 'npm'
+    const pkgArgs = usePnpm
+      ? ['add', '--reporter=append-only', ...specs]
+      : ['install', '--no-audit', '--no-fund', ...specs]
+    const cmdLine = `${pkgMgr} ${pkgArgs.join(' ')}`
     const timeoutMs = usePnpm ? 180000 : 120000
     const res = await new Promise((resolve) => {
-      const child = spawn(POWER_SHELL, ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', `Set-Location -LiteralPath '${workDir.replace(/'/g, "''")}'; ${cmdLine}`], {
-        windowsHide: true,
-        stdio: ['ignore', 'pipe', 'pipe'],
-      })
+      // Run npm/pnpm directly inside the target dir — no powershell.exe wrapper — so this works
+      // on Windows/macOS/Linux. `shell` is only needed on Windows to resolve the npm.cmd shim.
+      let child = null
+      try {
+        child = spawn(pkgMgr, pkgArgs, {
+          cwd: workDir,
+          windowsHide: true,
+          shell: process.platform === 'win32',
+          stdio: ['ignore', 'pipe', 'pipe'],
+          env: { ...process.env },
+        })
+      } catch (e) {
+        resolve({ ok: false, error: String(e), command: cmdLine, workDir })
+        return
+      }
       let out = ''
       let err = ''
       const timer = setTimeout(() => { killProcessTree(child); resolve({ ok: false, error: `update timed out (${Math.round(timeoutMs / 1000)}s)` }) }, timeoutMs)
@@ -1722,13 +1856,30 @@ function runSyncRoutes({ dryRun, discover = true } = {}) {
       resolve({ ok: false, error: `sync script not found: ${SYNC_SCRIPT}` })
       return
     }
-    const args = ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', SYNC_SCRIPT, '-DesktopHome', DESKTOP_HOME, '-RoutesDir', ROUTES_DIR]
-    if (discover) args.push('-Discover')
-    if (dryRun) args.push('-DryRun')
-    const child = spawn(POWER_SHELL, args, {
+    // SYNC_MODE === 'node' uses the bundled cross-platform sync-routes.mjs runner on process.execPath;
+    // an explicit NEON_DSH_SYNC_SCRIPT=*.ps1 keeps the PowerShell path.
+    const usesNode = SYNC_MODE === 'node'
+    const args = usesNode
+      ? [SYNC_SCRIPT, '--desktop-home', DESKTOP_HOME, '--routes-dir', ROUTES_DIR]
+      : ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', SYNC_SCRIPT, '-DesktopHome', DESKTOP_HOME, '-RoutesDir', ROUTES_DIR]
+    if (usesNode) {
+      if (discover) args.push('--discover')
+      if (dryRun) args.push('--dry-run')
+    } else {
+      if (discover) args.push('-Discover')
+      if (dryRun) args.push('-DryRun')
+    }
+    const child = spawn(usesNode ? process.execPath : POWER_SHELL, args, {
       windowsHide: true,
       stdio: ['ignore', 'pipe', 'pipe'],
-      env: { ...process.env, NEON_DSH_DESKTOP_HOME: DESKTOP_HOME, NEON_DSH_ROUTES: ROUTES_DIR },
+      env: {
+        ...process.env,
+        NEON_DSH_DESKTOP_HOME: DESKTOP_HOME,
+        NEON_DSH_ROUTES: ROUTES_DIR,
+        NEON_DSH_DSH_HOME: EFFECTIVE_DSH_HOME,
+        NEON_DSH_SYNC_DISCOVER: discover ? '1' : '0',
+        NEON_DSH_SYNC_DRY_RUN: dryRun ? '1' : '0',
+      },
     })
     let stdout = ''
     let stderr = ''
@@ -2525,27 +2676,44 @@ async function runWorker(input, opts = {}) {
     dryRun, noContract, timeoutMs,
   } = input || {}
   const clampedTimeout = Math.min(7200000, Math.max(10000, Number(timeoutMs) || 600000))
-  const args = ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', WORKER_SCRIPT, '-WorkDir', workDir]
+  // WORKER_MODE === 'node' runs the bundled cross-platform dsh-worker.mjs on process.execPath,
+  // which needs no PowerShell (Windows/macOS/Linux). An explicit NEON_DSH_WORKER=*.ps1 keeps
+  // the original PowerShell invocation so existing DSH desktop setups are unaffected.
+  const nodeWorker = WORKER_MODE === 'node'
+  const args = nodeWorker
+    ? [WORKER_SCRIPT]
+    : ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', WORKER_SCRIPT]
+  // PowerShell params stay PascalCase while the .mjs runner takes kebab-case, so both share
+  // one helper instead of duplicating every flag.
+  const toKebab = (name) => name.replace(/([a-z0-9])([A-Z])/g, '$1-$2').toLowerCase()
+  const pushValueArg = (name, value) => {
+    if (value === undefined || value === null || value === '') return
+    args.push(nodeWorker ? '--' + toKebab(name) : '-' + name, String(value))
+  }
+  const pushSwitchArg = (name) => {
+    args.push(nodeWorker ? '--' + toKebab(name) : '-' + name)
+  }
+  pushValueArg('WorkDir', workDir)
   let tmpTaskFile = null
   let tmpOverlayFile = null
   let tmpStatusFile = null
   if (taskFile) {
-    args.push('-TaskFile', taskFile)
+    pushValueArg('TaskFile', taskFile)
   } else if (task) {
     tmpTaskFile = path.join(os.tmpdir(), `neon-dsh-task-${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}.md`)
     fs.writeFileSync(tmpTaskFile, task, 'utf8')
-    args.push('-TaskFile', tmpTaskFile)
+    pushValueArg('TaskFile', tmpTaskFile)
   }
   const cleanup = () => {
     if (tmpTaskFile) { try { fs.unlinkSync(tmpTaskFile) } catch {} }
     if (tmpOverlayFile) { try { fs.unlinkSync(tmpOverlayFile) } catch {} }
   }
-  if (sessionId) args.push('-SessionId', sessionId)
-  if (route) args.push('-Route', route)
-  if (model) args.push('-Model', model)
-  if (thinkingEffort) args.push('-ThinkingEffort', thinkingEffort)
-  if (noContract) args.push('-NoContract')
-  if (dryRun) args.push('-DryRun')
+  if (sessionId) pushValueArg('SessionId', sessionId)
+  if (route) pushValueArg('Route', route)
+  if (model) pushValueArg('Model', model)
+  if (thinkingEffort) pushValueArg('ThinkingEffort', thinkingEffort)
+  if (noContract) pushSwitchArg('NoContract')
+  if (dryRun) pushSwitchArg('DryRun')
 
   if (typeof contextWindow === 'number' && contextWindow > 0) {
     if (!model) {
@@ -2561,7 +2729,7 @@ async function runWorker(input, opts = {}) {
       const text = buildBudgetOverlay(route, model, contextWindow)
       tmpOverlayFile = path.join(os.tmpdir(), `neon-dsh-overlay-${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}.yml`)
       fs.writeFileSync(tmpOverlayFile, text, 'utf8')
-      args.push('-OverlayFile', tmpOverlayFile)
+      pushValueArg('OverlayFile', tmpOverlayFile)
     } catch (err) {
       cleanup()
       return { ok: false, error: String(err && err.message || err) }
@@ -2634,7 +2802,7 @@ async function runWorker(input, opts = {}) {
     try {
       tmpStatusFile = path.join(os.tmpdir(), `neon-dsh-status-${jobId}.json`)
       job.statusFile = tmpStatusFile
-      args.push('-StatusFile', tmpStatusFile)
+      pushValueArg('StatusFile', tmpStatusFile)
     } catch {
       tmpStatusFile = null
       job.statusFile = null
@@ -2663,9 +2831,10 @@ async function runWorker(input, opts = {}) {
     return cancelledReport
   }
 
+  const dshBin = resolveDshBin()
   let child = null
   try {
-    child = spawn(POWER_SHELL, args, {
+    child = spawn(nodeWorker ? process.execPath : POWER_SHELL, args, {
       windowsHide: true,
       stdio: ['ignore', 'pipe', 'pipe'],
       env: {
@@ -2673,7 +2842,9 @@ async function runWorker(input, opts = {}) {
         NEON_DSH_ROUTES: ROUTES_DIR,
         NEON_DSH_DATA_DIR: DATA_DIR,
         NEON_DSH_DESKTOP_HOME: DESKTOP_HOME,
+        NEON_DSH_DSH_HOME: EFFECTIVE_DSH_HOME,
         NEON_DSH_ROOT: DSH_ROOT,
+        ...(dshBin.found ? { NEON_DSH_BIN: dshBin.binPath } : {}),
       },
     })
   } catch (err) {
@@ -3218,7 +3389,14 @@ async function callTool(name, args) {
         type: 'text',
         text: 'Antigravity Connect MultiModel 面板已打开：可查看多账号实时额度、免桌面端管理模型、调整上下文/思考强度、检查连接器更新、查看派单历史并派发编码任务。',
       }],
-      structuredContent: { routes: listRoutes(), prefill: prefills, prefs: saved.prefs, history: saved.history, jobs: jobsSnapshot() },
+      structuredContent: {
+        routes: listRoutes(),
+        prefill: prefills,
+        prefs: saved.prefs,
+        history: saved.history,
+        jobs: jobsSnapshot(),
+        runtime: describeRuntime(),
+      },
       isError: false,
     }
   }

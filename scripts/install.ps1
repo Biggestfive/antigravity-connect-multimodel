@@ -27,25 +27,28 @@ foreach ($item in @('assets', 'resources', 'routes', 'scripts', 'skills', 'plugi
 }
 
 Write-Host "[2/4] Writing mcp_config.json ..."
+$mcpEnv = [ordered]@{
+    NEON_DSH_ROUTES   = '${PLUGIN_ROOT}/routes'
+    NEON_DSH_DATA_DIR = '${PLUGIN_DATA}'
+}
+if ($DesktopHome -and (Test-Path -LiteralPath $DesktopHome)) {
+    $mcpEnv['NEON_DSH_DESKTOP_HOME'] = $DesktopHome
+}
+if ($DshRoot -and (Test-Path -LiteralPath $DshRoot)) {
+    $mcpEnv['NEON_DSH_ROOT'] = $DshRoot
+}
 $mcpConfig = [ordered]@{
     mcpServers = [ordered]@{
         multimodel = [ordered]@{
             command = 'node'
             args    = @('${PLUGIN_ROOT}/server.mjs')
-            env     = [ordered]@{
-                NEON_DSH_WORKER       = '${PLUGIN_ROOT}/scripts/dsh-worker.ps1'
-                NEON_DSH_SYNC_SCRIPT  = '${PLUGIN_ROOT}/scripts/sync-routes.ps1'
-                NEON_DSH_ROUTES       = '${PLUGIN_ROOT}/routes'
-                NEON_DSH_DATA_DIR     = '${PLUGIN_DATA}'
-                NEON_DSH_DESKTOP_HOME = $DesktopHome
-                NEON_DSH_ROOT         = $DshRoot
-            }
+            env     = $mcpEnv
         }
     }
 }
 [IO.File]::WriteAllText((Join-Path $TargetDir 'mcp_config.json'), ($mcpConfig | ConvertTo-Json -Depth 6) + "`n", $utf8NoBom)
 
-Write-Host "[3/4] Installing standalone dependencies (yaml) ..."
+Write-Host "[3/4] Installing standalone dependencies (@deepseek-ai/dsh, yaml, connectors) ..."
 Push-Location -LiteralPath $TargetDir
 try {
     & npm install --no-audit --no-fund
@@ -54,11 +57,15 @@ try {
     Pop-Location
 }
 
-if (-not $SkipSync -and (Test-Path -LiteralPath (Join-Path $DesktopHome 'profiles\desktop\cordis.patch.yml'))) {
-    Write-Host "[4/4] Discovering and syncing connector routes from DSH desktop ..."
-    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $TargetDir 'scripts\sync-routes.ps1') -DesktopHome $DesktopHome -RoutesDir (Join-Path $TargetDir 'routes') -Discover
+if (-not $SkipSync) {
+    Write-Host "[4/4] Syncing connector routes (desktop or standalone mode) ..."
+    $syncArgs = @((Join-Path $TargetDir 'scripts\sync-routes.mjs'), '--routes-dir', (Join-Path $TargetDir 'routes'), '--discover')
+    if ($DesktopHome -and (Test-Path -LiteralPath $DesktopHome)) {
+        $syncArgs += @('--desktop-home', $DesktopHome)
+    }
+    & node @syncArgs
 } else {
-    Write-Host "[4/4] Skipped desktop route sync (pass -DesktopHome when ready)."
+    Write-Host "[4/4] Skipped route sync."
 }
 
 Write-Host "`nInstalled! Restart Antigravity or refresh MCP Servers to activate antigravity-connect-multimodel."

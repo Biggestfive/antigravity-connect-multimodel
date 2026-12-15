@@ -25,9 +25,17 @@
   "scripts": {
     "start": "node server.mjs",
     "test": "node scripts/smoke-test.mjs",
-    "test:v17": "node scripts/test-v17.mjs"
+    "test:v17": "node scripts/test-v17.mjs",
+    "test:standalone": "node scripts/test-standalone.mjs"
   },
   "dependencies": {
+    "@deepseek-ai/dsh": "^0.3.0-rc.2",
     "yaml": "^2.7.0"
+  },
+  "optionalDependencies": {
+    "dsh-connect-doubao": "^0.8.6",
+    "dsh-connect-trae": "^4.19.21",
+    "dsh-connect-workbuddy": "^5.40.1",
+    "dsh-qwenwork-connect": "^3.1.1"
   }
 }
