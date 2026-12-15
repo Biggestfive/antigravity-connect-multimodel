@@ -235,6 +235,7 @@ $contract = @"
 2. 不要 git commit / push / reset / checkout，不要删除任务范围外的文件，不要安装全局软件。
 3. 可以运行任务单允许的测试或构建命令来自检。
 4. 完成后用中文简要汇报：改了哪些文件、各做了什么、自检结果、仍存在的问题。
+5. 若修改或新建 Windows PowerShell 脚本（.ps1，尤其包含中文等非 ASCII 字符），必须使用 UTF-8 with BOM 编码保存，避免 Windows PowerShell 5.1 按 GBK 误解析报语法错。
 ----------------------------------------
 "@
 $fullTask = if ($NoContract -or $SessionId) { $Task } else { "$contract`n$Task" }
@@ -339,6 +340,31 @@ try {
         $diffStat = (git diff --stat 2>$null) -join "`n"
         $ErrorActionPreference = $eapAfter
     }
+
+    # PowerShell 5.1 reads BOM-less .ps1 as GBK: flag changed scripts that carry non-ASCII
+    # bytes but no UTF-8 BOM (they would fail to parse with a syntax error).
+    $warnings = @()
+    foreach ($entry in @($changed)) {
+        $entryLine = [string]$entry
+        if ($entryLine.Length -lt 4) { continue }
+        $rel = $entryLine.Substring(3).Trim()
+        if ($rel -match ' -> (.+)$') { $rel = $Matches[1].Trim() }
+        $rel = $rel.Trim('"')
+        if (-not $rel -or $rel -notmatch '\.ps1$') { continue }
+        $target = if ([IO.Path]::IsPathRooted($rel)) { $rel } else { Join-Path $WorkDir $rel }
+        if (-not (Test-Path -LiteralPath $target -PathType Leaf)) { continue }
+        try {
+            $bytes = [IO.File]::ReadAllBytes($target)
+            $hasBom = ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF)
+            if ($hasBom) { continue }
+            $hasNonAscii = $false
+            foreach ($b in $bytes) { if ($b -ge 0x80) { $hasNonAscii = $true; break } }
+            if ($hasNonAscii) {
+                $warnings += "检测到 .ps1 文件含非 ASCII 字符但缺少 UTF-8 BOM（PowerShell 5.1 可能解析报错）: $rel"
+            }
+        } catch {}
+    }
+
     $stderrTail = if (Test-Path -LiteralPath $errFile) { ((Get-Content -LiteralPath $errFile -Encoding UTF8 -Tail 15) -join "`n") } else { '' }
     $sw.Stop()
 
@@ -357,6 +383,7 @@ try {
         errors         = $errors
         changed        = $changed
         diffStat       = $diffStat
+        warnings       = $warnings
         eventsLog      = $eventsFile
         stderrTail     = $(if ($exit -ne 0) { $stderrTail } else { $null })
     } | ConvertTo-Json -Depth 4

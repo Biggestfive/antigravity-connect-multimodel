@@ -24,7 +24,8 @@
   ],
   "scripts": {
     "start": "node server.mjs",
-    "test": "node scripts/smoke-test.mjs"
+    "test": "node scripts/smoke-test.mjs",
+    "test:v17": "node scripts/test-v17.mjs"
   },
   "dependencies": {
     "yaml": "^2.7.0"

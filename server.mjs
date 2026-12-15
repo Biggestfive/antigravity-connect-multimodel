@@ -116,6 +116,9 @@ function killProcessTree(child) {
 
 const ACTIVE_JOBS = new Map()
 const RECENT_JOBS = []
+const JOB_RESULTS = new Map() // jobId -> final report (FIFO, max 50)
+const JOB_WAITERS = new Map() // jobId -> Set<fn>
+const MAX_JOB_RESULTS = 50
 
 function newJobId() {
   return `job-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`
@@ -130,8 +133,10 @@ function publicJob(job) {
   if (!job) return null
   const startedMs = typeof job.startedAtMs === 'number' ? job.startedAtMs : Date.parse(job.startedAt) || Date.now()
   const endMs = typeof job.finishedAtMs === 'number' ? job.finishedAtMs : Date.now()
-  return {
+  const kind = job.kind || 'single'
+  const out = {
     jobId: job.jobId,
+    kind,
     role: job.role || null,
     route: job.route || null,
     model: job.model || null,
@@ -144,7 +149,14 @@ function publicJob(job) {
     toolCalls: typeof job.toolCalls === 'number' ? job.toolCalls : 0,
     lastEvent: job.lastEvent || '',
     sessionId: job.sessionId || null,
+    hasResult: JOB_RESULTS.has(job.jobId),
+    fallbackUsed: !!job.fallbackUsed,
   }
+  if (kind === 'parallel') {
+    out.progress = job.progress || null
+    out.subJobIds = Array.isArray(job.subJobIds) ? [...job.subJobIds] : undefined
+  }
+  return out
 }
 
 function registerJob(job) {
@@ -152,18 +164,88 @@ function registerJob(job) {
   return job
 }
 
-function finishJob(jobId, status) {
+function storeJobResult(jobId, report) {
+  const key = String(jobId || '').trim()
+  if (!key) return
+  if (JOB_RESULTS.has(key)) {
+    JOB_RESULTS.set(key, report)
+    return
+  }
+  JOB_RESULTS.set(key, report)
+  while (JOB_RESULTS.size > MAX_JOB_RESULTS) {
+    const oldest = JOB_RESULTS.keys().next().value
+    if (oldest === undefined) break
+    JOB_RESULTS.delete(oldest)
+  }
+}
+
+function notifyJobWaiters(jobId, payload) {
+  const key = String(jobId || '').trim()
+  if (!key) return
+  const set = JOB_WAITERS.get(key)
+  if (!set || !set.size) return
+  JOB_WAITERS.delete(key)
+  const body = payload && typeof payload === 'object'
+    ? payload
+    : { done: true, jobId: key, report: JOB_RESULTS.has(key) ? JOB_RESULTS.get(key) : null }
+  for (const fn of [...set]) {
+    try { fn(body) } catch {}
+  }
+}
+
+function waitForJob(jobId, waitMs) {
+  const key = String(jobId || '').trim()
+  const ms = Math.max(0, Number(waitMs) || 0)
+  return new Promise((resolve) => {
+    if (!key || !ACTIVE_JOBS.has(key)) {
+      resolve({ done: true, jobId: key, report: JOB_RESULTS.has(key) ? JOB_RESULTS.get(key) : null })
+      return
+    }
+    let settled = false
+    let timer = null
+    const set = JOB_WAITERS.get(key) || new Set()
+    JOB_WAITERS.set(key, set)
+    const settle = (payload) => {
+      if (settled) return
+      settled = true
+      if (timer) clearTimeout(timer)
+      set.delete(settle)
+      if (set.size === 0 && JOB_WAITERS.get(key) === set) JOB_WAITERS.delete(key)
+      resolve(payload && typeof payload === 'object' ? payload : { done: true, jobId: key })
+    }
+    set.add(settle)
+    timer = setTimeout(() => settle({ done: false, timedOut: true, jobId: key }), ms)
+  })
+}
+
+function finishJob(jobId, status, report) {
   const job = ACTIVE_JOBS.get(jobId)
-  if (!job) return null
+  if (!job) {
+    const hasReport = report !== undefined && report !== null
+    if (hasReport) storeJobResult(jobId, report)
+    notifyJobWaiters(jobId, {
+      done: true,
+      jobId,
+      report: hasReport ? report : (JOB_RESULTS.has(jobId) ? JOB_RESULTS.get(jobId) : null),
+    })
+    return null
+  }
   ACTIVE_JOBS.delete(jobId)
   if (job.status !== 'cancelled') job.status = status || 'done'
   job.finishedAtMs = Date.now()
   job.finishedAt = new Date(job.finishedAtMs).toISOString()
   if (job.status === 'running') job.status = status || 'done'
+  if (report !== undefined && report !== null) storeJobResult(jobId, report)
   const snapshot = publicJob(job)
   RECENT_JOBS.unshift(snapshot)
   if (RECENT_JOBS.length > MAX_RECENT_JOBS) RECENT_JOBS.length = MAX_RECENT_JOBS
   if (job.statusFile) { try { fs.unlinkSync(job.statusFile) } catch {} }
+  notifyJobWaiters(jobId, {
+    done: true,
+    jobId,
+    report: report !== undefined && report !== null ? report : (JOB_RESULTS.has(jobId) ? JOB_RESULTS.get(jobId) : null),
+    job: snapshot,
+  })
   return snapshot
 }
 
@@ -188,6 +270,42 @@ function jobsSnapshot() {
   }
 }
 
+function getJobPublicById(jobId) {
+  const key = String(jobId || '').trim()
+  if (!key) return null
+  const active = ACTIVE_JOBS.get(key)
+  if (active) return { job: publicJob(active), done: false }
+  const recent = RECENT_JOBS.find((j) => j && j.jobId === key)
+  if (recent) {
+    return { job: { ...recent, hasResult: JOB_RESULTS.has(key) || !!recent.hasResult }, done: true }
+  }
+  if (JOB_RESULTS.has(key)) {
+    const report = JOB_RESULTS.get(key)
+    return {
+      job: {
+        jobId: key,
+        kind: 'single',
+        role: null,
+        route: (report && report.route) || null,
+        model: (report && report.model) || null,
+        workDir: null,
+        taskSummary: '',
+        startedAt: null,
+        finishedAt: null,
+        durationMs: typeof (report && report.durationMs) === 'number' ? report.durationMs : null,
+        status: (report && report.ok === false) ? 'failed' : 'done',
+        toolCalls: (report && report.toolCalls) || 0,
+        lastEvent: '',
+        sessionId: (report && report.sessionId) || null,
+        hasResult: true,
+        fallbackUsed: !!(report && report.fallbackUsed),
+      },
+      done: true,
+    }
+  }
+  return null
+}
+
 function cancelJob(jobId) {
   const key = String(jobId || '').trim()
   if (!key) return { ok: false, error: 'jobId is required for action=cancel' }
@@ -200,6 +318,21 @@ function cancelJob(jobId) {
   if (job.status !== 'running') {
     return { ok: false, error: `job is not running (status: ${job.status})`, job: publicJob(job) }
   }
+  if (job.kind === 'parallel') {
+    job.cancelled = true
+    job.status = 'cancelled'
+    job.lastEvent = '已请求中止并行批次'
+    if (Array.isArray(job.subJobIds)) {
+      for (const subId of job.subJobIds) {
+        const sub = ACTIVE_JOBS.get(subId)
+        if (sub && sub.status === 'running') {
+          try { cancelJob(subId) } catch {}
+        }
+      }
+    }
+    return { ok: true, jobId: key, status: 'cancelled', job: publicJob(job) }
+  }
+  job.cancelled = true
   job.status = 'cancelled'
   job.lastEvent = '已请求中止任务'
   killProcessTree(job.child)
@@ -333,14 +466,59 @@ function loadYaml() {
 }
 
 // Extract route model metadata from a route yml (YAML parse; line-scan fallback).
+function routeEntryMatchesId(id, pluginId) {
+  return typeof id === 'string' && (id === pluginId || id.startsWith('dsh-connect'))
+}
+
+// Plain-object YAML docs may wrap route entries as `- insert: [...]` (cordis patch format).
+function findRouteEntryPlain(doc, pluginId) {
+  const items = Array.isArray(doc) ? doc : []
+  const scan = (list) => {
+    if (!Array.isArray(list)) return null
+    for (const item of list) {
+      if (!item || typeof item !== 'object') continue
+      if (routeEntryMatchesId(item.id, pluginId)) return item
+      if (Array.isArray(item.insert)) {
+        for (const inner of item.insert) {
+          if (inner && typeof inner === 'object' && routeEntryMatchesId(inner.id, pluginId)) return inner
+        }
+      } else if (item.insert && typeof item.insert === 'object' && routeEntryMatchesId(item.insert.id, pluginId)) {
+        return item.insert
+      }
+    }
+    return null
+  }
+  return scan(items)
+}
+
+// AST-node version of findRouteEntryPlain for yaml.parseDocument() results.
+function findRouteEntryAst(doc, pluginId) {
+  const contents = doc && doc.contents
+  if (!contents || !Array.isArray(contents.items)) return null
+  const matchId = (node) => node && typeof node.get === 'function' && routeEntryMatchesId(node.get('id'), pluginId)
+  for (const it of contents.items) {
+    if (!it || typeof it.get !== 'function') continue
+    if (matchId(it)) return it
+    let insert = null
+    try { insert = it.get('insert', true) } catch { insert = null }
+    if (insert && Array.isArray(insert.items)) {
+      for (const inner of insert.items) {
+        if (matchId(inner)) return inner
+      }
+    }
+  }
+  return null
+}
+
 function parseRoute(file, route) {
   const text = fs.readFileSync(file, 'utf8')
   const yaml = loadYaml()
   if (yaml) {
     try {
       const doc = yaml.parse(text)
-      const entries = Array.isArray(doc) ? doc : []
-      const entry = entries.find((e) => e && typeof e.id === 'string' && e.id.startsWith('dsh-connect'))
+      let pluginId = `dsh-connect-${route}`
+      try { pluginId = resolveConnectorMeta(route).pluginId || pluginId } catch {}
+      const entry = findRouteEntryPlain(doc, pluginId)
       const regions = (entry && entry.config && entry.config.regions) || {}
       let regionName = null
       let region = null
@@ -1626,7 +1804,7 @@ function getRouteCatalog(route) {
   const file = path.join(ROUTES_DIR, `${key}.yml`)
   if (!fs.existsSync(file)) throw new Error(`route file not found: ${file}`)
   const doc = yaml.parse(fs.readFileSync(file, 'utf8'))
-  const entry = (Array.isArray(doc) ? doc : []).find((e) => e && (e.id === pluginId || (typeof e.id === 'string' && e.id.startsWith('dsh-connect'))))
+  const entry = findRouteEntryPlain(doc, pluginId)
   const regions = (entry && entry.config && entry.config.regions) || {}
   const regionName = regions.cn ? 'cn' : Object.keys(regions)[0]
   const region = regionName ? regions[regionName] : null
@@ -1691,9 +1869,7 @@ function setRouteEnabledModels(route, enabledModelIds) {
   } catch {}
 
   const doc = yaml.parseDocument(fs.readFileSync(file, 'utf8'))
-  const entry = doc.contents && Array.isArray(doc.contents.items)
-    ? doc.contents.items.find((it) => it && typeof it.get === 'function' && (it.get('id') === pluginId || String(it.get('id') || '').startsWith('dsh-connect')))
-    : null
+  const entry = findRouteEntryAst(doc, pluginId)
   if (!entry) throw new Error(`entry ${pluginId} not found in ${key}.yml`)
   const cfg = entry.get('config')
   const regions = cfg && cfg.get('regions', true)
@@ -1713,10 +1889,7 @@ function buildBudgetOverlay(route, model, contextWindow) {
   const file = path.join(ROUTES_DIR, `${key}.yml`)
   if (!fs.existsSync(file)) throw new Error(`route file not found: ${file}`)
   const doc = yaml.parseDocument(fs.readFileSync(file, 'utf8'))
-  let entry = null
-  if (doc.contents && Array.isArray(doc.contents.items)) {
-    entry = doc.contents.items.find((it) => it && typeof it.get === 'function' && (it.get('id') === pluginId || String(it.get('id') || '').startsWith('dsh-connect')))
-  }
+  const entry = findRouteEntryAst(doc, pluginId)
   if (!entry) throw new Error(`entry ${pluginId} not found in ${key}.yml`)
   if (pluginId === 'llm-qwenwork') {
     entry.setIn(['config', 'generation', 'contextWindowTier'], contextWindow)
@@ -1738,7 +1911,388 @@ function buildBudgetOverlay(route, model, contextWindow) {
   return doc.toString()
 }
 
-async function runWorker(input) {
+// ---------- input normalization & failover helpers ----------
+
+function toFiniteNumber(v) {
+  if (typeof v === 'number') return Number.isFinite(v) ? v : null
+  if (typeof v === 'string' && v.trim()) {
+    const n = Number(v.trim())
+    return Number.isFinite(n) ? n : null
+  }
+  return null
+}
+
+// Normalize a fallback list (array / JSON string / single route string / object) into
+// [{ route, model?, thinkingEffort?, contextWindow? }, ...].
+function normalizeFallbackInput(raw) {
+  const out = []
+  const pushEntry = (entry, where) => {
+    if (entry === undefined || entry === null) return
+    if (typeof entry === 'string') {
+      const s = entry.trim()
+      if (!s) return
+      if (s.startsWith('{') || s.startsWith('[')) {
+        let parsed
+        try { parsed = JSON.parse(s) } catch (err) { throw new Error(`${where} 不是有效的 JSON：${err.message}`) }
+        if (Array.isArray(parsed)) parsed.forEach((x, i) => pushEntry(x, `${where}[${i}]`))
+        else pushEntry(parsed, where)
+        return
+      }
+      out.push({ route: s })
+      return
+    }
+    if (Array.isArray(entry)) {
+      entry.forEach((x, i) => pushEntry(x, `${where}[${i}]`))
+      return
+    }
+    if (typeof entry === 'object') {
+      const route = typeof entry.route === 'string' ? entry.route.trim() : ''
+      if (!route) return
+      const item = { route }
+      if (typeof entry.model === 'string' && entry.model.trim()) item.model = entry.model.trim()
+      else if (entry.model !== undefined && entry.model !== null) {
+        const m = String(entry.model).trim()
+        if (m) item.model = m
+      }
+      if (typeof entry.thinkingEffort === 'string' && entry.thinkingEffort.trim()) item.thinkingEffort = entry.thinkingEffort.trim()
+      const cw = toFiniteNumber(entry.contextWindow)
+      if (cw !== null) item.contextWindow = cw
+      out.push(item)
+    }
+  }
+  if (raw === undefined || raw === null || raw === '') return out
+  if (typeof raw === 'string') {
+    const s = raw.trim()
+    if (!s) return out
+    if (s.startsWith('[') || s.startsWith('{')) {
+      let parsed
+      try { parsed = JSON.parse(s) } catch (err) { throw new Error(`fallback 不是有效的 JSON：${err.message}`) }
+      pushEntry(parsed, 'fallback')
+    } else {
+      pushEntry(s, 'fallback')
+    }
+    return out
+  }
+  pushEntry(raw, 'fallback')
+  return out
+}
+
+// Lenient parser/validator for deepseek_parallel tasks: tolerates JSON-string tasks,
+// JSON-string allowPaths, numeric strings, and per-task fallback strings.
+function normalizeParallelTasks(rawTasks, defaultWorkDir) {
+  let list = rawTasks
+  if (typeof list === 'string') {
+    const s = list.trim()
+    if (!s) return { ok: false, error: 'tasks must be a non-empty array / tasks 必须是非空数组', errors: ['tasks must be a non-empty array'], tasks: [] }
+    try { list = JSON.parse(s) } catch (err) {
+      const msg = `tasks 不是有效的 JSON 数组（tasks is not a valid JSON array）：${err.message}`
+      return { ok: false, error: msg, errors: [msg], tasks: [] }
+    }
+  }
+  if (!Array.isArray(list) || !list.length) {
+    const msg = 'tasks must be a non-empty array / tasks 必须是非空数组'
+    return { ok: false, error: msg, errors: [msg], tasks: [] }
+  }
+  const defDir = typeof defaultWorkDir === 'string' ? defaultWorkDir.trim() : ''
+  const errors = []
+  const tasks = []
+  for (let i = 0; i < list.length; i++) {
+    const where = `tasks[${i}]`
+    let t = list[i]
+    if (typeof t === 'string') {
+      const s = t.trim()
+      try { t = JSON.parse(s) } catch (err) {
+        errors.push(`${where} 不是有效的 JSON 对象（${where} is not a valid JSON object）：${err.message}`)
+        continue
+      }
+    }
+    if (!t || typeof t !== 'object' || Array.isArray(t)) {
+      errors.push(`${where} 必须是对象（${where} must be an object）`)
+      continue
+    }
+    const id = (typeof t.id === 'string' && t.id.trim()) ? t.id.trim() : `subagent-${i + 1}`
+    const role = (typeof t.role === 'string' && t.role.trim()) ? t.role.trim() : id
+    const workDir = (typeof t.workDir === 'string' && t.workDir.trim()) ? t.workDir.trim() : defDir
+    const task = typeof t.task === 'string' ? t.task : (t.task !== undefined && t.task !== null ? String(t.task) : undefined)
+    const taskFile = (typeof t.taskFile === 'string' && t.taskFile.trim()) ? t.taskFile.trim() : undefined
+    if (!workDir) errors.push(`${where}.workDir 缺失：请提供 ${where}.workDir 或 defaultWorkDir（${where}.workDir is required）`)
+    if (!task && !taskFile) errors.push(`${where}.task 缺失：请提供 ${where}.task 或 ${where}.taskFile（${where}.task is required）`)
+
+    let allowPaths
+    const rawAllow = t.allowPaths
+    if (rawAllow !== undefined && rawAllow !== null) {
+      let val = rawAllow
+      if (typeof val === 'string') {
+        const s = val.trim()
+        if (s.startsWith('[')) {
+          try { val = JSON.parse(s) } catch { val = [s] }
+        } else if (s) {
+          val = [s]
+        } else {
+          val = []
+        }
+      }
+      if (Array.isArray(val)) allowPaths = val.map((x) => String(x || '').trim()).filter(Boolean)
+    }
+
+    let fallback
+    if (t.fallback !== undefined && t.fallback !== null) {
+      try { fallback = normalizeFallbackInput(t.fallback) } catch (err) {
+        errors.push(`${where}.fallback 解析失败（${where}.fallback is invalid）：${err.message}`)
+        fallback = undefined
+      }
+    }
+    const contextWindow = toFiniteNumber(t.contextWindow)
+    const timeoutMs = toFiniteNumber(t.timeoutMs)
+    tasks.push({
+      id,
+      role,
+      workDir,
+      task,
+      taskFile,
+      allowPaths,
+      route: typeof t.route === 'string' ? (t.route.trim() || undefined) : undefined,
+      model: typeof t.model === 'string' ? (t.model.trim() || undefined) : undefined,
+      thinkingEffort: typeof t.thinkingEffort === 'string' ? (t.thinkingEffort.trim() || undefined) : undefined,
+      contextWindow: contextWindow !== null ? contextWindow : undefined,
+      sessionId: t.sessionId,
+      dryRun: t.dryRun,
+      noContract: t.noContract,
+      timeoutMs: timeoutMs !== null ? timeoutMs : undefined,
+      fallback,
+      autoFallback: t.autoFallback,
+    })
+  }
+  if (errors.length) return { ok: false, error: errors.join('；'), errors, tasks }
+  return { ok: true, tasks }
+}
+
+function validateWorkerInput(input) {
+  const inp = input || {}
+  if (!inp.workDir) return 'workDir is required'
+  if (!inp.task && !inp.taskFile) return 'Provide task or taskFile'
+  if (typeof inp.contextWindow === 'number' && inp.contextWindow > 0) {
+    if (!inp.model) return 'contextWindow requires model'
+    const route = inp.route
+    const { meta } = resolveConnectorMeta(route)
+    if (!route || route === 'auto' || (meta && meta.supportsContextOverride === false)) {
+      return `contextWindow override is not supported for route '${route || 'auto'}'`
+    }
+  }
+  return null
+}
+
+const MODEL_EQUIVALENCE_GROUPS = [
+  ['deepseek-v4.1-flash', 'deepseek-flash'],
+  ['deepseek-v4-pro'],
+  ['minimax-m4'],
+  ['kimi-k3.1-pro'],
+  ['glm-5.4'],
+  ['qwen4-max'],
+  ['hy4flash-free', 'flash'],
+]
+
+function classifyFailoverError(report) {
+  if (!report || typeof report !== 'object') return null
+  const parts = []
+  const push = (v) => {
+    if (v === undefined || v === null) return
+    if (typeof v === 'string') { parts.push(v); return }
+    if (typeof v === 'number' || typeof v === 'boolean') { parts.push(String(v)); return }
+    if (Array.isArray(v)) { for (const x of v) push(x); return }
+    if (typeof v === 'object') { try { parts.push(JSON.stringify(v)) } catch {} }
+  }
+  push(report.error)
+  push(report.errors)
+  push(report.final)
+  push(report.stderrTail)
+  const text = parts.join('\n')
+  if (!text) return null
+  if (/(?:^|[^\d])402(?:[^\d]|$)|hard_credit|insufficient_credit|insufficient credit|quota_exceeded|insufficient_quota|余额不足|积分不足/i.test(text)) return 'credit_402'
+  if (/(?:^|[^\d])429(?:[^\d]|$)|soft_rate|rate_limit|rate limit|too many requests|throttl/i.test(text)) return 'rate_limit_429'
+  if (/(?:^|[^\d])503(?:[^\d]|$)|(?:^|[^\d])502(?:[^\d]|$)|service unavailable|overloaded/i.test(text)) return 'service_503'
+  return null
+}
+
+function buildFallbackCandidates(input) {
+  const inp = input || {}
+  const hasExplicit = inp.fallback !== undefined && inp.fallback !== null && !(typeof inp.fallback === 'string' && inp.fallback.trim() === '')
+  if (hasExplicit) {
+    let list = []
+    try { list = normalizeFallbackInput(inp.fallback) } catch { list = [] }
+    return list.filter((c) => c && c.route).map((c) => ({
+      route: c.route,
+      model: c.model || null,
+      thinkingEffort: c.thinkingEffort || inp.thinkingEffort || null,
+      contextWindow: typeof c.contextWindow === 'number'
+        ? c.contextWindow
+        : (typeof inp.contextWindow === 'number' ? inp.contextWindow : null),
+    }))
+  }
+  if (inp.autoFallback === false) return []
+  const currentRoute = String(inp.route || '').trim().toLowerCase()
+  const currentModel = inp.model ? String(inp.model).trim() : ''
+  const findEquivalent = (models, wanted) => {
+    if (!wanted) return null
+    const w = String(wanted).trim().toLowerCase()
+    const exact = models.find((m) => String(m && m.id || '').toLowerCase() === w)
+    if (exact) return exact
+    const group = MODEL_EQUIVALENCE_GROUPS.find((g) => g.some((x) => x.toLowerCase() === w))
+    if (!group) return null
+    const set = new Set(group.map((x) => x.toLowerCase()))
+    return models.find((m) => set.has(String(m && m.id || '').toLowerCase())) || null
+  }
+  const candidates = []
+  let routes = []
+  try { routes = listRoutes() } catch { routes = [] }
+  for (const r of routes) {
+    if (!r) continue
+    if (r.kind === 'official') continue
+    if (r.autoEligible === false) continue
+    const routeKey = String(r.route || '').toLowerCase()
+    if (!routeKey) continue
+    if (routeKey === 'apikey' || routeKey === 'account') continue
+    if (routeKey === currentRoute) continue
+    const models = Array.isArray(r.models) ? r.models : []
+    let matched = null
+    if (currentModel) {
+      matched = findEquivalent(models, currentModel)
+      if (!matched) continue
+    } else {
+      matched = models[0] || null
+      if (!matched) continue
+    }
+    candidates.push({
+      route: r.route,
+      model: matched ? matched.id : null,
+      thinkingEffort: inp.thinkingEffort || null,
+      contextWindow: typeof inp.contextWindow === 'number' ? inp.contextWindow : null,
+    })
+  }
+  return candidates
+}
+
+function failoverEligible(input, report) {
+  if (!report || typeof report !== 'object') return false
+  if (input && input.dryRun) return false
+  if (report.ok !== false) return false
+  if (report.cancelled) return false
+  if ((report.toolCalls || 0) !== 0) return false
+  if (Array.isArray(report.changed) && report.changed.length > 0) return false
+  return true
+}
+
+function reportFinalStatus(report) {
+  if (!report || typeof report !== 'object') return 'failed'
+  if (report.cancelled) return 'cancelled'
+  if (report.killed) return 'timeout'
+  if (report.ok === false || report.error) return 'failed'
+  return 'done'
+}
+
+async function runWorkerWithFallback(input, opts = {}) {
+  const options = (opts && typeof opts === 'object') ? opts : {}
+  const jobId = options.jobId || newJobId()
+  const baseInput = { ...(input || {}) }
+  const preJob = ACTIVE_JOBS.get(jobId)
+  if (preJob && (preJob.cancelled || preJob.status === 'cancelled')) {
+    const cancelledReport = {
+      ok: false,
+      cancelled: true,
+      error: 'job cancelled',
+      jobId,
+      route: baseInput.route || 'auto',
+      model: baseInput.model || null,
+      toolCalls: 0,
+      changed: [],
+    }
+    storeJobResult(jobId, cancelledReport)
+    if (ACTIVE_JOBS.has(jobId)) finishJob(jobId, 'cancelled', cancelledReport)
+    return cancelledReport
+  }
+  const candidates = buildFallbackCandidates(baseInput)
+  const attempts = []
+  let didFallback = false
+  let currentInput = { ...baseInput }
+  let report = await runWorker(currentInput, {
+    jobId,
+    reuseJob: !!options.reuseJob,
+    keepActiveOnRetry: true,
+    kind: options.kind || 'single',
+  })
+  const recordAttempt = (rep, inp) => {
+    const ok = !!rep && rep.ok !== false
+    const cls = ok ? null : classifyFailoverError(rep)
+    const errorText = ok ? null : ((rep && (rep.error || (Array.isArray(rep.errors) && rep.errors[0]))) || null)
+    attempts.push({
+      route: (rep && rep.route) || (inp && inp.route) || 'auto',
+      model: (rep && rep.model) || (inp && inp.model) || null,
+      ok,
+      reason: ok ? null : (cls || 'error'),
+      error: errorText ? String(errorText) : null,
+      durationMs: typeof (rep && rep.durationMs) === 'number' ? rep.durationMs : null,
+    })
+    return cls
+  }
+  let failReason = recordAttempt(report, currentInput)
+  if (candidates.length && failoverEligible(baseInput, report) && failReason) {
+    for (const cand of candidates) {
+      const liveJob = ACTIVE_JOBS.get(jobId)
+      if (liveJob && (liveJob.cancelled || liveJob.status === 'cancelled')) break
+      const retryInput = { ...baseInput }
+      delete retryInput.sessionId
+      retryInput.route = cand.route
+      if (cand.model) {
+        retryInput.model = cand.model
+        if (cand.thinkingEffort) retryInput.thinkingEffort = cand.thinkingEffort
+      } else {
+        delete retryInput.model
+        delete retryInput.thinkingEffort
+        delete retryInput.contextWindow
+      }
+      const candMeta = resolveConnectorMeta(cand.route).meta
+      const noCtx = !!(candMeta && candMeta.supportsContextOverride === false)
+      const nextCtx = typeof cand.contextWindow === 'number' ? cand.contextWindow : baseInput.contextWindow
+      if (noCtx || nextCtx === undefined || nextCtx === null) delete retryInput.contextWindow
+      else retryInput.contextWindow = nextCtx
+      if (liveJob) {
+        liveJob.route = cand.route
+        liveJob.model = cand.model || null
+        liveJob.fallbackUsed = true
+        liveJob.lastEvent = `故障切换(${failReason}) → ${cand.route}/${cand.model || 'default'}`
+      }
+      didFallback = true
+      currentInput = retryInput
+      report = await runWorker(currentInput, {
+        jobId,
+        reuseJob: true,
+        keepActiveOnRetry: true,
+        kind: options.kind || 'single',
+      })
+      const nextCls = recordAttempt(report, currentInput)
+      if (!failoverEligible(baseInput, report)) break
+      const nextReason = nextCls || classifyFailoverError(report)
+      if (!nextReason) break
+      failReason = nextReason
+    }
+  }
+  const finalReport = { ...report }
+  if (didFallback) {
+    finalReport.fallbackUsed = true
+    finalReport.attempts = attempts
+  }
+  finalReport.jobId = jobId
+  if (!finalReport.route) finalReport.route = currentInput.route || 'auto'
+  if (!finalReport.model && currentInput.model) finalReport.model = currentInput.model
+  storeJobResult(jobId, finalReport)
+  const liveJob = ACTIVE_JOBS.get(jobId)
+  if (liveJob) finishJob(jobId, reportFinalStatus(finalReport), finalReport)
+  return finalReport
+}
+
+async function runWorker(input, opts = {}) {
+  const options = (opts && typeof opts === 'object') ? opts : {}
+  const attemptStartedMs = Date.now()
   const {
     task, taskFile, workDir, sessionId, route, model, thinkingEffort, contextWindow,
     dryRun, noContract, timeoutMs,
@@ -1788,24 +2342,67 @@ async function runWorker(input) {
   }
 
   // ---------- live job registration ----------
-  const jobId = newJobId()
   const wantsQuota = !dryRun
-  const job = registerJob({
-    jobId,
-    role: (input && input.role) || null,
-    route: route || 'auto',
-    model: model || null,
-    workDir: workDir || null,
-    taskSummary: summarizeTask(input),
-    startedAtMs: Date.now(),
-    startedAt: new Date().toISOString(),
-    status: 'running',
-    toolCalls: 0,
-    lastEvent: '启动 worker...',
-    sessionId: null,
-    child: null,
-    statusFile: null,
-  })
+  let jobId = options.jobId || null
+  let job = null
+  if (jobId && (options.reuseJob || ACTIVE_JOBS.has(jobId))) {
+    job = ACTIVE_JOBS.get(jobId) || null
+  }
+  if (!job) {
+    jobId = jobId || newJobId()
+    job = ACTIVE_JOBS.get(jobId) || null
+  }
+  if (job) {
+    if (job.cancelled || job.status === 'cancelled') {
+      cleanup()
+      const cancelledReport = {
+        ok: false,
+        cancelled: true,
+        error: 'job cancelled',
+        jobId,
+        route: route || 'auto',
+        model: model || null,
+        toolCalls: 0,
+        changed: [],
+        durationMs: 0,
+      }
+      if (!options.keepActiveOnRetry) finishJob(jobId, 'cancelled', cancelledReport)
+      return cancelledReport
+    }
+    if (job.statusFile) { try { fs.unlinkSync(job.statusFile) } catch {} }
+    if (!job.startedAtMs) job.startedAtMs = Date.now()
+    if (!job.startedAt) job.startedAt = new Date(job.startedAtMs).toISOString()
+    job.kind = job.kind || options.kind || 'single'
+    job.role = (input && input.role) || job.role || null
+    job.route = route || 'auto'
+    job.model = model || null
+    job.workDir = workDir || job.workDir || null
+    job.taskSummary = summarizeTask(input)
+    job.status = 'running'
+    job.toolCalls = 0
+    job.lastEvent = '启动 worker...'
+    job.sessionId = null
+    job.child = null
+    job.statusFile = null
+  } else {
+    job = registerJob({
+      jobId,
+      kind: options.kind || 'single',
+      role: (input && input.role) || null,
+      route: route || 'auto',
+      model: model || null,
+      workDir: workDir || null,
+      taskSummary: summarizeTask(input),
+      startedAtMs: Date.now(),
+      startedAt: new Date().toISOString(),
+      status: 'running',
+      toolCalls: 0,
+      lastEvent: '启动 worker...',
+      sessionId: null,
+      child: null,
+      statusFile: null,
+    })
+  }
   if (!dryRun) {
     try {
       tmpStatusFile = path.join(os.tmpdir(), `neon-dsh-status-${jobId}.json`)
@@ -1819,6 +2416,25 @@ async function runWorker(input) {
 
   // ---------- quota before (best effort, never blocks long) ----------
   const quotaBefore = wantsQuota ? await sampleRouteQuotaNumber(route) : null
+  if (job.cancelled || job.status === 'cancelled') {
+    cleanup()
+    const cancelledReport = {
+      ok: false,
+      cancelled: true,
+      error: 'job cancelled',
+      jobId,
+      route: route || 'auto',
+      model: model || null,
+      toolCalls: 0,
+      changed: [],
+      durationMs: Math.max(0, Date.now() - attemptStartedMs),
+      quotaBefore,
+      quotaAfter: null,
+      quotaDelta: null,
+    }
+    if (!options.keepActiveOnRetry) finishJob(jobId, 'cancelled', cancelledReport)
+    return cancelledReport
+  }
 
   let child = null
   try {
@@ -1835,8 +2451,21 @@ async function runWorker(input) {
     })
   } catch (err) {
     cleanup()
-    finishJob(jobId, 'failed')
-    return { ok: false, error: String(err && err.message || err), jobId, quotaBefore, quotaAfter: null, quotaDelta: null }
+    const spawnErrReport = {
+      ok: false,
+      error: String(err && err.message || err),
+      jobId,
+      route: route || 'auto',
+      model: model || null,
+      cancelled: false,
+      toolCalls: 0,
+      durationMs: Math.max(0, Date.now() - attemptStartedMs),
+      quotaBefore,
+      quotaAfter: null,
+      quotaDelta: null,
+    }
+    if (!options.keepActiveOnRetry) finishJob(jobId, 'failed', spawnErrReport)
+    return spawnErrReport
   }
   job.child = child
   job.lastEvent = 'worker 已启动'
@@ -1902,7 +2531,7 @@ async function runWorker(input) {
   if (job.status === 'cancelled') finalStatus = 'cancelled'
   else if (outcome && outcome.killed) finalStatus = 'timeout'
   else if (!outcome || outcome.ok === false || outcome.error) finalStatus = 'failed'
-  finishJob(jobId, finalStatus)
+  if (!options.keepActiveOnRetry) finishJob(jobId, finalStatus)
 
   // ---------- quota after ----------
   const quotaAfter = wantsQuota ? await sampleRouteQuotaNumber((outcome && outcome.route) || route) : null
@@ -1910,6 +2539,11 @@ async function runWorker(input) {
 
   const report = { ...outcome }
   report.jobId = jobId
+  if (!report.route) report.route = route || 'auto'
+  if (!report.model && model) report.model = model
+  report.toolCalls = typeof report.toolCalls === 'number' ? report.toolCalls : (job.toolCalls || 0)
+  report.cancelled = finalStatus === 'cancelled' || report.cancelled === true
+  if (typeof report.durationMs !== 'number') report.durationMs = Math.max(0, Date.now() - attemptStartedMs)
   report.quotaBefore = quotaBefore
   report.quotaAfter = quotaAfter
   report.quotaDelta = quotaDelta
@@ -1925,26 +2559,43 @@ function extractGitPath(statusLine) {
   return (arrow >= 0 ? s.slice(arrow + 4).trim() : s).replace(/^"|"$/g, '')
 }
 
-async function runParallelTasks({ tasks, defaultWorkDir, maxConcurrency }) {
+async function runParallelTasks({ tasks, defaultWorkDir, maxConcurrency, batchJob }) {
   const startedAt = Date.now()
   const limit = Math.max(1, Math.min(8, Number(maxConcurrency) || 4))
   const results = new Array(tasks.length)
   let nextIdx = 0
 
+  const bumpProgress = (id, ok) => {
+    if (!batchJob) return
+    if (!batchJob.progress || typeof batchJob.progress !== 'object') {
+      batchJob.progress = { total: tasks.length, completed: 0, succeeded: 0, failed: 0 }
+    }
+    const p = batchJob.progress
+    p.total = tasks.length
+    p.completed = (Number(p.completed) || 0) + 1
+    if (ok) p.succeeded = (Number(p.succeeded) || 0) + 1
+    else p.failed = (Number(p.failed) || 0) + 1
+    batchJob.lastEvent = `子任务 ${id} ${ok ? '完成' : '失败'} (${p.completed}/${p.total})`
+  }
+
   async function workerLoop() {
     while (true) {
+      if (batchJob && batchJob.cancelled) break
       const idx = nextIdx++
       if (idx >= tasks.length) break
+      if (batchJob && batchJob.cancelled) break
       const t = tasks[idx] || {}
       const id = t.id || `subagent-${idx + 1}`
       const role = t.role || id
       const workDir = t.workDir || defaultWorkDir
       if (!workDir) {
         results[idx] = { id, role, ok: false, error: 'workDir is required (either per-task or defaultWorkDir)' }
+        bumpProgress(id, false)
         continue
       }
       if (!t.task && !t.taskFile) {
         results[idx] = { id, role, ok: false, error: 'task or taskFile is required' }
+        bumpProgress(id, false)
         continue
       }
       let taskText = t.task
@@ -1965,19 +2616,37 @@ async function runParallelTasks({ tasks, defaultWorkDir, maxConcurrency }) {
         dryRun: t.dryRun,
         noContract: t.noContract,
         timeoutMs: t.timeoutMs,
+        fallback: (t.fallback !== undefined && t.fallback !== null) ? t.fallback : undefined,
+        autoFallback: t.autoFallback,
+      }
+      const subJobId = newJobId()
+      if (batchJob) {
+        if (!Array.isArray(batchJob.subJobIds)) batchJob.subJobIds = []
+        batchJob.subJobIds.push(subJobId)
+        batchJob.lastEvent = `启动子任务 ${id} (${t.route || 'auto'}/${t.model || 'default'})`
       }
       try {
-        const report = await runWorker(input)
+        const report = await runWorkerWithFallback(input, { jobId: subJobId, kind: 'single' })
         recordDispatchHistory(input, report)
         results[idx] = { id, role, ...report }
+        bumpProgress(id, !!(report && report.ok))
       } catch (err) {
         results[idx] = { id, role, ok: false, error: String(err && err.message || err) }
+        bumpProgress(id, false)
       }
     }
   }
 
   const workers = Array.from({ length: Math.min(limit, tasks.length) }, () => workerLoop())
   await Promise.all(workers)
+
+  for (let i = 0; i < tasks.length; i++) {
+    if (!results[i]) {
+      const t = tasks[i] || {}
+      const id = t.id || `subagent-${i + 1}`
+      results[i] = { id, role: t.role || id, ok: false, cancelled: true, error: 'batch cancelled before start' }
+    }
+  }
 
   // Detect cross-subagent file conflicts
   const fileOwners = new Map()
@@ -1995,6 +2664,11 @@ async function runParallelTasks({ tasks, defaultWorkDir, maxConcurrency }) {
     if (owners.length > 1) conflicts.push({ file, subagents: owners })
   }
   const succeeded = results.filter((r) => r && r.ok).length
+  if (batchJob) {
+    batchJob.lastEvent = batchJob.cancelled
+      ? `批次已取消：已完成 ${succeeded}/${results.length}`
+      : `批次完成：成功 ${succeeded}/${results.length}`
+  }
 
   // Aggregate measured quota consumption (per-route window: first sample before → last sample after).
   const perRoute = new Map()
@@ -2117,6 +2791,23 @@ const TOOLS = [
         dryRun: { type: 'boolean', description: 'Only validate inputs/config, do not call a model.' },
         noContract: { type: 'boolean', description: 'Do not prepend the worker contract.' },
         timeoutMs: { type: 'integer', description: 'Worker timeout in ms (default 600000, max 7200000).' },
+        async: { type: 'boolean', description: 'Start asynchronously and return a jobId immediately; fetch the result later with multimodel_jobs (action=wait/result/status).' },
+        fallback: {
+          type: 'array',
+          description: 'Ordered fallback channels used for auto-failover on 402/429/5xx errors before any tool call.',
+          items: {
+            type: 'object',
+            properties: {
+              route: { type: 'string', description: 'Fallback channel route id.' },
+              model: { type: 'string', description: 'Fallback model id.' },
+              thinkingEffort: { type: 'string', description: 'Thinking effort for the fallback model.' },
+              contextWindow: { type: 'integer', description: 'Context window override for the fallback channel.' },
+            },
+            required: ['route'],
+            additionalProperties: true,
+          },
+        },
+        autoFallback: { type: 'boolean', description: 'Automatically switch to another non-official channel with an equivalent model on 402/429/5xx before any tool call (default true).' },
       },
       required: ['workDir'],
       additionalProperties: false,
@@ -2131,6 +2822,7 @@ const TOOLS = [
       properties: {
         defaultWorkDir: { type: 'string', description: 'Default absolute project directory applied to tasks that omit workDir.' },
         maxConcurrency: { type: 'integer', description: 'Max concurrent subagents (1-8, default 4).' },
+        async: { type: 'boolean', description: 'Start the parallel batch asynchronously and return a batch jobId immediately; fetch the result with multimodel_jobs (action=wait/result/status).' },
         tasks: {
           type: 'array',
           minItems: 1,
@@ -2157,6 +2849,22 @@ const TOOLS = [
               dryRun: { type: 'boolean' },
               noContract: { type: 'boolean' },
               timeoutMs: { type: 'integer' },
+              fallback: {
+                type: 'array',
+                description: 'Ordered fallback channels for this subagent on 402/429/5xx errors before any tool call.',
+                items: {
+                  type: 'object',
+                  properties: {
+                    route: { type: 'string' },
+                    model: { type: 'string' },
+                    thinkingEffort: { type: 'string' },
+                    contextWindow: { type: 'integer' },
+                  },
+                  required: ['route'],
+                  additionalProperties: true,
+                },
+              },
+              autoFallback: { type: 'boolean', description: 'Automatically switch to another non-official channel with an equivalent model on 402/429/5xx (default true).' },
             },
             additionalProperties: false,
           },
@@ -2205,12 +2913,13 @@ const TOOLS = [
   {
     name: 'multimodel_jobs',
     description:
-      'Live monitor for DeepSeek Harness worker jobs started by deepseek_code / deepseek_parallel: list returns running jobs (route/model/toolCalls/lastEvent/sessionId) plus the last 10 finished jobs; cancel kills the worker process tree and marks the job cancelled.',
+      'Live monitor and result fetcher for DeepSeek Harness worker jobs started by deepseek_code / deepseek_parallel: list returns running jobs plus the last 10 finished jobs; status shows one job; result returns the final report if finished; wait waits up to waitMs (default 120000, max 150000) for completion and is safe under the 180s MCP timeout; cancel kills the worker process tree and marks the job cancelled (recursively for parallel batches).',
     inputSchema: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['list', 'cancel'], description: 'list: active + recently finished jobs; cancel: abort one running job by jobId.' },
-        jobId: { type: 'string', description: 'Job id returned by deepseek_code / deepseek_parallel / multimodel_jobs list (required for cancel).' },
+        action: { type: 'string', enum: ['list', 'status', 'result', 'wait', 'cancel'], description: 'list: active + recently finished jobs; status: current state of one job; result: fetch final report (or running status); wait: block up to waitMs for completion; cancel: abort one running job by jobId.' },
+        jobId: { type: 'string', description: 'Job id returned by deepseek_code / deepseek_parallel / multimodel_jobs list (required for status/result/wait/cancel).' },
+        waitMs: { type: 'integer', description: 'Max wait time in ms for action=wait (default 120000, clamped 1000..150000).' },
       },
       required: ['action'],
       additionalProperties: false,
@@ -2312,11 +3021,12 @@ async function callTool(name, args) {
     }
   }
   if (name === 'deepseek_code') {
-    if (!args.workDir) {
-      return { content: [{ type: 'text', text: 'workDir is required' }], isError: true }
-    }
-    if (!args.task && !args.taskFile) {
-      return { content: [{ type: 'text', text: 'Provide task or taskFile' }], isError: true }
+    const contextWindow = toFiniteNumber(args.contextWindow)
+    let fallback
+    if (args.fallback !== undefined && args.fallback !== null) {
+      try { fallback = normalizeFallbackInput(args.fallback) } catch (err) {
+        return { content: [{ type: 'text', text: String(err && err.message || err) }], isError: true }
+      }
     }
     const input = {
       task: args.task,
@@ -2326,12 +3036,74 @@ async function callTool(name, args) {
       route: args.route,
       model: args.model,
       thinkingEffort: args.thinkingEffort,
-      contextWindow: typeof args.contextWindow === 'number' ? args.contextWindow : undefined,
+      contextWindow: contextWindow !== null ? contextWindow : undefined,
       dryRun: args.dryRun,
       noContract: args.noContract,
       timeoutMs: args.timeoutMs,
+      fallback,
+      autoFallback: args.autoFallback,
     }
-    const report = await runWorker(input)
+    const validationError = validateWorkerInput(input)
+    if (validationError) {
+      return { content: [{ type: 'text', text: validationError }], isError: true }
+    }
+    if (args.async === true) {
+      const jobId = newJobId()
+      registerJob({
+        jobId,
+        kind: 'single',
+        role: input.role || null,
+        route: input.route || 'auto',
+        model: input.model || null,
+        workDir: input.workDir || null,
+        taskSummary: summarizeTask(input),
+        startedAtMs: Date.now(),
+        startedAt: new Date().toISOString(),
+        status: 'running',
+        toolCalls: 0,
+        lastEvent: '异步任务已提交',
+        sessionId: null,
+        child: null,
+        statusFile: null,
+      })
+      ;(async () => {
+        try {
+          const report = await runWorkerWithFallback(input, { jobId, kind: 'single' })
+          recordDispatchHistory(input, report)
+          storeJobResult(jobId, report)
+        } catch (err) {
+          const errorReport = {
+            ok: false,
+            error: String(err && err.message || err),
+            jobId,
+            route: input.route || 'auto',
+            model: input.model || null,
+            cancelled: false,
+          }
+          try { recordDispatchHistory(input, errorReport) } catch {}
+          try { storeJobResult(jobId, errorReport) } catch {}
+          if (ACTIVE_JOBS.has(jobId)) {
+            try { finishJob(jobId, 'failed', errorReport) } catch {}
+          }
+        }
+      })()
+      const res = {
+        ok: true,
+        async: true,
+        jobId,
+        status: 'running',
+        route: input.route || 'auto',
+        model: input.model || null,
+        workDir: input.workDir,
+        hint: `任务已在后台异步启动（jobId=${jobId}）。请使用 multimodel_jobs action=wait（分段等待，默认 120s，最大 150s）或 action=result/status 获取最终报告，避免单次调用触及 180s 超时。`,
+      }
+      return {
+        content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
+        structuredContent: res,
+        isError: false,
+      }
+    }
+    const report = await runWorkerWithFallback(input, { kind: 'single' })
     recordDispatchHistory(input, report)
     return {
       content: [{ type: 'text', text: JSON.stringify(report, null, 2) }],
@@ -2340,13 +3112,73 @@ async function callTool(name, args) {
     }
   }
   if (name === 'deepseek_parallel') {
-    if (!Array.isArray(args.tasks) || !args.tasks.length) {
-      return { content: [{ type: 'text', text: 'tasks must be a non-empty array' }], isError: true }
+    const normalized = normalizeParallelTasks(args.tasks, args.defaultWorkDir)
+    if (!normalized.ok) {
+      return { content: [{ type: 'text', text: normalized.error || 'tasks must be a non-empty array' }], isError: true }
+    }
+    const tasks = normalized.tasks
+    const maxConcurrency = toFiniteNumber(args.maxConcurrency)
+    if (args.async === true) {
+      const batchJobId = newJobId()
+      const batchJob = registerJob({
+        jobId: batchJobId,
+        kind: 'parallel',
+        role: null,
+        route: 'parallel',
+        model: null,
+        workDir: args.defaultWorkDir || null,
+        taskSummary: `并行批次 (${tasks.length} 个子任务)`,
+        startedAtMs: Date.now(),
+        startedAt: new Date().toISOString(),
+        status: 'running',
+        toolCalls: 0,
+        lastEvent: '并行批次已提交',
+        sessionId: null,
+        child: null,
+        statusFile: null,
+        progress: { total: tasks.length, completed: 0, succeeded: 0, failed: 0 },
+        subJobIds: [],
+      })
+      ;(async () => {
+        try {
+          const summary = await runParallelTasks({
+            tasks,
+            defaultWorkDir: args.defaultWorkDir,
+            maxConcurrency: maxConcurrency !== null ? maxConcurrency : undefined,
+            batchJob,
+          })
+          finishJob(batchJobId, summary.ok ? 'done' : 'failed', summary)
+        } catch (err) {
+          const errSummary = {
+            ok: false,
+            error: String(err && err.message || err),
+            total: tasks.length,
+            succeeded: 0,
+            failed: tasks.length,
+            results: [],
+          }
+          finishJob(batchJobId, 'failed', errSummary)
+        }
+      })()
+      const res = {
+        ok: true,
+        async: true,
+        jobId: batchJobId,
+        kind: 'parallel',
+        total: tasks.length,
+        status: 'running',
+        hint: `并行批次已在后台异步启动（jobId=${batchJobId}，共 ${tasks.length} 个子任务）。请使用 multimodel_jobs action=wait（分段等待，默认 120s，最大 150s）或 action=result/status 获取聚合结果与各子任务进度。`,
+      }
+      return {
+        content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
+        structuredContent: res,
+        isError: false,
+      }
     }
     const summary = await runParallelTasks({
-      tasks: args.tasks,
+      tasks,
       defaultWorkDir: args.defaultWorkDir,
-      maxConcurrency: args.maxConcurrency,
+      maxConcurrency: maxConcurrency !== null ? maxConcurrency : undefined,
     })
     return {
       content: [{ type: 'text', text: JSON.stringify(summary, null, 2) }],
@@ -2410,6 +3242,77 @@ async function callTool(name, args) {
       if (action === 'list') {
         const snapshot = jobsSnapshot()
         return { content: [{ type: 'text', text: JSON.stringify(snapshot, null, 2) }], structuredContent: snapshot, isError: false }
+      }
+      if (action === 'status' || action === 'result' || action === 'wait') {
+        const jobId = String(args.jobId || '').trim()
+        if (!jobId) {
+          return { content: [{ type: 'text', text: `jobId is required for action=${action}` }], isError: true }
+        }
+        const state = getJobPublicById(jobId)
+        if (!state) {
+          return { content: [{ type: 'text', text: `job not found: ${jobId}` }], isError: true }
+        }
+        const reportOf = () => (JOB_RESULTS.has(jobId) ? JOB_RESULTS.get(jobId) : null)
+        if (action === 'status') {
+          const report = reportOf()
+          const res = { ok: true, jobId, done: !!state.done, job: state.job }
+          if (state.done && report) res.report = report
+          return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }], structuredContent: res, isError: false }
+        }
+        if (action === 'wait' && !state.done) {
+          const rawWait = toFiniteNumber(args.waitMs)
+          const waitMs = Math.min(150000, Math.max(1000, rawWait !== null ? Math.round(rawWait) : 120000))
+          const waited = await waitForJob(jobId, waitMs)
+          if (waited && waited.done) {
+            const nextState = getJobPublicById(jobId) || state
+            const doneReport = (waited.report !== undefined && waited.report !== null) ? waited.report : reportOf()
+            const status = (nextState.job && nextState.job.status) || 'done'
+            if (!doneReport) {
+              const res = { ok: false, done: true, jobId, status, job: nextState.job || state.job || null, report: null, error: 'result not available for this job' }
+              return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }], structuredContent: res, isError: true }
+            }
+            const res = { ok: doneReport.ok !== false, done: true, jobId, status, job: nextState.job || state.job || null, report: doneReport }
+            return {
+              content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
+              structuredContent: res,
+              isError: doneReport.ok === false,
+            }
+          }
+          const stillState = getJobPublicById(jobId)
+          const res = {
+            ok: true,
+            done: false,
+            timedOutWaiting: true,
+            jobId,
+            status: 'running',
+            job: (stillState && stillState.job) || state.job || null,
+            hint: `任务仍在运行（本次已等待 ${waitMs}ms）。可再次调用 multimodel_jobs action=wait 分段等待，或用 action=status 查看进度，或 action=result 获取当前状态。`,
+          }
+          return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }], structuredContent: res, isError: false }
+        }
+        if (state.done) {
+          const report = reportOf()
+          const status = (state.job && state.job.status) || 'done'
+          if (!report) {
+            const res = { ok: false, done: true, jobId, status, job: state.job || null, report: null, error: 'result not available for this job' }
+            return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }], structuredContent: res, isError: true }
+          }
+          const res = { ok: report.ok !== false, done: true, jobId, status, job: state.job || null, report }
+          return {
+            content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
+            structuredContent: res,
+            isError: report.ok === false,
+          }
+        }
+        const res = {
+          ok: true,
+          done: false,
+          jobId,
+          status: 'running',
+          job: state.job,
+          hint: '任务仍在运行，可使用 action=wait（分段等待）或 action=status 查询进度。',
+        }
+        return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }], structuredContent: res, isError: false }
       }
       return { content: [{ type: 'text', text: `unknown action: ${action}` }], isError: true }
     } catch (err) {
