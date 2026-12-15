@@ -5,6 +5,23 @@
   "type": "module",
   "description": "Antigravity multi-model orchestrator plugin with MCP server & MCP Apps UI panel",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Biggestfive/antigravity-connect-multimodel.git"
+  },
+  "homepage": "https://github.com/Biggestfive/antigravity-connect-multimodel#readme",
+  "bugs": {
+    "url": "https://github.com/Biggestfive/antigravity-connect-multimodel/issues"
+  },
+  "keywords": [
+    "antigravity",
+    "mcp",
+    "mcp-server",
+    "mcp-apps",
+    "deepseek",
+    "multi-model",
+    "orchestrator"
+  ],
   "scripts": {
     "start": "node server.mjs",
     "test": "node scripts/smoke-test.mjs"

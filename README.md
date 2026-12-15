@@ -1,5 +1,7 @@
 # Antigravity Connect MultiModel
 
+**中文** | [English](./README.en.md)
+
 > **决策-执行多模型编排插件（Antigravity Plugin + MCP Server + MCP Apps UI）**
 >
 > 由 Antigravity 主对话模型负责架构规划、任务拆解、代码审计与验收；通过本地 MCP Server 调度 DeepSeek Harness（`dsh headless`）与多平台连接器（WorkBuddy / QwenWork / Trae / Doubao / DeepSeek 官方等），支持**单兵编码**与**跨通道多模型并发子代理**。
@@ -47,7 +49,7 @@ Antigravity (主模型规划 / 审计 / 验收)  <--->  MCP Apps 侧边栏面板
 ### 一键安装
 
 ```powershell
-git clone https://github.com/<your-username>/antigravity-connect-multimodel.git
+git clone https://github.com/Biggestfive/antigravity-connect-multimodel.git
 cd antigravity-connect-multimodel
 .\scripts\install.ps1 -DshRoot "<你的 deepseek-harness 路径>" -DesktopHome "<你的 DSH home 目录>"
 ```
@@ -66,6 +68,10 @@ npm test
 # 或直接运行：
 node scripts/smoke-test.mjs
 ```
+
+## 参与贡献
+
+欢迎提交 Issue 或 Pull Request！详情请阅读 [CONTRIBUTING.md](./CONTRIBUTING.md)。
 
 ## License
 
