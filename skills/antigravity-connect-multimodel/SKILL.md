@@ -26,15 +26,15 @@ description: 多模型决策-执行编排。主模型规划/审计/验收，通�
 | 角色 / 擅长场景 | 首选通道与旗舰模型（倍率 / 上下文） | 备选通道 | 能力长板 | 能力边界（勿派） |
 | :--- | :--- | :--- | :--- | :--- |
 | **主力后端 / 算法 / 疑难排错** | `workbuddy/deepseek-v4.1-flash`（x0.11, 1M, high/max） | `trae/deepseek-v4.1-flash`（x0.06）<br>`qwenwork/deepseek-flash`（x0.1, 1M） | DeepSeek 最新 Flash（DeepSWE 77.0 / Terminal-Bench 4.0 顶级）；极速低成本推理与终端 Agent 执行，优先于旧版 v4-pro | 审美敏感的精细 UI 视觉设计 |
-| **前端 UI / 整仓超长上下文** | `workbuddy/kimi-k3.1-pro`（x0.97, 1M, high） | `trae/kimi-k3.1-pro`（x1.2）<br>`qwenwork/kimi-k3.1-pro`（x2.4） | 2.8T MoE + 1M+ 上下文；前端页面/动效生成与整仓级跨文件理解最强 | 简单 CRUD 或小文件改动（倍率偏高） |
+| **前端 UI / 整仓超长上下文** | `workbuddy/kimi-k3.1-pro`（x0.97, 1M, high） | `trae/kimi-k3.1-pro`（x1.2）<br>`qwenwork/kimi-k3.1-pro`（x2.4） | 2.8T MoE + 1M+ 上下文；整仓级跨文件理解与复杂前端工程落地强 | 简单 CRUD 或小文件改动（倍率偏高） |
 | **大型架构 / 复杂多文件特性** | `qwenwork/qwen4-max`（x1.6, 1M, high/max） | `trae/qwen4-max`（x0.69，目录可选） | 2.4T MoE，DeepSWE 75.7 / Vibe Code 74.0；长程规划与复杂业务状态机强 | 琐碎小改（思考冗长、耗时/倍率高） |
 | **代码审计 / 安全与边界复核** | `qwenwork/glm-5.4`（x1.2, 1M, max） | `workbuddy/glm-5.4`（x0.69，目录可选） | Loop Transformer 双轮反思，KingBench 4 55.3%；抓并发/安全/隐蔽 Bug 最稳 | 高频脚手架或纯文档批量生成 |
-| **全栈联调 / 多步 Web Agent** | `workbuddy/minimax-m4`（x0.35, 1M, high/xhigh） | `trae/minimax-m4`（x0.37, 350k）<br>`qwenwork/minimax-m4`（x0.64, 500k） | 多步工具调用极稳、响应快、性价比均衡，适合前后端联调与脚本工具链 | 极端底层算法难题（交 DeepSeek/Qwen4） |
+| **前端审美方向 / 视觉方案 & 联调** | `workbuddy/minimax-m4`（x0.35, 1M, high/xhigh） | `trae/minimax-m4`（x0.37, 350k）<br>`qwenwork/minimax-m4`（x0.64, 500k） | **前端审美极佳**，擅长定 UI 视觉方向、布局/配色/动效规范及 Web 联调；具体大规模编码执行可交 DeepSeek/Kimi 落地 | 极端底层算法难题或大型纯后端工程执行 |
 | **中文文档 / 方案 / 独立小模块** | `doubao/5`（豆包 2.1 Pro 工作任务, high） | `doubao/3`（2.1 Turbo 专家） | 中文表达自然、结构化文档与独立中小模块快，走豆包独立套餐池 | 超大仓库上下文（256KB body 上限）或高频并发（8s 串行节流） |
 | **免费快活 / 单测 / 注释 / 格式化** | `workbuddy/hy4flash-free`（x0 免费, 960k, high） | `qwenwork/flash`（x0 免费, 1M, low~xhigh） | 0 积分消耗，适合补单测、类型标注、简单重构、配置文件与高频试错 | 复杂架构设计或跨模块疑难 Bug |
 
 ### 典型跨通道并发组合（`deepseek_parallel`）
-- **全栈新功能**：`workbuddy/deepseek-v4.1-flash`（后端 API） + `workbuddy/kimi-k3.1-pro` 或 `trae/minimax-m4`（前端 UI） + `qwenwork/flash`（单元测试） + `doubao/5`（README/文档）。
+- **全栈新功能（审美与执行分离）**：`workbuddy/minimax-m4`（定前端 UI 审美方向/视觉规范与样式原型） → `workbuddy/deepseek-v4.1-flash`（后端 API + 按视觉规范工程化落地） + `workbuddy/kimi-k3.1-pro`（复杂多文件前端集成） + `qwenwork/flash`（单元测试） + `doubao/5`（README/文档）。
 - **高风险重构 + 双重把关**：`qwenwork/qwen4-max` 或 `workbuddy/deepseek-v4.1-flash` 执行改造 → `qwenwork/glm-5.4`（`max`）独立审计边界漏洞。
 - **并发防撞车**：尽量**跨不同通道**分配子代理（避免同通道争抢账号池或限流），且**必须**为每个子任务指定互不重叠的 `allowPaths`，回收后先检查 `conflicts`。
 
