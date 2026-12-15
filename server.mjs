@@ -6,6 +6,9 @@
 //   deepseek_quota        — show remaining quota for WorkBuddy / Trae / official API key / official account
 //   deepseek_sync_routes  — sync WorkBuddy/Trae route overlays from DSH desktop cordis.patch.yml
 //   deepseek_code         — dispatch one coding task to dsh-worker.ps1 with chosen route/model/efforts/context
+//   deepseek_manage_models— list/set enabled models for any connector route (yml enabledModelIds or channels.json defaultModels)
+//   deepseek_accounts     — cross-channel account status, official API key setup, QwenWork PAT login, login guidance
+//   multimodel_jobs       — live progress monitor & cancel for running worker jobs
 //   neon_dsh_panel        — opens the interactive panel (MCP Apps; side panel + full page)
 //   neon_dsh_state        — app-only tool to persist panel prefs & recent dispatch history in PLUGIN_DATA
 // Protocol: JSON-RPC 2.0, newline-delimited (MCP stdio), protocolVersion 2025-06-18.
@@ -44,6 +47,9 @@ const SERVER_INFO = { name: 'antigravity-connect-multimodel', version: '1.5.0' }
 const STATE_FILE = path.join(DATA_DIR, 'panel-state.json')
 const CHANNELS_FILE = path.join(ROUTES_DIR, 'channels.json')
 const MAX_HISTORY = 30
+const MAX_RECENT_JOBS = 10
+const JOB_POLL_INTERVAL_MS = 800
+const QUOTA_SAMPLE_TIMEOUT_MS = 4000
 const CONNECTORS_DIR_ENV = resolveEnvPath(process.env.NEON_DSH_CONNECTORS_DIR, '')
 const DESKTOP_PROFILE_DIR = path.join(DESKTOP_HOME, 'profiles', 'desktop')
 
@@ -106,6 +112,100 @@ function killProcessTree(child) {
   try { child.kill() } catch {}
 }
 
+// ---------- live job tracking (in-memory) ----------
+
+const ACTIVE_JOBS = new Map()
+const RECENT_JOBS = []
+
+function newJobId() {
+  return `job-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`
+}
+
+function summarizeTask(input) {
+  const raw = String((input && (input.task || input.taskFile)) || '').replace(/\s+/g, ' ').trim()
+  return raw.length > 160 ? raw.slice(0, 160) + '…' : raw
+}
+
+function publicJob(job) {
+  if (!job) return null
+  const startedMs = typeof job.startedAtMs === 'number' ? job.startedAtMs : Date.parse(job.startedAt) || Date.now()
+  const endMs = typeof job.finishedAtMs === 'number' ? job.finishedAtMs : Date.now()
+  return {
+    jobId: job.jobId,
+    role: job.role || null,
+    route: job.route || null,
+    model: job.model || null,
+    workDir: job.workDir || null,
+    taskSummary: job.taskSummary || '',
+    startedAt: job.startedAt,
+    finishedAt: job.finishedAt || null,
+    durationMs: Math.max(0, endMs - startedMs),
+    status: job.status || 'running',
+    toolCalls: typeof job.toolCalls === 'number' ? job.toolCalls : 0,
+    lastEvent: job.lastEvent || '',
+    sessionId: job.sessionId || null,
+  }
+}
+
+function registerJob(job) {
+  ACTIVE_JOBS.set(job.jobId, job)
+  return job
+}
+
+function finishJob(jobId, status) {
+  const job = ACTIVE_JOBS.get(jobId)
+  if (!job) return null
+  ACTIVE_JOBS.delete(jobId)
+  if (job.status !== 'cancelled') job.status = status || 'done'
+  job.finishedAtMs = Date.now()
+  job.finishedAt = new Date(job.finishedAtMs).toISOString()
+  if (job.status === 'running') job.status = status || 'done'
+  const snapshot = publicJob(job)
+  RECENT_JOBS.unshift(snapshot)
+  if (RECENT_JOBS.length > MAX_RECENT_JOBS) RECENT_JOBS.length = MAX_RECENT_JOBS
+  if (job.statusFile) { try { fs.unlinkSync(job.statusFile) } catch {} }
+  return snapshot
+}
+
+function readJobStatusFile(job) {
+  if (!job || !job.statusFile) return false
+  let parsed = null
+  try {
+    const raw = fs.readFileSync(job.statusFile, 'utf8').replace(/^\uFEFF/, '')
+    parsed = JSON.parse(raw)
+  } catch { return false }
+  if (!parsed || typeof parsed !== 'object') return false
+  if (typeof parsed.toolCalls === 'number') job.toolCalls = parsed.toolCalls
+  if (typeof parsed.lastEvent === 'string' && parsed.lastEvent) job.lastEvent = parsed.lastEvent
+  if (typeof parsed.sessionId === 'string' && parsed.sessionId) job.sessionId = parsed.sessionId
+  return true
+}
+
+function jobsSnapshot() {
+  return {
+    active: [...ACTIVE_JOBS.values()].map(publicJob),
+    recentDone: RECENT_JOBS.map((j) => ({ ...j })),
+  }
+}
+
+function cancelJob(jobId) {
+  const key = String(jobId || '').trim()
+  if (!key) return { ok: false, error: 'jobId is required for action=cancel' }
+  const job = ACTIVE_JOBS.get(key)
+  if (!job) {
+    const done = RECENT_JOBS.find((j) => j.jobId === key)
+    if (done) return { ok: false, error: `job already finished (status: ${done.status})`, job: { ...done } }
+    return { ok: false, error: `job not found: ${key}` }
+  }
+  if (job.status !== 'running') {
+    return { ok: false, error: `job is not running (status: ${job.status})`, job: publicJob(job) }
+  }
+  job.status = 'cancelled'
+  job.lastEvent = '已请求中止任务'
+  killProcessTree(job.child)
+  return { ok: true, jobId: key, status: 'cancelled', job: publicJob(job) }
+}
+
 function ensureDataDir() {
   try { fs.mkdirSync(DATA_DIR, { recursive: true }) } catch {}
 }
@@ -153,11 +253,61 @@ function recordDispatchHistory(input, report) {
       durationMs: typeof report.durationMs === 'number' ? report.durationMs : null,
       changedCount: Array.isArray(report.changed) ? report.changed.length : 0,
       taskSummary: summary,
+      jobId: report.jobId || null,
+      quotaBefore: typeof report.quotaBefore === 'number' ? report.quotaBefore : null,
+      quotaAfter: typeof report.quotaAfter === 'number' ? report.quotaAfter : null,
+      quotaDelta: typeof report.quotaDelta === 'number' ? report.quotaDelta : null,
       error: report.ok ? null : (report.error || (Array.isArray(report.errors) && report.errors[0]) || null),
     }
     state.history = [entry, ...state.history].slice(0, MAX_HISTORY)
     writePanelState(state)
   } catch {}
+}
+
+function localDateKey(d) {
+  const date = d instanceof Date ? d : new Date(d)
+  if (Number.isNaN(date.getTime())) return null
+  const pad = (n) => String(n).padStart(2, '0')
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`
+}
+
+// Aggregate per-channel usage from dispatch history (runs / duration / measured quota spend).
+function buildUsageStats(history) {
+  const stats = {}
+  const today = localDateKey(new Date())
+  for (const h of Array.isArray(history) ? history : []) {
+    if (!h || typeof h !== 'object') continue
+    const route = String(h.route || 'auto')
+    if (!stats[route]) {
+      stats[route] = {
+        route,
+        runs: 0,
+        succeeded: 0,
+        totalDurationMs: 0,
+        totalQuotaSpent: 0,
+        todayRuns: 0,
+        todayQuotaSpent: 0,
+        lastRunAt: null,
+      }
+    }
+    const s = stats[route]
+    s.runs += 1
+    if (h.ok) s.succeeded += 1
+    if (typeof h.durationMs === 'number' && Number.isFinite(h.durationMs)) s.totalDurationMs += h.durationMs
+    const spent = typeof h.quotaDelta === 'number' && Number.isFinite(h.quotaDelta) ? h.quotaDelta : 0
+    s.totalQuotaSpent += spent
+    if (h.at && (!s.lastRunAt || String(h.at) > s.lastRunAt)) s.lastRunAt = String(h.at)
+    if (h.at && localDateKey(h.at) === today) {
+      s.todayRuns += 1
+      s.todayQuotaSpent += spent
+    }
+  }
+  for (const s of Object.values(stats)) {
+    s.totalQuotaSpent = Number(s.totalQuotaSpent.toFixed(4))
+    s.todayQuotaSpent = Number(s.todayQuotaSpent.toFixed(4))
+    s.avgDurationMs = s.runs ? Math.round(s.totalDurationMs / s.runs) : 0
+  }
+  return stats
 }
 
 // Prefer the plugin's own node_modules/yaml (standalone), falling back to DSH repo if absent.
@@ -272,6 +422,55 @@ function parseRoute(file, route) {
   return { regionName: null, models, metadataDegraded: true }
 }
 
+// Channel-level model registry helpers. Routes may declare their models in routes/<route>.yml
+// (enabledModelIds; WorkBuddy/Trae) or in routes/channels.json `defaultModels` (QwenWork/Doubao/…).
+function isDefaultModelsChannel(meta) {
+  return !!(meta && Array.isArray(meta.defaultModels) && meta.defaultModels.length)
+}
+
+function disabledModelSet(meta) {
+  const raw = Array.isArray(meta && meta.disabledModels) ? meta.disabledModels : []
+  return new Set(raw.map((x) => String(x || '').trim()).filter(Boolean))
+}
+
+function defaultModelEntries(meta) {
+  const efforts = Array.isArray(meta && meta.defaultEfforts) ? meta.defaultEfforts : []
+  const list = Array.isArray(meta && meta.defaultModels) ? meta.defaultModels : []
+  return list.map((item) => {
+    if (typeof item === 'string') {
+      return {
+        id: item, name: item, multiplier: null, free: false, contextWindow: null, maxContextWindow: null,
+        contextOptions: [], currentBudget: null, supportedEfforts: efforts, defaultEffort: null, currentEffort: null,
+      }
+    }
+    if (!item || typeof item !== 'object') return null
+    const id = String(item.id || '')
+    const mult = typeof item.multiplier === 'number' ? item.multiplier : null
+    return {
+      id,
+      name: item.name || id,
+      multiplier: mult,
+      free: item.free !== undefined ? !!item.free : mult === 0,
+      contextWindow: typeof item.contextWindow === 'number' ? item.contextWindow : null,
+      maxContextWindow: typeof item.maxContextWindow === 'number' ? item.maxContextWindow : null,
+      contextOptions: Array.isArray(item.contextOptions) ? item.contextOptions : [],
+      currentBudget: typeof item.currentBudget === 'number' ? item.currentBudget : null,
+      supportedEfforts: Array.isArray(item.supportedEfforts) ? item.supportedEfforts : efforts,
+      defaultEffort: item.defaultEffort || null,
+      currentEffort: item.currentEffort || null,
+    }
+  }).filter((m) => m && m.id)
+}
+
+// A connector channel that declares defaultModels is manageable through channels.json
+// (disabledModels), even when the legacy flag still says supportsModelManager: false.
+function supportsModelManagerFor(meta) {
+  if (!meta) return true
+  if (isDefaultModelsChannel(meta)) return meta.kind === 'connector'
+  if (meta.supportsModelManager !== undefined) return !!meta.supportsModelManager
+  return meta.kind === 'connector'
+}
+
 function listRoutes() {
   const out = []
   if (!fs.existsSync(ROUTES_DIR)) return out
@@ -281,38 +480,16 @@ function listRoutes() {
     const route = name.slice(0, -4).toLowerCase()
     const file = path.join(ROUTES_DIR, name)
     const meta = byRoute.get(route) || {}
+    const disabled = disabledModelSet(meta)
     let models = []
     let regionName = null
     let metadataDegraded = false
-    if (Array.isArray(meta.defaultModels) && meta.defaultModels.length) {
-      const efforts = Array.isArray(meta.defaultEfforts) ? meta.defaultEfforts : []
-      models = meta.defaultModels.map((item) => {
-        if (typeof item === 'string') {
-          return {
-            id: item, name: item, multiplier: null, free: false, contextWindow: null, maxContextWindow: null,
-            contextOptions: [], currentBudget: null, supportedEfforts: efforts, defaultEffort: null, currentEffort: null,
-          }
-        }
-        const id = String(item.id || '')
-        const mult = typeof item.multiplier === 'number' ? item.multiplier : null
-        return {
-          id,
-          name: item.name || id,
-          multiplier: mult,
-          free: item.free !== undefined ? !!item.free : mult === 0,
-          contextWindow: typeof item.contextWindow === 'number' ? item.contextWindow : null,
-          maxContextWindow: typeof item.maxContextWindow === 'number' ? item.maxContextWindow : null,
-          contextOptions: Array.isArray(item.contextOptions) ? item.contextOptions : [],
-          currentBudget: typeof item.currentBudget === 'number' ? item.currentBudget : null,
-          supportedEfforts: Array.isArray(item.supportedEfforts) ? item.supportedEfforts : efforts,
-          defaultEffort: item.defaultEffort || null,
-          currentEffort: item.currentEffort || null,
-        }
-      }).filter((m) => m.id)
+    if (isDefaultModelsChannel(meta)) {
+      models = defaultModelEntries(meta).filter((m) => !disabled.has(m.id))
     } else {
       try {
         const parsed = parseRoute(file, route)
-        models = parsed.models
+        models = parsed.models.filter((m) => !disabled.has(m.id))
         regionName = parsed.regionName
         metadataDegraded = !!parsed.metadataDegraded
       } catch { models = [] }
@@ -320,7 +497,7 @@ function listRoutes() {
     let note = meta.note || (meta.kind === 'official' ? '官方付费通道（非明确要求不默认使用）。' : `${meta.displayName || route} 通道。`)
     if (metadataDegraded) note += '（未找到 yaml 解析包，模型元数据已降级）'
     const supportsContextOverride = meta.supportsContextOverride !== undefined ? !!meta.supportsContextOverride : meta.kind === 'connector'
-    const supportsModelManager = meta.supportsModelManager !== undefined ? !!meta.supportsModelManager : meta.kind === 'connector'
+    const supportsModelManager = supportsModelManagerFor(meta)
     out.push({
       route,
       displayName: meta.displayName || route,
@@ -329,6 +506,8 @@ function listRoutes() {
       autoEligible: meta.autoEligible !== undefined ? !!meta.autoEligible : meta.kind !== 'official',
       supportsContextOverride,
       supportsModelManager,
+      modelManagerMode: isDefaultModelsChannel(meta) ? 'defaultModels' : 'enabledModelIds',
+      disabledModels: [...disabled],
       region: regionName,
       models,
       selectable: true,
@@ -354,6 +533,32 @@ async function withTimeout(fn, ms = 8000) {
   const ctl = new AbortController()
   const timer = setTimeout(() => ctl.abort(), ms)
   try { return await fn(ctl.signal) } finally { clearTimeout(timer) }
+}
+
+// Resolve with the promise value, or null once `ms` elapses (never rejects).
+function withDeadline(promise, ms) {
+  return new Promise((resolve) => {
+    let settled = false
+    const timer = setTimeout(() => {
+      if (settled) return
+      settled = true
+      resolve(null)
+    }, ms)
+    Promise.resolve(promise).then(
+      (value) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        resolve(value === undefined ? null : value)
+      },
+      () => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        resolve(null)
+      },
+    )
+  })
 }
 
 async function quotaWorkbuddy() {
@@ -645,6 +850,509 @@ async function getQuota(force) {
   return data
 }
 
+function firstNumber(...values) {
+  for (const v of values) {
+    const n = typeof v === 'string' ? Number(v) : v
+    if (typeof n === 'number' && Number.isFinite(n)) return n
+  }
+  return null
+}
+
+function doubaoRemainingAmount(q) {
+  if (!q || !q.ok) return null
+  const windows = Array.isArray(q.windows) ? q.windows : []
+  let sum = 0
+  let counted = 0
+  for (const w of windows) {
+    if (!w || typeof w !== 'object') continue
+    const total = typeof w.totalAmount === 'number' ? w.totalAmount : null
+    const used = typeof w.usedAmount === 'number' ? w.usedAmount : null
+    if (total !== null && used !== null) { sum += Math.max(0, total - used); counted += 1 }
+    else if (total !== null && typeof w.usedPercent === 'number') { sum += Math.max(0, total * (1 - w.usedPercent / 100)); counted += 1 }
+  }
+  return counted ? Number(sum.toFixed(4)) : null
+}
+
+function apikeyCnyBalance(q) {
+  if (!q || !q.ok) return null
+  const list = Array.isArray(q.balances) ? q.balances : []
+  const cny = list.find((b) => String((b && b.currency) || '').toUpperCase() === 'CNY') || list[0]
+  if (!cny) return null
+  return firstNumber(cny.total_balance, cny.totalBalance, cny.topped_up_balance, cny.granted_balance)
+}
+
+// Quick single-number quota probe used to measure per-dispatch consumption.
+// Returns null (silently) when the channel is unavailable or slower than `timeoutMs`.
+async function sampleRouteQuotaNumber(route, timeoutMs = QUOTA_SAMPLE_TIMEOUT_MS) {
+  const key = String(route || '').trim().toLowerCase()
+  if (!key || key === 'auto') return null
+  const probe = (async () => {
+    try {
+      if (key === 'workbuddy') {
+        const q = await quotaWorkbuddy()
+        return q && q.ok ? firstNumber(q.totalCredits) : null
+      }
+      if (key === 'qwenwork') {
+        const q = await quotaQwenwork()
+        return q && q.ok ? firstNumber(q.remaining) : null
+      }
+      if (key === 'trae') {
+        const q = await quotaTrae()
+        return q && q.ok ? firstNumber(q.totalBalance) : null
+      }
+      if (key === 'doubao') {
+        return doubaoRemainingAmount(await quotaDoubao())
+      }
+      if (key === 'apikey') {
+        return apikeyCnyBalance(await quotaApikey())
+      }
+      return null
+    } catch { return null }
+  })()
+  const value = await withDeadline(probe, timeoutMs)
+  return typeof value === 'number' && Number.isFinite(value) ? Number(value.toFixed(4)) : null
+}
+
+function quotaDeltaOf(before, after) {
+  return (typeof before === 'number' && typeof after === 'number')
+    ? Number((before - after).toFixed(4))
+    : null
+}
+
+// ---------- channel accounts ----------
+
+function maskSecret(value) {
+  const s = String(value || '')
+  if (!s) return null
+  if (s.length <= 8) return s.slice(0, 2) + '****'
+  return s.slice(0, 4) + '****' + s.slice(-4)
+}
+
+function scrubSecret(text, secret) {
+  const s = String(text || '')
+  const raw = String(secret || '')
+  if (!raw) return s
+  return s.split(raw).join('***')
+}
+
+function readEnvFileValue(file, name) {
+  try {
+    if (!fs.existsSync(file)) return null
+    const text = fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '')
+    for (const raw of text.split(/\r?\n/)) {
+      const m = /^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/.exec(raw)
+      if (!m || m[1] !== name) continue
+      let v = m[2].trim()
+      if (v.length >= 2 && ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'")))) v = v.slice(1, -1)
+      if (v.trim()) return v.trim()
+    }
+  } catch {}
+  return null
+}
+
+function upsertEnvFileVar(file, name, value) {
+  fs.mkdirSync(path.dirname(file), { recursive: true })
+  const existed = fs.existsSync(file)
+  const text = existed ? fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '') : ''
+  const lines = text.length ? text.split(/\r?\n/) : []
+  let replaced = false
+  const out = lines.map((raw) => {
+    const m = /^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=/.exec(raw)
+    if (m && m[1] === name) { replaced = true; return `${name}=${value}` }
+    return raw
+  })
+  if (!replaced) {
+    while (out.length && out[out.length - 1].trim() === '') out.pop()
+    out.push(`${name}=${value}`)
+  }
+  const content = out.join('\n') + '\n'
+  const tmp = `${file}.tmp-${process.pid}-${Date.now()}`
+  fs.writeFileSync(tmp, content, { encoding: 'utf8', mode: 0o600 })
+  fs.renameSync(tmp, file)
+  return { file, replaced, created: !existed }
+}
+
+function detectApiKey() {
+  const envFile = path.join(DESKTOP_HOME, '.env')
+  const homeEnvFile = path.join(os.homedir(), '.dsh', '.env')
+  let key = process.env.DEEPSEEK_API_KEY ? String(process.env.DEEPSEEK_API_KEY).trim() : null
+  let source = key ? 'env:DEEPSEEK_API_KEY' : null
+  if (!key) { key = readEnvFileValue(envFile, 'DEEPSEEK_API_KEY'); if (key) source = envFile }
+  if (!key && homeEnvFile !== envFile) { key = readEnvFileValue(homeEnvFile, 'DEEPSEEK_API_KEY'); if (key) source = homeEnvFile }
+  if (!key) {
+    const cred = readCredentialFile()
+    const ref = cred && cred.refs && cred.refs.DEEPSEEK_API_KEY
+    if (ref) { key = String(ref).trim(); source = 'credentials.yaml' }
+  }
+  return {
+    configured: !!key,
+    masked: maskSecret(key),
+    source,
+    envFiles: [...new Set([envFile, homeEnvFile])],
+  }
+}
+
+function saveApiKey(apiKey) {
+  const raw = String(apiKey || '').trim()
+  if (!raw) throw new Error('apiKey is required for action=add_apikey')
+  if (/\s/.test(raw)) throw new Error('apiKey must not contain whitespace or line breaks')
+  if (raw.length < 8) throw new Error('apiKey looks too short')
+  const envFile = path.join(DESKTOP_HOME, '.env')
+  const homeEnvFile = path.join(os.homedir(), '.dsh', '.env')
+  let target = envFile
+  if (!readEnvFileValue(envFile, 'DEEPSEEK_API_KEY') && homeEnvFile !== envFile && readEnvFileValue(homeEnvFile, 'DEEPSEEK_API_KEY')) {
+    target = homeEnvFile
+  }
+  const wrote = upsertEnvFileVar(target, 'DEEPSEEK_API_KEY', raw)
+  QUOTA_CACHE = { at: 0, data: null }
+  return { ok: true, path: target, replaced: wrote.replaced, created: wrote.created, masked: maskSecret(raw) }
+}
+
+function runNodeJsonCli(scriptPath, args, timeoutMs = 15000) {
+  return new Promise((resolve) => {
+    if (!scriptPath || !fs.existsSync(scriptPath)) {
+      resolve({ ok: false, error: `CLI 不存在: ${scriptPath || '(empty)'}` })
+      return
+    }
+    let out = ''
+    let err = ''
+    let child = null
+    try {
+      child = spawn(process.execPath, [scriptPath, ...args], {
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: { ...process.env, DSH_HOME: DESKTOP_HOME },
+      })
+    } catch (e) {
+      resolve({ ok: false, error: String(e) })
+      return
+    }
+    const timer = setTimeout(() => {
+      killProcessTree(child)
+      resolve({ ok: false, error: `CLI 超时（${timeoutMs}ms）`, stdout: out, stderr: err })
+    }, timeoutMs)
+    child.stdout.on('data', (d) => { out += d.toString('utf8') })
+    child.stderr.on('data', (d) => { err += d.toString('utf8') })
+    child.on('error', (e) => { clearTimeout(timer); resolve({ ok: false, error: String(e), stdout: out, stderr: err }) })
+    child.on('close', (code) => {
+      clearTimeout(timer)
+      const trimmed = out.trim()
+      let parsed = null
+      const candidates = [trimmed, ...trimmed.split(/\r?\n/).reverse()]
+      for (const c of candidates) {
+        const t = String(c || '').trim()
+        if (!t.startsWith('{') && !t.startsWith('[')) continue
+        try { parsed = JSON.parse(t); break } catch {}
+      }
+      resolve({ ok: code === 0, exitCode: code, json: parsed, stdout: out, stderr: err })
+    })
+  })
+}
+
+async function qwenworkLogin({ siteId, pat } = {}) {
+  const site = String(siteId || 'cn').trim().toLowerCase()
+  if (site !== 'cn' && site !== 'intl') throw new Error(`siteId must be 'cn' or 'intl' (got '${siteId || ''}')`)
+  const rawPat = String(pat || '').trim()
+  if (!rawPat) throw new Error('pat is required for action=qwenwork_pat')
+  const cli = path.join(resolveConnectorPkgDir('dsh-qwenwork-connect'), 'dist', 'cli', 'login.mjs')
+  const command = `node "${cli}" login --site ${site} --pat <PAT> --json`
+  if (!fs.existsSync(cli)) {
+    return { ok: false, siteId: site, cliPath: cli, command, error: `未找到千问办公登录 CLI：${cli}（请先安装或升级 dsh-qwenwork-connect）` }
+  }
+  const res = await runNodeJsonCli(cli, ['login', '--site', site, '--pat', rawPat, '--json'], 60000)
+  let parsedJson = null
+  if (res.json) {
+    try { parsedJson = JSON.parse(scrubSecret(JSON.stringify(res.json), rawPat)) } catch { parsedJson = null }
+  }
+  const ok = !!(res.ok && (!parsedJson || parsedJson.ok !== false))
+  if (ok) QUOTA_CACHE = { at: 0, data: null }
+  return {
+    ok,
+    siteId: site,
+    cliPath: cli,
+    command,
+    exitCode: res.exitCode ?? null,
+    result: parsedJson,
+    error: ok ? null : (res.error || (parsedJson && (parsedJson.error || parsedJson.message)) || '千问办公登录失败'),
+    stdoutTail: scrubSecret(String(res.stdout || ''), rawPat).slice(-1500),
+    stderrTail: scrubSecret(String(res.stderr || ''), rawPat).slice(-1500),
+  }
+}
+
+async function launchLogin({ route } = {}) {
+  const key = String(route || '').trim().toLowerCase()
+  const supported = ['qwenwork', 'doubao', 'workbuddy', 'trae']
+  if (!supported.includes(key)) {
+    throw new Error(`route must be one of ${supported.join('/')} (got '${route || ''}')`)
+  }
+  if (key === 'qwenwork') {
+    const cli = path.join(resolveConnectorPkgDir('dsh-qwenwork-connect'), 'dist', 'cli', 'login.mjs')
+    const cred = readCredentialFile()
+    const sites = ['cn', 'intl'].map((siteId) => {
+      const rec = cred && cred.records ? cred.records[`llm-qwenwork/${siteId}`] : null
+      const payload = rec && rec.payload
+      return {
+        siteId,
+        loggedIn: !!(payload && payload.token),
+        endpoint: (payload && (payload.endpoint || payload.baseUrl)) || null,
+        tokenExpiresAt: (payload && (payload.expiresAt || payload.expires_at)) || null,
+      }
+    })
+    return {
+      ok: true,
+      route: key,
+      method: 'pat-cli',
+      loggedIn: sites.some((s) => s.loggedIn),
+      cliFound: fs.existsSync(cli),
+      cliPath: cli,
+      command: `node "${cli}" login --site <cn|intl> --pat <PAT> --json`,
+      toolCommand: 'deepseek_accounts { action: "qwenwork_pat", siteId: "cn", pat: "<PAT>" }',
+      sites,
+      hint: '在千问办公控制台生成 Personal Access Token 后，用 deepseek_accounts action=qwenwork_pat 直接登录；成功后凭据写入 .credentials.yaml 的 llm-qwenwork/<site> 记录。',
+    }
+  }
+  if (key === 'workbuddy') {
+    const file = path.join(DESKTOP_HOME, '.workbuddy-pool.cn.json')
+    const bin = getWorkbuddyBin()
+    const probe = fs.existsSync(bin)
+      ? await runNodeJsonCli(bin, ['status', '--json'], 10000)
+      : { ok: false, error: '未安装 dsh-connect-workbuddy' }
+    return {
+      ok: true,
+      route: key,
+      method: 'desktop-oauth',
+      credentialFile: file,
+      credentialExists: fs.existsSync(file),
+      cliPath: bin,
+      cliProbe: {
+        ok: !!probe.ok,
+        status: (probe.json && (probe.json.status || probe.json.signedIn)) ?? null,
+        accountName: (probe.json && (probe.json.accountName || probe.json.nickname)) || null,
+        error: probe.ok ? null : (probe.error || (probe.json && probe.json.error) || null),
+      },
+      steps: [
+        '在 DSH 桌面端打开插件 dsh-connect-workbuddy 的登录入口并完成浏览器 OAuth 授权。',
+        `授权成功后凭据写入 ${file}，多账号共享同一池文件并自动轮换。`,
+        '若已登录但额度不刷新，可执行 deepseek_quota { force: true } 重新拉取。',
+      ],
+    }
+  }
+  if (key === 'trae') {
+    const file = path.join(DESKTOP_HOME, '.trae-auth.cn.json')
+    let accounts = []
+    try {
+      if (fs.existsSync(file)) {
+        const j = JSON.parse(fs.readFileSync(file, 'utf8'))
+        accounts = (Array.isArray(j.credentials) ? j.credentials : []).map((c, i) => ({
+          accountName: c.accountName || c.userId || `账号 ${i + 1}`,
+          host: c.host || null,
+          hasToken: !!c.accessToken,
+        }))
+      }
+    } catch {}
+    return {
+      ok: true,
+      route: key,
+      method: 'desktop-login',
+      credentialFile: file,
+      credentialExists: fs.existsSync(file),
+      loggedIn: accounts.some((a) => a.hasToken),
+      accounts,
+      steps: [
+        '在 DSH 桌面端打开插件 dsh-connect-trae 的登录入口，用浏览器完成 trae.cn 账号授权。',
+        `授权结果写入 ${file} 的 credentials 数组，可追加多个账号令牌。`,
+        'Trae 上游偶发 429 软限流，额度刷新失败时稍后重试即可。',
+      ],
+    }
+  }
+  const libDir = getDoubaoLibDir()
+  let session = null
+  try {
+    const q = await quotaDoubao()
+    session = q && q.ok
+      ? { loggedIn: true, plan: q.plan || null, planActive: !!q.planActive, exhausted: !!q.exhausted }
+      : { loggedIn: false, error: (q && q.error) || '豆包会话不可用' }
+  } catch (err) {
+    session = { loggedIn: false, error: String(err && err.message || err) }
+  }
+  return {
+    ok: true,
+    route: key,
+    method: 'browser-session',
+    connectorLibDir: libDir,
+    connectorInstalled: fs.existsSync(libDir),
+    browserSession: session,
+    steps: [
+      '打开 DSH 桌面端，用内置浏览器登录 doubao.com（登录态由本机 DPAPI 保存，不需要手工填 cookie）。',
+      '登录后在面板用 deepseek_quota { force: true } 验证豆包剩余额度是否可读。',
+      '未安装连接器时先执行 deepseek_connectors { action: "update", packages: ["dsh-connect-doubao"] }。',
+    ],
+  }
+}
+
+async function collectAccounts() {
+  const out = { ok: true, fetchedAt: new Date().toISOString(), accounts: {} }
+
+  const workbuddyPromise = (async () => {
+    const file = path.join(DESKTOP_HOME, '.workbuddy-pool.cn.json')
+    const info = {
+      route: 'workbuddy', displayName: 'WorkBuddy', credentialFile: file,
+      exists: fs.existsSync(file), loggedIn: false, totalCredits: null, quotaSource: null, accounts: [],
+    }
+    if (!info.exists) { info.error = '未找到 WorkBuddy 池文件'; return info }
+    try {
+      const q = await quotaWorkbuddy()
+      if (!q || !q.ok) { info.error = (q && q.error) || 'WorkBuddy 额度查询失败'; return info }
+      info.loggedIn = true
+      info.totalCredits = typeof q.totalCredits === 'number' ? q.totalCredits : null
+      info.quotaSource = q.liveSource || 'local'
+      const list = (Array.isArray(q.live) && q.live.length) ? q.live : (Array.isArray(q.accounts) ? q.accounts : [])
+      info.accounts = list.map((a) => ({
+        accountId: a.accountId || null,
+        accountName: a.accountName || null,
+        total: typeof a.total === 'number' ? a.total : null,
+        selected: !!a.selected,
+        expiringSoon: a.expiringSoon ?? null,
+        nearestExpiryMs: a.nearestExpiryMs ?? null,
+      }))
+    } catch (err) { info.error = String(err && err.message || err) }
+    return info
+  })()
+
+  const qwenworkPromise = (async () => {
+    const file = path.join(DESKTOP_HOME, '.credentials.yaml')
+    const info = {
+      route: 'qwenwork', displayName: '千问办公 (QwenWork)', credentialFile: file,
+      exists: fs.existsSync(file), loggedIn: false, sites: [],
+    }
+    try {
+      const cred = readCredentialFile()
+      info.sites = ['cn', 'intl'].map((siteId) => {
+        const rec = cred && cred.records ? cred.records[`llm-qwenwork/${siteId}`] : null
+        const payload = rec && rec.payload
+        return {
+          siteId,
+          loggedIn: !!(payload && payload.token),
+          endpoint: (payload && (payload.endpoint || payload.baseUrl)) || null,
+          tokenExpiresAt: (payload && (payload.expiresAt || payload.expires_at)) || null,
+          accountName: null,
+          plan: null,
+          remaining: null,
+        }
+      })
+      info.loggedIn = info.sites.some((s) => s.loggedIn)
+      if (info.loggedIn) {
+        const q = await quotaQwenwork()
+        if (q && q.ok) {
+          info.accountName = q.accountName || null
+          info.plan = q.plan || null
+          info.remaining = typeof q.remaining === 'number' ? q.remaining : null
+          for (const s of Array.isArray(q.sites) ? q.sites : []) {
+            const slot = info.sites.find((x) => x.siteId === s.siteId)
+            if (slot && s.ok) {
+              slot.accountName = s.accountName || null
+              slot.plan = s.plan || null
+              slot.remaining = s.remaining ?? null
+            }
+          }
+        } else if (q && q.error) { info.error = q.error }
+      }
+    } catch (err) { info.error = String(err && err.message || err) }
+    return info
+  })()
+
+  const traePromise = (async () => {
+    const file = path.join(DESKTOP_HOME, '.trae-auth.cn.json')
+    const info = {
+      route: 'trae', displayName: 'Trae', credentialFile: file,
+      exists: fs.existsSync(file), loggedIn: false, accounts: [],
+    }
+    if (!info.exists) { info.error = '未找到 Trae 凭据'; return info }
+    try {
+      const j = JSON.parse(fs.readFileSync(file, 'utf8'))
+      const creds = Array.isArray(j.credentials) ? j.credentials : (j.credentials ? [j.credentials] : [])
+      info.accounts = creds.map((c, i) => ({
+        accountName: c.accountName || c.userId || `账号 ${i + 1}`,
+        userId: c.userId || null,
+        host: c.host || null,
+        hasToken: !!c.accessToken,
+      }))
+      info.loggedIn = info.accounts.some((a) => a.hasToken)
+      if (info.loggedIn) {
+        const q = await quotaTrae()
+        if (q && q.ok) {
+          info.totalBalance = typeof q.totalBalance === 'number' ? q.totalBalance : null
+          info.totalQuota = typeof q.totalQuota === 'number' ? q.totalQuota : null
+          info.used = typeof q.used === 'number' ? q.used : null
+          for (const a of Array.isArray(q.accounts) ? q.accounts : []) {
+            const slot = info.accounts.find((x) => x.accountName === a.accountName)
+            if (slot) { slot.ok = !!a.ok; slot.totalBalance = a.totalBalance ?? null }
+          }
+        } else if (q && q.error) { info.error = q.error }
+      }
+    } catch (err) { info.error = String(err && err.message || err) }
+    return info
+  })()
+
+  const doubaoPromise = (async () => {
+    const libDir = getDoubaoLibDir()
+    const info = {
+      route: 'doubao', displayName: '豆包 (Doubao)', connectorLibDir: libDir,
+      connectorInstalled: fs.existsSync(libDir), loggedIn: false, browserSession: false,
+    }
+    try {
+      const q = await quotaDoubao()
+      if (q && q.ok) {
+        info.loggedIn = true
+        info.browserSession = true
+        info.plan = q.plan || null
+        info.planActive = !!q.planActive
+        info.exhausted = !!q.exhausted
+        info.windows = Array.isArray(q.windows) ? q.windows : []
+        info.remaining = doubaoRemainingAmount(q)
+      } else { info.error = (q && q.error) || '豆包会话不可用' }
+    } catch (err) { info.error = String(err && err.message || err) }
+    return info
+  })()
+
+  const apikeyPromise = (async () => {
+    const info = { route: 'apikey', displayName: 'DeepSeek API Key', ...detectApiKey() }
+    try {
+      if (info.configured) {
+        const q = await quotaApikey()
+        if (q && q.ok) { info.isAvailable = !!q.isAvailable; info.balanceCny = apikeyCnyBalance(q) }
+        else if (q && q.error) { info.error = q.error }
+      }
+    } catch (err) { info.error = String(err && err.message || err) }
+    return info
+  })()
+
+  const [workbuddyAccount, qwenworkAccount, traeAccount, doubaoAccount, apikeyAccount] = await Promise.all([
+    workbuddyPromise, qwenworkPromise, traePromise, doubaoPromise, apikeyPromise,
+  ])
+  out.accounts.workbuddy = workbuddyAccount
+  out.accounts.qwenwork = qwenworkAccount
+  out.accounts.trae = traeAccount
+  out.accounts.doubao = doubaoAccount
+  out.accounts.apikey = apikeyAccount
+
+  out.accounts.account = (() => {
+    const cred = readCredentialFile()
+    const token = cred && cred.records && cred.records['deepseek-account-platform/default']
+      && cred.records['deepseek-account-platform/default'].payload
+      && cred.records['deepseek-account-platform/default'].payload.token
+    return {
+      route: 'account',
+      displayName: 'DeepSeek 账号',
+      loggedIn: !!token,
+      credentialFile: path.join(DESKTOP_HOME, '.credentials.yaml'),
+      hint: '官方账号登录态由 DSH 桌面端维护，本工具只读取本地凭据令牌是否存在。',
+    }
+  })()
+
+  return out
+}
+
 // ---------- connector version check & update ----------
 
 function compareSemver(a, b) {
@@ -815,11 +1523,104 @@ function resolveConnectorMeta(route) {
   return { key, meta, pluginId: (meta && meta.pluginId) || `dsh-connect-${key}` }
 }
 
+function readChannelsDocRaw() {
+  if (!fs.existsSync(CHANNELS_FILE)) return { version: 1, channels: [] }
+  const raw = fs.readFileSync(CHANNELS_FILE, 'utf8').replace(/^\uFEFF/, '')
+  return JSON.parse(raw)
+}
+
+function backupRoutesFile(file, baseName) {
+  try {
+    const backupDir = path.join(ROUTES_DIR, '.backups')
+    fs.mkdirSync(backupDir, { recursive: true })
+    const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14)
+    const target = path.join(backupDir, `${baseName}.${stamp}.bak`)
+    fs.copyFileSync(file, target)
+    const baks = fs.readdirSync(backupDir)
+      .filter((f) => f.startsWith(`${baseName}.`) && f.endsWith('.bak'))
+      .sort()
+      .reverse()
+    for (const old of baks.slice(10)) { try { fs.unlinkSync(path.join(backupDir, old)) } catch {} }
+    return target
+  } catch { return null }
+}
+
+function writeChannelsFileAtomic(doc) {
+  const text = JSON.stringify(doc, null, 2) + '\n'
+  const tmp = `${CHANNELS_FILE}.tmp-${process.pid}-${Date.now()}`
+  fs.writeFileSync(tmp, text, 'utf8')
+  fs.renameSync(tmp, CHANNELS_FILE)
+  return text
+}
+
+function getDefaultModelsCatalog(key, meta) {
+  const disabled = disabledModelSet(meta)
+  const models = defaultModelEntries(meta).map((m) => ({ ...m, enabled: !disabled.has(m.id) }))
+  return {
+    ok: true,
+    route: key,
+    source: 'channels.json',
+    region: null,
+    enabledModelIds: models.filter((m) => m.enabled).map((m) => m.id),
+    disabledModelIds: models.filter((m) => !m.enabled).map((m) => m.id),
+    totalCatalog: models.length,
+    models,
+  }
+}
+
+// channels.json defaultModels channels: enable/disable is persisted as `disabledModels`.
+function setDefaultModelsEnabled(route, enabledModelIds) {
+  const { key } = resolveConnectorMeta(route)
+  if (!Array.isArray(enabledModelIds) || !enabledModelIds.length) {
+    throw new Error('enabledModelIds must be a non-empty array of model IDs')
+  }
+  const { meta } = resolveConnectorMeta(route)
+  if (!isDefaultModelsChannel(meta)) {
+    throw new Error(`route '${key}' has no defaultModels in channels.json`)
+  }
+  const entries = defaultModelEntries(meta)
+  const known = new Set(entries.map((m) => m.id))
+  const requested = [...new Set(enabledModelIds.map((x) => String(x || '').trim()).filter(Boolean))]
+  const cleanIds = requested.filter((id) => known.has(id))
+  const ignoredModelIds = requested.filter((id) => !known.has(id))
+  if (!cleanIds.length) {
+    throw new Error(`enabledModelIds does not match any known model of route '${key}' (known: ${[...known].join(', ')})`)
+  }
+  const keep = new Set(cleanIds)
+  const disabledModels = entries.filter((m) => !keep.has(m.id)).map((m) => m.id)
+
+  if (!fs.existsSync(CHANNELS_FILE)) throw new Error(`channels.json not found: ${CHANNELS_FILE}`)
+  const doc = readChannelsDocRaw()
+  const list = doc && Array.isArray(doc.channels) ? doc.channels : null
+  if (!list) throw new Error('channels.json has no channels array')
+  const channel = list.find((c) => c && String(c.route || '').trim().toLowerCase() === key)
+  if (!channel) throw new Error(`route '${key}' not registered in channels.json`)
+
+  channel.disabledModels = disabledModels
+  const backup = backupRoutesFile(CHANNELS_FILE, 'channels.json')
+  writeChannelsFileAtomic(doc)
+
+  const next = resolveConnectorMeta(key)
+  return {
+    ok: true,
+    route: key,
+    source: 'channels.json',
+    manager: 'defaultModels',
+    enabledModelIds: cleanIds,
+    disabledModelIds: disabledModels,
+    ignoredModelIds,
+    backup,
+    routes: listRoutes(),
+    catalog: getDefaultModelsCatalog(key, next.meta),
+  }
+}
+
 function getRouteCatalog(route) {
   const { key, meta, pluginId } = resolveConnectorMeta(route)
-  if (meta && meta.supportsModelManager === false) {
+  if (meta && !supportsModelManagerFor(meta)) {
     throw new Error(`Model catalog management is not supported for route '${key}'`)
   }
+  if (isDefaultModelsChannel(meta)) return getDefaultModelsCatalog(key, meta)
   const yaml = loadYaml()
   if (!yaml) throw new Error('yaml package not found')
   const file = path.join(ROUTES_DIR, `${key}.yml`)
@@ -862,9 +1663,10 @@ function getRouteCatalog(route) {
 
 function setRouteEnabledModels(route, enabledModelIds) {
   const { key, meta, pluginId } = resolveConnectorMeta(route)
-  if (meta && meta.supportsModelManager === false) {
+  if (meta && !supportsModelManagerFor(meta)) {
     throw new Error(`Model catalog management is not supported for route '${key}'`)
   }
+  if (isDefaultModelsChannel(meta)) return setDefaultModelsEnabled(key, enabledModelIds)
   if (!Array.isArray(enabledModelIds) || !enabledModelIds.length) {
     throw new Error('enabledModelIds must be a non-empty array of model IDs')
   }
@@ -899,7 +1701,7 @@ function setRouteEnabledModels(route, enabledModelIds) {
   if (!region) throw new Error(`region not found in ${pluginId}`)
   region.set('enabledModelIds', doc.createNode(cleanIds))
   fs.writeFileSync(file, doc.toString(), 'utf8')
-  return { ok: true, route: key, enabledModelIds: cleanIds, routes: listRoutes(), catalog: getRouteCatalog(key) }
+  return { ok: true, route: key, manager: 'enabledModelIds', enabledModelIds: cleanIds, routes: listRoutes(), catalog: getRouteCatalog(key) }
 }
 
 // ---------- per-dispatch overlay (context window) ----------
@@ -936,55 +1738,91 @@ function buildBudgetOverlay(route, model, contextWindow) {
   return doc.toString()
 }
 
-function runWorker({ task, taskFile, workDir, sessionId, route, model, thinkingEffort, contextWindow, dryRun, noContract, timeoutMs }) {
-  return new Promise((resolve) => {
-    const clampedTimeout = Math.min(7200000, Math.max(10000, Number(timeoutMs) || 600000))
-    const args = ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', WORKER_SCRIPT, '-WorkDir', workDir]
-    let tmpTaskFile = null
-    let tmpOverlayFile = null
-    if (taskFile) {
-      args.push('-TaskFile', taskFile)
-    } else if (task) {
-      tmpTaskFile = path.join(os.tmpdir(), `neon-dsh-task-${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}.md`)
-      fs.writeFileSync(tmpTaskFile, task, 'utf8')
-      args.push('-TaskFile', tmpTaskFile)
-    }
-    const cleanup = () => {
-      if (tmpTaskFile) { try { fs.unlinkSync(tmpTaskFile) } catch {} }
-      if (tmpOverlayFile) { try { fs.unlinkSync(tmpOverlayFile) } catch {} }
-    }
-    if (sessionId) args.push('-SessionId', sessionId)
-    if (route) args.push('-Route', route)
-    if (model) args.push('-Model', model)
-    if (thinkingEffort) args.push('-ThinkingEffort', thinkingEffort)
-    if (noContract) args.push('-NoContract')
-    if (dryRun) args.push('-DryRun')
+async function runWorker(input) {
+  const {
+    task, taskFile, workDir, sessionId, route, model, thinkingEffort, contextWindow,
+    dryRun, noContract, timeoutMs,
+  } = input || {}
+  const clampedTimeout = Math.min(7200000, Math.max(10000, Number(timeoutMs) || 600000))
+  const args = ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', WORKER_SCRIPT, '-WorkDir', workDir]
+  let tmpTaskFile = null
+  let tmpOverlayFile = null
+  let tmpStatusFile = null
+  if (taskFile) {
+    args.push('-TaskFile', taskFile)
+  } else if (task) {
+    tmpTaskFile = path.join(os.tmpdir(), `neon-dsh-task-${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}.md`)
+    fs.writeFileSync(tmpTaskFile, task, 'utf8')
+    args.push('-TaskFile', tmpTaskFile)
+  }
+  const cleanup = () => {
+    if (tmpTaskFile) { try { fs.unlinkSync(tmpTaskFile) } catch {} }
+    if (tmpOverlayFile) { try { fs.unlinkSync(tmpOverlayFile) } catch {} }
+  }
+  if (sessionId) args.push('-SessionId', sessionId)
+  if (route) args.push('-Route', route)
+  if (model) args.push('-Model', model)
+  if (thinkingEffort) args.push('-ThinkingEffort', thinkingEffort)
+  if (noContract) args.push('-NoContract')
+  if (dryRun) args.push('-DryRun')
 
-    if (typeof contextWindow === 'number' && contextWindow > 0) {
-      if (!model) {
-        cleanup()
-        resolve({ ok: false, error: 'contextWindow requires model' })
-        return
-      }
-      const { meta } = resolveConnectorMeta(route)
-      if (!route || route === 'auto' || (meta && meta.supportsContextOverride === false)) {
-        cleanup()
-        resolve({ ok: false, error: `contextWindow override is not supported for route '${route || 'auto'}'` })
-        return
-      }
-      try {
-        const text = buildBudgetOverlay(route, model, contextWindow)
-        tmpOverlayFile = path.join(os.tmpdir(), `neon-dsh-overlay-${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}.yml`)
-        fs.writeFileSync(tmpOverlayFile, text, 'utf8')
-        args.push('-OverlayFile', tmpOverlayFile)
-      } catch (err) {
-        cleanup()
-        resolve({ ok: false, error: String(err && err.message || err) })
-        return
-      }
+  if (typeof contextWindow === 'number' && contextWindow > 0) {
+    if (!model) {
+      cleanup()
+      return { ok: false, error: 'contextWindow requires model' }
     }
+    const { meta } = resolveConnectorMeta(route)
+    if (!route || route === 'auto' || (meta && meta.supportsContextOverride === false)) {
+      cleanup()
+      return { ok: false, error: `contextWindow override is not supported for route '${route || 'auto'}'` }
+    }
+    try {
+      const text = buildBudgetOverlay(route, model, contextWindow)
+      tmpOverlayFile = path.join(os.tmpdir(), `neon-dsh-overlay-${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}.yml`)
+      fs.writeFileSync(tmpOverlayFile, text, 'utf8')
+      args.push('-OverlayFile', tmpOverlayFile)
+    } catch (err) {
+      cleanup()
+      return { ok: false, error: String(err && err.message || err) }
+    }
+  }
 
-    const child = spawn(POWER_SHELL, args, {
+  // ---------- live job registration ----------
+  const jobId = newJobId()
+  const wantsQuota = !dryRun
+  const job = registerJob({
+    jobId,
+    role: (input && input.role) || null,
+    route: route || 'auto',
+    model: model || null,
+    workDir: workDir || null,
+    taskSummary: summarizeTask(input),
+    startedAtMs: Date.now(),
+    startedAt: new Date().toISOString(),
+    status: 'running',
+    toolCalls: 0,
+    lastEvent: '启动 worker...',
+    sessionId: null,
+    child: null,
+    statusFile: null,
+  })
+  if (!dryRun) {
+    try {
+      tmpStatusFile = path.join(os.tmpdir(), `neon-dsh-status-${jobId}.json`)
+      job.statusFile = tmpStatusFile
+      args.push('-StatusFile', tmpStatusFile)
+    } catch {
+      tmpStatusFile = null
+      job.statusFile = null
+    }
+  }
+
+  // ---------- quota before (best effort, never blocks long) ----------
+  const quotaBefore = wantsQuota ? await sampleRouteQuotaNumber(route) : null
+
+  let child = null
+  try {
+    child = spawn(POWER_SHELL, args, {
       windowsHide: true,
       stdio: ['ignore', 'pipe', 'pipe'],
       env: {
@@ -995,6 +1833,21 @@ function runWorker({ task, taskFile, workDir, sessionId, route, model, thinkingE
         NEON_DSH_ROOT: DSH_ROOT,
       },
     })
+  } catch (err) {
+    cleanup()
+    finishJob(jobId, 'failed')
+    return { ok: false, error: String(err && err.message || err), jobId, quotaBefore, quotaAfter: null, quotaDelta: null }
+  }
+  job.child = child
+  job.lastEvent = 'worker 已启动'
+
+  let pollTimer = null
+  if (job.statusFile) {
+    pollTimer = setInterval(() => { readJobStatusFile(job) }, JOB_POLL_INTERVAL_MS)
+    if (pollTimer && typeof pollTimer.unref === 'function') pollTimer.unref()
+  }
+
+  const outcome = await new Promise((resolve) => {
     let stdout = ''
     let stderr = ''
     let killed = false
@@ -1041,6 +1894,26 @@ function runWorker({ task, taskFile, workDir, sessionId, route, model, thinkingE
       }
     })
   })
+
+  if (pollTimer) clearInterval(pollTimer)
+  if (job.statusFile) readJobStatusFile(job)
+
+  let finalStatus = 'done'
+  if (job.status === 'cancelled') finalStatus = 'cancelled'
+  else if (outcome && outcome.killed) finalStatus = 'timeout'
+  else if (!outcome || outcome.ok === false || outcome.error) finalStatus = 'failed'
+  finishJob(jobId, finalStatus)
+
+  // ---------- quota after ----------
+  const quotaAfter = wantsQuota ? await sampleRouteQuotaNumber((outcome && outcome.route) || route) : null
+  const quotaDelta = quotaDeltaOf(quotaBefore, quotaAfter)
+
+  const report = { ...outcome }
+  report.jobId = jobId
+  report.quotaBefore = quotaBefore
+  report.quotaAfter = quotaAfter
+  report.quotaDelta = quotaDelta
+  return report
 }
 
 // ---------- parallel multi-route / multi-model subagents ----------
@@ -1122,12 +1995,36 @@ async function runParallelTasks({ tasks, defaultWorkDir, maxConcurrency }) {
     if (owners.length > 1) conflicts.push({ file, subagents: owners })
   }
   const succeeded = results.filter((r) => r && r.ok).length
+
+  // Aggregate measured quota consumption (per-route window: first sample before → last sample after).
+  const perRoute = new Map()
+  for (const r of results) {
+    if (!r || typeof r !== 'object') continue
+    const routeKey = String(r.route || 'auto')
+    if (!perRoute.has(routeKey)) perRoute.set(routeKey, { route: routeKey, before: null, after: null, delta: null })
+    const slot = perRoute.get(routeKey)
+    if (typeof r.quotaBefore === 'number' && slot.before === null) slot.before = r.quotaBefore
+    if (typeof r.quotaAfter === 'number') slot.after = r.quotaAfter
+  }
+  const quotaByRoute = [...perRoute.values()].map((s) => ({
+    ...s,
+    delta: quotaDeltaOf(s.before, s.after),
+  }))
+  const sumOrNull = (values) => (values.length ? Number(values.reduce((a, b) => a + b, 0).toFixed(4)) : null)
+  const quotaBefore = sumOrNull(quotaByRoute.filter((r) => typeof r.before === 'number').map((r) => r.before))
+  const quotaAfter = sumOrNull(quotaByRoute.filter((r) => typeof r.after === 'number').map((r) => r.after))
+  const quotaDelta = sumOrNull(quotaByRoute.filter((r) => typeof r.delta === 'number').map((r) => r.delta))
+
   return {
     ok: succeeded === results.length,
     total: results.length,
     succeeded,
     failed: results.length - succeeded,
     totalDurationMs: Date.now() - startedAt,
+    quotaBefore,
+    quotaAfter,
+    quotaDelta,
+    quotaByRoute,
     conflicts,
     results,
   }
@@ -1272,7 +2169,7 @@ const TOOLS = [
   {
     name: 'deepseek_manage_models',
     description:
-      'Inspect the full candidate model catalog (lastCatalog) for any connector route in routes/channels.json, or update enabledModelIds directly in routes/<route>.yml without opening the DSH desktop GUI.',
+      'Inspect the full candidate model catalog for any connector route in routes/channels.json, or change which models are selectable without opening the DSH desktop GUI. Routes backed by routes/<route>.yml (WorkBuddy, Trae) update enabledModelIds; routes backed by channels.json defaultModels (QwenWork, Doubao, …) update disabledModels in routes/channels.json (atomic write, backup kept).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1281,10 +2178,41 @@ const TOOLS = [
         enabledModelIds: {
           type: 'array',
           items: { type: 'string' },
-          description: 'Required when action=set. Full list of model IDs to enable for this route.',
+          description: 'Required when action=set. Full list of model IDs to keep enabled for this route.',
         },
       },
       required: ['action', 'route'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'deepseek_accounts',
+    description:
+      'Show account status for every channel (WorkBuddy pool accounts, QwenWork cn/intl signed-in accounts, Trae credential accounts, Doubao browser session, official DeepSeek API key), or configure logins: add_apikey writes DEEPSEEK_API_KEY to the .env file, qwenwork_pat signs in to QwenWork with a Personal Access Token via the connector CLI, launch_login returns the login method/command/credential path for a route.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['list', 'add_apikey', 'qwenwork_pat', 'launch_login'], description: 'list: account status for all channels; add_apikey: store official API key; qwenwork_pat: PAT login; launch_login: login instructions/status for one route.' },
+        apiKey: { type: 'string', description: 'DeepSeek API key (action=add_apikey). Never echoed back in full.' },
+        siteId: { type: 'string', enum: ['cn', 'intl'], description: 'QwenWork site for action=qwenwork_pat (default cn).' },
+        pat: { type: 'string', description: 'QwenWork Personal Access Token (action=qwenwork_pat). Never echoed back in full.' },
+        route: { type: 'string', enum: ['qwenwork', 'doubao', 'workbuddy', 'trae'], description: 'Target route for action=launch_login.' },
+      },
+      required: ['action'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'multimodel_jobs',
+    description:
+      'Live monitor for DeepSeek Harness worker jobs started by deepseek_code / deepseek_parallel: list returns running jobs (route/model/toolCalls/lastEvent/sessionId) plus the last 10 finished jobs; cancel kills the worker process tree and marks the job cancelled.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['list', 'cancel'], description: 'list: active + recently finished jobs; cancel: abort one running job by jobId.' },
+        jobId: { type: 'string', description: 'Job id returned by deepseek_code / deepseek_parallel / multimodel_jobs list (required for cancel).' },
+      },
+      required: ['action'],
       additionalProperties: false,
     },
   },
@@ -1335,7 +2263,7 @@ async function callTool(name, args) {
         type: 'text',
         text: 'Antigravity Connect MultiModel 面板已打开：可查看多账号实时额度、免桌面端管理模型、调整上下文/思考强度、检查连接器更新、查看派单历史并派发编码任务。',
       }],
-      structuredContent: { routes: listRoutes(), prefill: prefills, prefs: saved.prefs, history: saved.history },
+      structuredContent: { routes: listRoutes(), prefill: prefills, prefs: saved.prefs, history: saved.history, jobs: jobsSnapshot() },
       isError: false,
     }
   }
@@ -1376,7 +2304,12 @@ async function callTool(name, args) {
       return { content: [{ type: 'text', text: JSON.stringify(next) }], structuredContent: next, isError: false }
     }
     const saved = readPanelState()
-    return { content: [{ type: 'text', text: JSON.stringify(saved) }], structuredContent: saved, isError: false }
+    const withUsage = { ...saved, usageStats: buildUsageStats(saved.history) }
+    return {
+      content: [{ type: 'text', text: JSON.stringify(withUsage) }],
+      structuredContent: withUsage,
+      isError: false,
+    }
   }
   if (name === 'deepseek_code') {
     if (!args.workDir) {
@@ -1431,6 +2364,54 @@ async function callTool(name, args) {
         structuredContent: res,
         isError: false,
       }
+    } catch (err) {
+      return { content: [{ type: 'text', text: String(err && err.message || err) }], isError: true }
+    }
+  }
+  if (name === 'deepseek_accounts') {
+    const action = String(args.action || 'list')
+    try {
+      if (action === 'add_apikey') {
+        const res = { action, ...saveApiKey(args.apiKey) }
+        return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }], structuredContent: res, isError: false }
+      }
+      if (action === 'qwenwork_pat') {
+        const res = { action, ...(await qwenworkLogin({ siteId: args.siteId, pat: args.pat })) }
+        return {
+          content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
+          structuredContent: res,
+          isError: !res.ok,
+        }
+      }
+      if (action === 'launch_login') {
+        const res = { action, ...(await launchLogin({ route: args.route })) }
+        return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }], structuredContent: res, isError: false }
+      }
+      if (action === 'list') {
+        const res = await collectAccounts()
+        return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }], structuredContent: res, isError: false }
+      }
+      return { content: [{ type: 'text', text: `unknown action: ${action}` }], isError: true }
+    } catch (err) {
+      return { content: [{ type: 'text', text: String(err && err.message || err) }], isError: true }
+    }
+  }
+  if (name === 'multimodel_jobs') {
+    const action = String(args.action || 'list')
+    try {
+      if (action === 'cancel') {
+        const res = { action, ...cancelJob(args.jobId), ...jobsSnapshot() }
+        return {
+          content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
+          structuredContent: res,
+          isError: !res.ok,
+        }
+      }
+      if (action === 'list') {
+        const snapshot = jobsSnapshot()
+        return { content: [{ type: 'text', text: JSON.stringify(snapshot, null, 2) }], structuredContent: snapshot, isError: false }
+      }
+      return { content: [{ type: 'text', text: `unknown action: ${action}` }], isError: true }
     } catch (err) {
       return { content: [{ type: 'text', text: String(err && err.message || err) }], isError: true }
     }

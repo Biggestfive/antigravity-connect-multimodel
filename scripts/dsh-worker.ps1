@@ -14,6 +14,7 @@ param(
     [string]$Model,
     [string]$ThinkingEffort,
     [string]$OverlayFile,
+    [string]$StatusFile,
     [string]$DshRoot = $(if ($env:NEON_DSH_ROOT) { $env:NEON_DSH_ROOT } else { Join-Path $env:USERPROFILE 'deepseek-harness' }),
     [string]$RoutesDir = $(if ($env:NEON_DSH_ROUTES) { $env:NEON_DSH_ROUTES } else { '' }),
     [string]$LogDir = $(if ($env:NEON_DSH_DATA_DIR) { Join-Path $env:NEON_DSH_DATA_DIR 'logs' } else { '' }),
@@ -23,6 +24,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $utf8 = New-Object System.Text.UTF8Encoding $false
+$utf8Bom = New-Object System.Text.UTF8Encoding $true
 [Console]::OutputEncoding = $utf8
 $OutputEncoding = $utf8
 
@@ -81,6 +83,49 @@ function Prune-OldLogs([string]$dir, [int]$keep = 100) {
             $files | Select-Object -Skip ($keep * 2) | Remove-Item -Force -ErrorAction SilentlyContinue
         }
     } catch {}
+}
+
+function Write-WorkerStatus([string]$StatusPath, $Progress) {
+    if (-not $StatusPath) { return }
+    try {
+        $payload = [pscustomobject]@{
+            sessionId = $Progress.sessionId
+            toolCalls = [int]$Progress.toolCalls
+            lastEvent = [string]$Progress.lastEvent
+            updatedAt = (Get-Date).ToUniversalTime().ToString('o')
+        }
+        $json = $payload | ConvertTo-Json -Compress
+        # Keep the BOM: the server (Node) and the DSH panels both read this as UTF-8-with-BOM.
+        [IO.File]::WriteAllText($StatusPath, $json, $utf8Bom)
+    } catch {}
+}
+
+function Update-WorkerProgress($Progress, $Event) {
+    switch ([string]$Event.type) {
+        'session' {
+            if ($Event.sessionId) { $Progress.sessionId = [string]$Event.sessionId }
+            $Progress.lastEvent = '会话已建立'
+        }
+        'tool_call' {
+            $Progress.toolCalls = [int]$Progress.toolCalls + 1
+            $toolName = ''
+            if ($Event.name) { $toolName = [string]$Event.name }
+            elseif ($Event.tool) { $toolName = [string]$Event.tool }
+            if ($toolName) { $Progress.lastEvent = "调用工具：$toolName" }
+            else { $Progress.lastEvent = "调用工具 #$($Progress.toolCalls)" }
+        }
+        'status' {
+            if ($Event.phase) { $Progress.lastEvent = "状态：$([string]$Event.phase)" }
+        }
+        'error' {
+            $msg = if ($Event.message) { [string]$Event.message } else { '未知错误' }
+            $Progress.lastEvent = "错误：$msg"
+        }
+        'final' {
+            $Progress.lastEvent = '已产出最终结果'
+        }
+        default { }
+    }
 }
 
 # ---------- inputs ----------
@@ -232,9 +277,37 @@ try {
     $errFile = Join-Path $LogDir "$stamp.stderr.txt"
     $prevEap = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
-    $lines = $fullTask | & node @dshArgs 2> $errFile
-    $exit = $LASTEXITCODE
-    $ErrorActionPreference = $prevEap
+    $lines = New-Object System.Collections.Generic.List[string]
+    $progress = @{ sessionId = $null; toolCalls = 0; lastEvent = '启动 dsh worker...' }
+    if ($StatusFile) {
+        $statusParent = Split-Path -Parent $StatusFile
+        if ($statusParent -and -not (Test-Path -LiteralPath $statusParent)) {
+            New-Item -ItemType Directory -Force $statusParent | Out-Null
+        }
+        Write-WorkerStatus -StatusPath $StatusFile -Progress $progress
+    }
+    try {
+        $fullTask | & node @dshArgs 2> $errFile | ForEach-Object {
+            $lineText = [string]$_
+            $lines.Add($lineText)
+            if ($StatusFile -and $lineText.Length -gt 0 -and $lineText[0] -eq '{') {
+                $event = $null
+                try { $event = $lineText | ConvertFrom-Json } catch { $event = $null }
+                if ($null -ne $event) {
+                    Update-WorkerProgress -Progress $progress -Event $event
+                    Write-WorkerStatus -StatusPath $StatusFile -Progress $progress
+                }
+            }
+        }
+        $exit = $LASTEXITCODE
+        if ($null -eq $exit) { $exit = 0 }
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    if ($StatusFile) {
+        if (-not $progress.lastEvent) { $progress.lastEvent = 'worker 已退出' }
+        Write-WorkerStatus -StatusPath $StatusFile -Progress $progress
+    }
     [IO.File]::WriteAllLines($eventsFile, [string[]]@($lines), $utf8)
     Prune-OldLogs -dir $LogDir -keep 100
 
