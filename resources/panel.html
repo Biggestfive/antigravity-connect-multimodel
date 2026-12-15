@@ -71,6 +71,11 @@
   --overlay-active: rgba(22, 24, 29, .08);
   --overlay-scrim:  rgba(22, 24, 29, .32);
   --shadow-pop:   0 1px 2px rgba(16, 18, 23, .06), 0 10px 28px -8px rgba(16, 18, 23, .18);
+  --shadow-card:  0 1px 2px rgba(16, 18, 23, .05);
+  --shadow-ctrl:  0 1px 2px rgba(16, 18, 23, .10);
+  --card-line:    #dde1e7;
+  --seg-active-bg: var(--surface-0);
+  --seg-active-hi: rgba(255, 255, 255, .60);
   --shadow-toast: 0 1px 2px rgba(16, 18, 23, .08), 0 6px 18px -6px rgba(16, 18, 23, .22);
 
   /* 2.2.7 字体 */
@@ -167,6 +172,11 @@ html[data-theme="dark"] {
   --overlay-active: rgba(255, 255, 255, .09);
   --overlay-scrim:  rgba(0, 0, 0, .50);
   --shadow-pop:   0 1px 2px rgba(0, 0, 0, .50), 0 12px 32px -8px rgba(0, 0, 0, .65);
+  --shadow-card:  0 1px 2px rgba(0, 0, 0, .34);
+  --shadow-ctrl:  0 1px 2px rgba(0, 0, 0, .55);
+  --card-line:    #2f3338;
+  --seg-active-bg: var(--surface-3);
+  --seg-active-hi: rgba(255, 255, 255, .07);
   --shadow-toast: 0 1px 2px rgba(0, 0, 0, .50), 0 8px 22px -8px rgba(0, 0, 0, .70);
 }
 
@@ -221,26 +231,26 @@ body { margin: 0; overflow: hidden; }
   scroll-snap-type: x proximity; scrollbar-width: none;
 }
 .tabbar::-webkit-scrollbar { display: none; }
-.tabbar > .tabbar-inner { align-items: stretch; gap: 0; padding: 0 var(--sp-2); }
+.tabbar > .tabbar-inner { align-items: center; gap: 2px; padding: 4px var(--sp-2); }
 
 .tab {
   position: relative; flex: 1 0 auto;
   display: inline-flex; align-items: center; justify-content: center; gap: var(--sp-2);
-  height: var(--tabbar-h); padding: 0 var(--sp-5);
-  border: 0; background: transparent; color: var(--fg-muted);
+  height: 26px; padding: 0 var(--sp-5);
+  border: 0; border-radius: var(--r-sm); background: transparent; color: var(--fg-muted);
   font: 500 var(--text-sm)/1 var(--font-sans); white-space: nowrap;
   cursor: pointer; scroll-snap-align: start;
-  transition: color var(--dur-1) var(--ease);
+  transition: background var(--dur-1) var(--ease), color var(--dur-1) var(--ease), box-shadow var(--dur-1) var(--ease);
 }
-.tab:hover { color: var(--fg); }
-.tab:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; border-radius: var(--r-sm); }
-.tab[aria-selected="true"] { color: var(--fg); }
-.tab[aria-selected="true"]::after {
-  content: ""; position: absolute; left: var(--sp-4); right: var(--sp-4); bottom: -1px;
-  height: 2px; border-radius: 2px 2px 0 0; background: var(--fg);
-  transition: opacity var(--dur-2) var(--ease);
+.tab:hover { color: var(--fg); background: var(--overlay-hover); }
+.tab:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.tab[aria-selected="true"] {
+  color: var(--fg); font-weight: 600;
+  background: var(--surface-2);
+  box-shadow: inset 0 0 0 1px var(--line-strong), 0 1px 0 var(--seg-active-hi);
 }
 .tab .t-short { display: none; }
+.tab[aria-selected="true"] .tab-badge { background: var(--surface-0); }
 
 .tab-badge {
   display: inline-flex; align-items: center; justify-content: center; gap: 3px;
@@ -365,8 +375,8 @@ html[data-theme="dark"] .dot--live { animation-name: dot-pulse-dark; }
 .seg-item:hover { color: var(--fg); }
 .seg-item:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .seg-item[aria-checked="true"], .seg-item[aria-pressed="true"], .seg-item.is-active {
-  background: var(--surface-0); color: var(--fg);
-  box-shadow: 0 0 0 1px var(--line), 0 1px 2px rgba(16, 18, 23, .08);
+  background: var(--seg-active-bg); color: var(--fg); font-weight: 600;
+  box-shadow: 0 0 0 1px var(--line-strong), var(--shadow-ctrl), inset 0 1px 0 var(--seg-active-hi);
 }
 .seg-item:disabled { opacity: .4; cursor: not-allowed; }
 .seg-meta { font: 500 var(--text-2xs)/1 var(--font-mono); color: var(--fg-subtle); font-variant-numeric: tabular-nums; }
@@ -435,11 +445,12 @@ html[data-theme="dark"] .dot--live { animation-name: dot-pulse-dark; }
 .switch:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .switch:disabled { opacity: .4; cursor: not-allowed; }
 
-/* 5.8 卡片（无阴影、无 overflow:hidden） */
-.card { border: 1px solid var(--line); border-radius: var(--r-lg); background: var(--surface-1); }
+/* 5.8 卡片（微阴影 + 细边框，无 overflow:hidden） */
+.card { border: 1px solid var(--card-line); border-radius: var(--r-lg); background: var(--surface-1);
+        box-shadow: var(--shadow-card); }
 .card-hd {
   display: flex; align-items: center; gap: var(--sp-4);
-  padding: var(--sp-4) var(--card-pad);
+  padding: var(--sp-5) var(--card-pad);
   border-bottom: 1px solid var(--line-subtle);
   border-radius: calc(var(--r-lg) - 1px) calc(var(--r-lg) - 1px) 0 0;
 }
@@ -615,26 +626,67 @@ html[data-theme="dark"] .dot--live { animation-name: dot-pulse-dark; }
 .acct-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-3); }
 
 .sticky-search { position: sticky; top: 0; z-index: 10; padding: var(--sp-2) 0; background: var(--surface-1); }
-.model-list { display: flex; flex-direction: column; gap: var(--sp-5); max-height: 420px; overflow: auto; }
+.model-list { display: flex; flex-direction: column; gap: var(--sp-4); max-height: 460px; overflow: auto; padding: 1px; }
 .model-group { display: flex; flex-direction: column; }
 .model-group-hd { display: flex; align-items: center; gap: var(--sp-3); padding: var(--sp-2) 0 var(--sp-3);
                   border-bottom: 1px solid var(--line-subtle); }
 .mg-name { font: 600 var(--text-xs)/1 var(--font-sans); color: var(--fg-muted); }
-.model-row { display: flex; align-items: center; gap: var(--sp-4); padding: var(--sp-3) var(--sp-2);
-             border-bottom: 1px solid var(--line-subtle); cursor: pointer;
-             -webkit-user-select: none; user-select: none; }
-.model-row:last-child { border-bottom: 0; }
-.model-row:hover { background: var(--overlay-hover); }
-.model-row:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; border-radius: var(--r-sm); }
-.model-row .mid { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-                  font: 500 var(--text-xs)/1.3 var(--font-mono); color: var(--fg); }
-.model-row .mname { flex: 0 1 auto; min-width: 0; max-width: 38%; overflow: hidden; text-overflow: ellipsis;
-                    white-space: nowrap; font-size: var(--text-xs); color: var(--fg-muted); }
-.model-row .mmeta { display: flex; gap: var(--sp-1); flex: none; }
+
+/* 9.x 模型行 · 双层卡片：上行（id / 名称 / 倍率 / 开关）+ 下行（参数调节条） */
+.model-row {
+  position: relative; display: flex; flex-direction: column; gap: var(--sp-3);
+  min-width: 0; padding: var(--sp-4) var(--sp-4) var(--sp-4) var(--sp-5);
+  border: 1px solid var(--line); border-radius: var(--r-md); background: var(--surface-0);
+  cursor: pointer; -webkit-user-select: none; user-select: none;
+  transition: background var(--dur-1) var(--ease), border-color var(--dur-1) var(--ease), box-shadow var(--dur-1) var(--ease);
+}
+.model-row::before {
+  content: ""; position: absolute; left: 0; top: 7px; bottom: 7px; width: 2px;
+  border-radius: 0 2px 2px 0; background: transparent;
+  transition: background var(--dur-2) var(--ease);
+}
+.model-row:hover { background: var(--surface-2); border-color: var(--line-strong); box-shadow: var(--shadow-card); }
+.model-row:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.model-row.is-dirty { border-color: var(--warn-line); }
+.model-row.is-dirty::before { background: var(--warn-dot); }
+.model-row.is-off { background: var(--surface-1); }
+.model-row.is-off .model-main { opacity: .58; }
+.model-row.is-off .model-params { opacity: .74; }
 .model-row.is-locked { opacity: .6; cursor: default; }
 .model-row.is-locked .lock { color: var(--fg-subtle); }
-.model-row.is-dirty .mid::after { content: " ●"; color: var(--warn-dot); font-size: 8px; vertical-align: middle; }
-.model-ft { display: flex; align-items: center; gap: var(--sp-3); }
+
+.model-main { display: flex; align-items: center; gap: var(--sp-3); min-width: 0;
+              transition: opacity var(--dur-1) var(--ease); }
+.model-row .mid { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+                  font: 500 var(--text-xs)/1.3 var(--font-mono); color: var(--fg); }
+.model-row .mname { flex: 0 1 auto; min-width: 0; max-width: 34%; overflow: hidden; text-overflow: ellipsis;
+                    white-space: nowrap; font-size: var(--text-xs); color: var(--fg-muted); }
+.model-row .mmeta { display: flex; align-items: center; gap: var(--sp-1); flex: none; }
+
+.model-params { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2) var(--sp-3);
+                padding-top: var(--sp-3); border-top: 1px dashed var(--line-subtle); cursor: default;
+                transition: opacity var(--dur-1) var(--ease); }
+.mini-field { display: flex; align-items: center; gap: var(--sp-2); flex: 1 1 128px; min-width: 0; }
+.mini-k { flex: none; font: 500 var(--text-2xs)/1 var(--font-sans); color: var(--fg-subtle); white-space: nowrap; }
+.mini-select {
+  position: relative; display: flex; align-items: center; flex: 1 1 auto; min-width: 0; height: 22px;
+  border: 1px solid var(--line); border-radius: var(--r-xs); background: var(--surface-1);
+  transition: border-color var(--dur-1) var(--ease), box-shadow var(--dur-1) var(--ease), background var(--dur-1) var(--ease);
+}
+.mini-select:hover { border-color: var(--line-strong); }
+.mini-select:focus-within { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-weak); }
+.mini-select.is-changed { border-color: var(--warn-line); background: var(--warn-weak); }
+.select--mini {
+  appearance: none; -webkit-appearance: none; width: 100%; height: 100%; min-width: 0; margin: 0;
+  padding: 0 16px 0 var(--sp-3); border: 0; border-radius: inherit; background: transparent; color: var(--fg);
+  font: 500 var(--text-xs)/1 var(--font-mono); font-variant-numeric: tabular-nums;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer;
+}
+.select--mini:focus { outline: none; }
+.select--mini:disabled { color: var(--fg-subtle); cursor: not-allowed; }
+.mini-caret { position: absolute; right: 4px; width: 10px; height: 10px; color: var(--fg-subtle); pointer-events: none; }
+
+.model-ft { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2) var(--sp-3); }
 
 /* ============================================================
    §10  Tab 5 · 连接器
@@ -678,6 +730,10 @@ html[data-theme="dark"] .dot--live { animation-name: dot-pulse-dark; }
   .table--stack td { display: flex; justify-content: space-between; gap: var(--sp-5);
                      padding: 2px 0; border-bottom: 0; text-align: right; }
   .table--stack td::before { content: attr(data-label); color: var(--fg-subtle); text-align: left; }
+  .model-row { padding: var(--sp-3) var(--sp-3) var(--sp-3) var(--sp-4); }
+  .model-row .mname { max-width: 30%; }
+  .model-params { gap: var(--sp-2); }
+  .mini-field { flex: 1 1 100%; }
 }
 @media (max-width: 340px) {
   .brand { font-size: var(--text-sm); }
@@ -973,12 +1029,13 @@ html[data-theme="dark"] .dot--live { animation-name: dot-pulse-dark; }
             <div class="model-list" id="mgrList">
               <div class="empty">无匹配模型</div>
             </div>
+            <p class="hint">上下文窗口与思考强度可直接在模型行的下拉中调整，点「保存模型配置」后对派单生效。</p>
           </div>
           <div class="card-ft model-ft">
             <button class="btn btn--xs" type="button" id="mgrAllBtn">全部启用</button>
             <button class="btn btn--xs" type="button" id="mgrInvertBtn">反选</button>
             <span class="sp"></span>
-            <button class="btn btn--primary btn--sm" type="button" id="mgrSaveBtn">保存启用模型</button>
+            <button class="btn btn--primary btn--sm" type="button" id="mgrSaveBtn">保存模型配置</button>
           </div>
         </div>
       </section>
@@ -1052,6 +1109,8 @@ html[data-theme="dark"] .dot--live { animation-name: dot-pulse-dark; }
     mgrModels: [],
     mgrSelected: {},
     mgrInitial: {},
+    mgrSettings: {},
+    mgrInitialSettings: {},
     mgrRows: {},
     mgrSupported: false,
   };
@@ -2028,13 +2087,12 @@ html[data-theme="dark"] .dot--live { animation-name: dot-pulse-dark; }
     var p = payload || {};
     var isSet = p.action === 'set';
     var ids = Array.isArray(p.enabledModelIds) ? p.enabledModelIds : [];
+    var settings = (p.modelSettings && typeof p.modelSettings === 'object') ? p.modelSettings : null;
     var primaryErr = null;
     try {
-      var sc = await callServerTool(
-        'deepseek_manage_models',
-        isSet ? { action: 'set', route: p.route, enabledModelIds: ids } : { action: 'list', route: p.route },
-        15000
-      );
+      var args = isSet ? { action: 'set', route: p.route, enabledModelIds: ids } : { action: 'list', route: p.route };
+      if (isSet && settings) args.modelSettings = settings;
+      var sc = await callServerTool('deepseek_manage_models', args, 15000);
       var res = normalizeManageResult(sc);
       if (res.ok) return res;
       primaryErr = new Error(res.error || '模型目录操作失败');
@@ -2042,13 +2100,11 @@ html[data-theme="dark"] .dot--live { animation-name: dot-pulse-dark; }
       primaryErr = new Error((err && err.message) || String(err));
     }
     try {
-      var sc2 = await callServerTool(
-        'neon_dsh_state',
-        isSet
-          ? { action: 'manageModelsSet', route: p.route, enabledModelIds: ids }
-          : { action: 'manageModelsList', route: p.route },
-        15000
-      );
+      var args2 = isSet
+        ? { action: 'manageModelsSet', route: p.route, enabledModelIds: ids }
+        : { action: 'manageModelsList', route: p.route };
+      if (isSet && settings) args2.modelSettings = settings;
+      var sc2 = await callServerTool('neon_dsh_state', args2, 15000);
       var res2 = normalizeManageResult(sc2);
       if (res2.ok) return res2;
       throw new Error(res2.error || '模型目录操作失败');
@@ -2062,17 +2118,79 @@ html[data-theme="dark"] .dot--live { animation-name: dot-pulse-dark; }
   // ---------- 模型列表就地更新 ----------
   function updateMgrCount() {
     var enabledCnt = state.mgrModels.filter(function (m) { return !!state.mgrSelected[m.id]; }).length;
-    $('mgrCount').textContent = '已启用 ' + enabledCnt + ' / ' + state.mgrModels.length;
+    var dirtyCnt = state.mgrModels.filter(function (m) { return isMgrRowDirty(m.id); }).length;
+    $('mgrCount').textContent = '已启用 ' + enabledCnt + ' / ' + state.mgrModels.length +
+      (dirtyCnt ? (' · ' + dirtyCnt + ' 项待保存') : '');
+  }
+
+  // ---------- 模型参数（上下文窗口 / 思考强度）----------
+  function normCtx(v) { return (typeof v === 'number' && isFinite(v) && v > 0) ? v : null; }
+  function normEff(v) { return typeof v === 'string' ? v : ''; }
+
+  // currentBudget ?? contextWindow（并校验落在 contextOptions 内）
+  function pickInitialContextWindow(m) {
+    var opts = Array.isArray(m.contextOptions) ? m.contextOptions : [];
+    var cands = [];
+    if (typeof m.currentBudget === 'number' && m.currentBudget > 0) cands.push(m.currentBudget);
+    if (typeof m.contextWindow === 'number' && m.contextWindow > 0) cands.push(m.contextWindow);
+    for (var i = 0; i < cands.length; i++) {
+      if (!opts.length || opts.indexOf(cands[i]) >= 0) return cands[i];
+    }
+    return opts.length ? opts[opts.length - 1] : null;
+  }
+
+  // currentEffort ?? defaultEffort ?? ''（并校验落在 supportedEfforts 内）
+  function pickInitialEffort(m) {
+    var effs = Array.isArray(m.supportedEfforts) ? m.supportedEfforts : [];
+    var cands = [];
+    if (typeof m.currentEffort === 'string' && m.currentEffort) cands.push(m.currentEffort);
+    if (typeof m.defaultEffort === 'string' && m.defaultEffort) cands.push(m.defaultEffort);
+    for (var i = 0; i < cands.length; i++) {
+      if (!effs.length || effs.indexOf(cands[i]) >= 0) return cands[i];
+    }
+    return effs.length ? effs[0] : '';
+  }
+
+  function mgrSettingsDirty(id) {
+    var a = state.mgrSettings[id] || {};
+    var b = state.mgrInitialSettings[id] || {};
+    return normCtx(a.contextWindow) !== normCtx(b.contextWindow) ||
+           normEff(a.thinkingEffort) !== normEff(b.thinkingEffort);
+  }
+
+  function isMgrRowDirty(id) {
+    return (!!state.mgrSelected[id] !== !!state.mgrInitial[id]) || mgrSettingsDirty(id);
+  }
+
+  function setMgrSetting(id, key, value) {
+    if (!state.mgrSettings[id]) state.mgrSettings[id] = { contextWindow: null, thinkingEffort: '' };
+    state.mgrSettings[id][key] = value;
+    applyMgrRowState(id);
+    updateMgrCount();
   }
 
   function applyMgrRowState(id) {
     var entry = state.mgrRows && state.mgrRows[id];
     if (!entry || !entry.row) return;
-    var checked = state.mgrSelected[id] ? 'true' : 'false';
+    var on = !!state.mgrSelected[id];
+    var checked = on ? 'true' : 'false';
     entry.row.setAttribute('aria-checked', checked);
-    if (!!state.mgrSelected[id] !== !!state.mgrInitial[id]) entry.row.classList.add('is-dirty');
+    if (on) entry.row.classList.remove('is-off');
+    else entry.row.classList.add('is-off');
+    if (isMgrRowDirty(id)) entry.row.classList.add('is-dirty');
     else entry.row.classList.remove('is-dirty');
     if (entry.switchEl) entry.switchEl.setAttribute('aria-checked', checked);
+
+    var cur = state.mgrSettings[id] || {};
+    var init = state.mgrInitialSettings[id] || {};
+    if (entry.ctxWrap) {
+      if (normCtx(cur.contextWindow) !== normCtx(init.contextWindow)) entry.ctxWrap.classList.add('is-changed');
+      else entry.ctxWrap.classList.remove('is-changed');
+    }
+    if (entry.effWrap) {
+      if (normEff(cur.thinkingEffort) !== normEff(init.thinkingEffort)) entry.effWrap.classList.add('is-changed');
+      else entry.effWrap.classList.remove('is-changed');
+    }
   }
 
   function refreshMgrRowStates() {
@@ -2091,6 +2209,8 @@ html[data-theme="dark"] .dot--live { animation-name: dot-pulse-dark; }
     state.mgrModels = [];
     state.mgrSelected = {};
     state.mgrInitial = {};
+    state.mgrSettings = {};
+    state.mgrInitialSettings = {};
     state.mgrRows = {};
     $('mgrCount').textContent = countText || '已启用 0 / 0';
     $('mgrAllBtn').disabled = true;
@@ -2118,9 +2238,15 @@ html[data-theme="dark"] .dot--live { animation-name: dot-pulse-dark; }
       state.mgrModels = Array.isArray(sc.models) ? sc.models : [];
       state.mgrSelected = {};
       state.mgrInitial = {};
+      state.mgrSettings = {};
+      state.mgrInitialSettings = {};
       state.mgrModels.forEach(function (m) {
         state.mgrSelected[m.id] = !!m.enabled;
         state.mgrInitial[m.id] = !!m.enabled;
+        var initCtx = pickInitialContextWindow(m);
+        var initEff = pickInitialEffort(m);
+        state.mgrSettings[m.id] = { contextWindow: initCtx, thinkingEffort: initEff };
+        state.mgrInitialSettings[m.id] = { contextWindow: initCtx, thinkingEffort: initEff };
       });
       $('mgrAllBtn').disabled = false;
       $('mgrInvertBtn').disabled = false;
@@ -2130,6 +2256,48 @@ html[data-theme="dark"] .dot--live { animation-name: dot-pulse-dark; }
       if (route !== state.mgrRoute) return;
       setMgrUnavailable('加载失败：' + ((err && err.message) || String(err)));
     }
+  }
+
+  // 构建一个「标签 + 微型下拉」字段
+  function buildMiniField(label, options, currentValue, ariaLabel) {
+    var field = document.createElement('label');
+    field.className = 'mini-field';
+    var k = document.createElement('span');
+    k.className = 'mini-k';
+    k.textContent = label;
+    var wrap = document.createElement('span');
+    wrap.className = 'mini-select';
+    var sel = document.createElement('select');
+    sel.className = 'select--mini';
+    sel.setAttribute('aria-label', ariaLabel);
+    var matched = false;
+    options.forEach(function (o) {
+      var opt = document.createElement('option');
+      opt.value = o.value;
+      opt.textContent = o.label;
+      if (String(o.value) === String(currentValue)) matched = true;
+      sel.appendChild(opt);
+    });
+    if (matched) sel.value = String(currentValue);
+    wrap.appendChild(sel);
+    wrap.insertAdjacentHTML('beforeend',
+      '<svg class="mini-caret" viewBox="0 0 12 12" aria-hidden="true">' +
+      '<path d="M3 4.5 6 7.5 9 4.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>');
+    field.appendChild(k);
+    field.appendChild(wrap);
+    return { field: field, wrap: wrap, select: sel };
+  }
+
+  // 绑定微型下拉：必须 stopPropagation，避免误触发整行的启用开关
+  function bindMiniSelect(f, id, key, isNumber) {
+    ['click', 'mousedown', 'mouseup', 'keydown', 'keyup', 'change'].forEach(function (type) {
+      f.select.addEventListener(type, function (e) { e.stopPropagation(); });
+    });
+    f.wrap.addEventListener('click', function (e) { e.stopPropagation(); });
+    f.field.addEventListener('click', function (e) { e.stopPropagation(); });
+    f.select.addEventListener('change', function () {
+      setMgrSetting(id, key, isNumber ? Number(f.select.value) : String(f.select.value));
+    });
   }
 
   function renderMgrList() {
@@ -2147,26 +2315,61 @@ html[data-theme="dark"] .dot--live { animation-name: dot-pulse-dark; }
       var on = !!state.mgrSelected[m.id];
       var checked = on ? 'true' : 'false';
       var row = document.createElement('div');
-      row.className = 'model-row' + (on !== !!state.mgrInitial[m.id] ? ' is-dirty' : '');
+      row.className = 'model-row' + (on ? '' : ' is-off') + (isMgrRowDirty(m.id) ? ' is-dirty' : '');
       // 整行即开关：键盘 Enter / Space 等价于点击
       row.setAttribute('role', 'switch');
       row.setAttribute('aria-checked', checked);
       row.setAttribute('tabindex', '0');
       row.setAttribute('aria-label', '启用 ' + m.id);
+
+      var ctxOpts = Array.isArray(m.contextOptions) ? m.contextOptions : [];
+      var effOpts = Array.isArray(m.supportedEfforts) ? m.supportedEfforts : [];
+      var cur = state.mgrSettings[m.id] || {};
+
       var tags = '';
       if (m.free) tags += '<span class="tag tag--ok">免费</span>';
-      else if (m.multiplier != null) tags += '<span class="tag tag--mono">x' + m.multiplier + '</span>';
-      if (m.contextWindow) tags += '<span class="tag tag--mono">' + fmtTok(m.contextWindow) + '</span>';
+      else if (m.multiplier != null) tags += '<span class="tag tag--mono">x' + esc(m.multiplier) + '</span>';
+      if (m.contextWindow && !ctxOpts.length) tags += '<span class="tag tag--mono">' + fmtTok(m.contextWindow) + '</span>';
+
+      // 上行：id + 名称 + 倍率徽章 + 启用开关
       row.innerHTML =
-        '<span class="mid" title="' + esc(m.id) + '">' + esc(m.id) + '</span>' +
-        (m.name && m.name !== m.id ? '<span class="mname" title="' + esc(m.name) + '">' + esc(m.name) + '</span>' : '') +
-        '<span class="mmeta">' + tags + '</span>' +
-        '<button class="switch" type="button" tabindex="-1" aria-hidden="true" aria-checked="' + checked + '"></button>';
+        '<div class="model-main">' +
+          '<span class="mid" title="' + esc(m.id) + '">' + esc(m.id) + '</span>' +
+          (m.name && m.name !== m.id ? '<span class="mname" title="' + esc(m.name) + '">' + esc(m.name) + '</span>' : '') +
+          '<span class="mmeta">' + tags + '</span>' +
+          '<button class="switch" type="button" tabindex="-1" aria-hidden="true" aria-checked="' + checked + '"></button>' +
+        '</div>';
       var switchEl = row.querySelector('.switch');
-      // 点击整行切换；内部交互子元素（按钮/输入/链接）自己处理，避免重复触发
+      var entry = { row: row, switchEl: switchEl, ctxWrap: null, effWrap: null };
+
+      // 下行：参数调节条（仅当该模型支持上下文窗口或思考强度调节时渲染）
+      if (ctxOpts.length > 0 || effOpts.length > 0) {
+        var params = document.createElement('div');
+        params.className = 'model-params';
+        params.setAttribute('data-no-toggle', '');
+        if (ctxOpts.length > 0) {
+          var ctxField = buildMiniField('上下文', ctxOpts.map(function (v) {
+            return { value: String(v), label: fmtTok(v) + (m.contextWindow && v === m.contextWindow ? ' (原生)' : '') };
+          }), normCtx(cur.contextWindow) !== null ? normCtx(cur.contextWindow) : ctxOpts[ctxOpts.length - 1], '上下文窗口');
+          params.appendChild(ctxField.field);
+          entry.ctxWrap = ctxField.wrap;
+          bindMiniSelect(ctxField, m.id, 'contextWindow', true);
+        }
+        if (effOpts.length > 0) {
+          var effField = buildMiniField('思考', effOpts.map(function (e) {
+            return { value: String(e), label: String(e) };
+          }), normEff(cur.thinkingEffort) || effOpts[0], '思考强度');
+          params.appendChild(effField.field);
+          entry.effWrap = effField.wrap;
+          bindMiniSelect(effField, m.id, 'thinkingEffort', false);
+        }
+        row.appendChild(params);
+      }
+
+      // 点击整行切换；内部交互子元素（按钮/输入/下拉/参数条）自己处理，避免重复触发
       row.addEventListener('click', function (e) {
         var t = e.target;
-        if (t && t.closest && t.closest('button, a, input, select, textarea, [data-no-toggle]')) return;
+        if (t && t.closest && t.closest('button, a, input, select, textarea, label, [data-no-toggle]')) return;
         toggleMgrModel(m.id);
       });
       switchEl.addEventListener('click', function (e) {
@@ -2176,11 +2379,12 @@ html[data-theme="dark"] .dot--live { animation-name: dot-pulse-dark; }
       row.addEventListener('keydown', function (e) {
         if (e.key !== 'Enter' && e.key !== ' ' && e.key !== 'Spacebar') return;
         var t = e.target;
-        if (t && t !== row && t.closest && t.closest('button, a, input, select, textarea')) return;
+        if (t && t !== row && t.closest && t.closest('button, a, input, select, textarea, label, [data-no-toggle]')) return;
         e.preventDefault();
         toggleMgrModel(m.id);
       });
-      state.mgrRows[m.id] = { row: row, switchEl: switchEl };
+      state.mgrRows[m.id] = entry;
+      applyMgrRowState(m.id);
       frag.appendChild(row);
     });
     list.innerHTML = '';
@@ -2191,14 +2395,44 @@ html[data-theme="dark"] .dot--live { animation-name: dot-pulse-dark; }
     if (!state.mgrSupported || !state.mgrRoute) return;
     var ids = state.mgrModels.filter(function (m) { return !!state.mgrSelected[m.id]; }).map(function (m) { return m.id; });
     if (!ids.length) { showToast('至少保留 1 个启用模型', 'err'); return; }
+
+    // 仅提交该模型确实支持调节的字段，避免覆盖后端不认识的参数
+    var modelSettings = {};
+    state.mgrModels.forEach(function (m) {
+      var s = state.mgrSettings[m.id];
+      if (!s) return;
+      var item = {};
+      var ctxOpts = Array.isArray(m.contextOptions) ? m.contextOptions : [];
+      var effOpts = Array.isArray(m.supportedEfforts) ? m.supportedEfforts : [];
+      var c = normCtx(s.contextWindow);
+      var e = normEff(s.thinkingEffort);
+      if (ctxOpts.length && c !== null) item.contextWindow = c;
+      if (effOpts.length && e) item.thinkingEffort = e;
+      if (item.contextWindow !== undefined || item.thinkingEffort !== undefined) modelSettings[m.id] = item;
+    });
+
     $('mgrSaveBtn').disabled = true;
     try {
-      var sc = await callManageModelsTool({ action: 'set', route: state.mgrRoute, enabledModelIds: ids });
+      var sc = await callManageModelsTool({
+        action: 'set',
+        route: state.mgrRoute,
+        enabledModelIds: ids,
+        modelSettings: modelSettings,
+      });
       if (Array.isArray(sc.routes)) setRoutes(sc.routes);
-      state.mgrModels.forEach(function (m) { state.mgrInitial[m.id] = !!state.mgrSelected[m.id]; });
+      state.mgrModels.forEach(function (m) {
+        state.mgrInitial[m.id] = !!state.mgrSelected[m.id];
+        var s = state.mgrSettings[m.id];
+        if (s) {
+          state.mgrInitialSettings[m.id] = {
+            contextWindow: normCtx(s.contextWindow),
+            thinkingEffort: normEff(s.thinkingEffort),
+          };
+        }
+      });
       // 就地刷新，避免重建 DOM 丢失滚动位置
       refreshMgrRowStates();
-      showToast('已保存 ' + state.mgrRoute + ' 的 ' + ids.length + ' 个启用模型', 'ok');
+      showToast('已保存 ' + state.mgrRoute + ' 的 ' + ids.length + ' 个启用模型及参数配置', 'ok');
     } catch (err) {
       showToast('保存失败：' + ((err && err.message) || String(err)), 'err');
     } finally {

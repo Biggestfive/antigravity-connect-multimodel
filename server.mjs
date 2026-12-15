@@ -510,6 +510,24 @@ function findRouteEntryAst(doc, pluginId) {
   return null
 }
 
+// Selectable context-window tiers for one model. Shared by parseRoute (dispatch listing) and
+// getRouteCatalog (model management UI) so both surfaces always offer the same options.
+function computeContextOptions(route, native, max) {
+  const win = typeof native === 'number' ? native : null
+  const cap = typeof max === 'number' ? max : null
+  if (route === 'trae') {
+    const set = []
+    if (win) set.push(win)
+    if (cap !== null && cap >= 500000 && (win === null || 500000 > win)) set.push(500000)
+    if (cap !== null) set.push(cap)
+    return [...new Set(set)].sort((a, b) => a - b)
+  }
+  if (!win) return []
+  const set = [64000, 128000, 256000, 512000, 960000, 1000000].filter((c) => c < win)
+  set.push(win)
+  return [...new Set(set)].sort((a, b) => a - b)
+}
+
 function parseRoute(file, route) {
   const text = fs.readFileSync(file, 'utf8')
   const yaml = loadYaml()
@@ -540,18 +558,7 @@ function parseRoute(file, route) {
           const m = catalog.get(id) || {}
           const native = typeof m.contextWindow === 'number' ? m.contextWindow : null
           const max = typeof m.maxContextWindow === 'number' ? m.maxContextWindow : null
-          let contextOptions = []
-          if (route === 'trae') {
-            const set = []
-            if (native) set.push(native)
-            if (max !== null && max >= 500000 && (native === null || 500000 > native)) set.push(500000)
-            if (max !== null) set.push(max)
-            contextOptions = [...new Set(set)].sort((a, b) => a - b)
-          } else if (native) {
-            const set = [64000, 128000, 256000, 512000, 960000, 1000000].filter((c) => c < native)
-            set.push(native)
-            contextOptions = [...new Set(set)].sort((a, b) => a - b)
-          }
+          const contextOptions = computeContextOptions(route, native, max)
           const reasoning = m.reasoning || {}
           const supported = Array.isArray(reasoning.supportedEfforts)
             ? reasoning.supportedEfforts
@@ -611,20 +618,71 @@ function disabledModelSet(meta) {
   return new Set(raw.map((x) => String(x || '').trim()).filter(Boolean))
 }
 
+// Normalize a persisted `modelSettings` map ({ [modelId]: { contextWindow?, thinkingEffort? } }).
+// Values that mean "unset" (null / '' / NaN) are dropped so callers get only effective overrides.
+function normalizeStoredModelSettings(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
+  const out = {}
+  for (const [rawId, rawEntry] of Object.entries(raw)) {
+    const id = String(rawId || '').trim()
+    if (!id || !rawEntry || typeof rawEntry !== 'object' || Array.isArray(rawEntry)) continue
+    const entry = {}
+    const cw = toFiniteNumber(rawEntry.contextWindow !== undefined ? rawEntry.contextWindow : rawEntry.contextBudget)
+    if (cw !== null && cw > 0) entry.contextWindow = Math.round(cw)
+    const eff = rawEntry.thinkingEffort
+    if (typeof eff === 'string' && eff.trim()) entry.thinkingEffort = eff.trim()
+    if (Object.keys(entry).length) out[id] = entry
+  }
+  return out
+}
+
+// Incoming `modelSettings` (from a manage-models `set`) keeps explicit clears: `null`/`''` means
+// "remove this override", so they survive normalization as null and are applied as deletions.
+function normalizeIncomingModelSettings(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const out = {}
+  for (const [rawId, rawEntry] of Object.entries(raw)) {
+    const id = String(rawId || '').trim()
+    if (!id) continue
+    if (rawEntry === null || rawEntry === undefined) continue
+    if (typeof rawEntry !== 'object' || Array.isArray(rawEntry)) continue
+    const entry = {}
+    if (Object.prototype.hasOwnProperty.call(rawEntry, 'contextWindow') || Object.prototype.hasOwnProperty.call(rawEntry, 'contextBudget')) {
+      const cw = toFiniteNumber(rawEntry.contextWindow !== undefined ? rawEntry.contextWindow : rawEntry.contextBudget)
+      entry.contextWindow = cw !== null && cw > 0 ? Math.round(cw) : null
+    }
+    if (Object.prototype.hasOwnProperty.call(rawEntry, 'thinkingEffort')) {
+      const eff = rawEntry.thinkingEffort
+      entry.thinkingEffort = typeof eff === 'string' ? eff.trim() : (eff === null || eff === undefined ? '' : String(eff).trim())
+    }
+    if (Object.keys(entry).length) out[id] = entry
+  }
+  return Object.keys(out).length ? out : null
+}
+
+function applyStoredModelSettings(model, settings) {
+  const entry = settings && model && settings[model.id]
+  if (!entry) return model
+  if (typeof entry.contextWindow === 'number') model.currentBudget = entry.contextWindow
+  if (typeof entry.thinkingEffort === 'string' && entry.thinkingEffort) model.currentEffort = entry.thinkingEffort
+  return model
+}
+
 function defaultModelEntries(meta) {
   const efforts = Array.isArray(meta && meta.defaultEfforts) ? meta.defaultEfforts : []
   const list = Array.isArray(meta && meta.defaultModels) ? meta.defaultModels : []
+  const settings = normalizeStoredModelSettings(meta && meta.modelSettings)
   return list.map((item) => {
     if (typeof item === 'string') {
-      return {
+      return applyStoredModelSettings({
         id: item, name: item, multiplier: null, free: false, contextWindow: null, maxContextWindow: null,
         contextOptions: [], currentBudget: null, supportedEfforts: efforts, defaultEffort: null, currentEffort: null,
-      }
+      }, settings)
     }
     if (!item || typeof item !== 'object') return null
     const id = String(item.id || '')
     const mult = typeof item.multiplier === 'number' ? item.multiplier : null
-    return {
+    return applyStoredModelSettings({
       id,
       name: item.name || id,
       multiplier: mult,
@@ -636,7 +694,7 @@ function defaultModelEntries(meta) {
       supportedEfforts: Array.isArray(item.supportedEfforts) ? item.supportedEfforts : efforts,
       defaultEffort: item.defaultEffort || null,
       currentEffort: item.currentEffort || null,
-    }
+    }, settings)
   }).filter((m) => m && m.id)
 }
 
@@ -1746,34 +1804,90 @@ function getDefaultModelsCatalog(key, meta) {
     ok: true,
     route: key,
     source: 'channels.json',
+    manager: 'defaultModels',
     region: null,
     enabledModelIds: models.filter((m) => m.enabled).map((m) => m.id),
     disabledModelIds: models.filter((m) => !m.enabled).map((m) => m.id),
+    modelSettings: normalizeStoredModelSettings(meta && meta.modelSettings),
     totalCatalog: models.length,
     models,
   }
 }
 
-// channels.json defaultModels channels: enable/disable is persisted as `disabledModels`.
-function setDefaultModelsEnabled(route, enabledModelIds) {
-  const { key } = resolveConnectorMeta(route)
-  if (!Array.isArray(enabledModelIds) || !enabledModelIds.length) {
-    throw new Error('enabledModelIds must be a non-empty array of model IDs')
+// Merge incoming per-model overrides into a channels.json channel's `modelSettings` map.
+// Returns the effective map that was applied (or null when nothing was supplied).
+function mergeChannelModelSettings(channel, incoming, known) {
+  if (!incoming) return null
+  const current = normalizeStoredModelSettings(channel.modelSettings)
+  const applied = {}
+  for (const [id, entry] of Object.entries(incoming)) {
+    if (known && known.size && !known.has(id)) continue
+    const merged = { ...(current[id] || {}) }
+    if (Object.prototype.hasOwnProperty.call(entry, 'contextWindow')) {
+      if (typeof entry.contextWindow === 'number') merged.contextWindow = entry.contextWindow
+      else delete merged.contextWindow
+    }
+    if (Object.prototype.hasOwnProperty.call(entry, 'thinkingEffort')) {
+      if (entry.thinkingEffort) merged.thinkingEffort = entry.thinkingEffort
+      else delete merged.thinkingEffort
+    }
+    if (Object.keys(merged).length) current[id] = merged
+    else delete current[id]
+    applied[id] = { ...merged }
   }
-  const { meta } = resolveConnectorMeta(route)
+  if (Object.keys(current).length) channel.modelSettings = current
+  else delete channel.modelSettings
+  return applied
+}
+
+// qwenwork keeps a single generation.contextWindowTier in its route yml (per-dispatch budget
+// overlay target). Mirror the chosen model's context window there so the saved setting survives.
+function syncQwenworkGenerationTier(route, channel) {
+  try {
+    const settings = normalizeStoredModelSettings(channel && channel.modelSettings)
+    let target = typeof (channel && channel.defaultModel) === 'string' && settings[channel.defaultModel]
+      ? settings[channel.defaultModel]
+      : null
+    if (!target) {
+      const withBudget = Object.values(settings).filter((s) => typeof s.contextWindow === 'number')
+      if (withBudget.length === 1) target = withBudget[0]
+    }
+    if (!target || typeof target.contextWindow !== 'number') return false
+    const yaml = loadYaml()
+    if (!yaml) return false
+    const file = path.join(ROUTES_DIR, `${route}.yml`)
+    if (!fs.existsSync(file)) return false
+    const doc = yaml.parseDocument(fs.readFileSync(file, 'utf8'))
+    const pluginId = (channel && channel.pluginId) || `dsh-connect-${route}`
+    const entry = findRouteEntryAst(doc, pluginId)
+    if (!entry) return false
+    entry.setIn(['config', 'generation', 'contextWindowTier'], target.contextWindow)
+    fs.writeFileSync(file, doc.toString(), 'utf8')
+    return true
+  } catch {
+    return false
+  }
+}
+
+// channels.json defaultModels channels: enable/disable is persisted as `disabledModels`, per-model
+// context/effort overrides as `modelSettings` ({ [modelId]: { contextWindow?, thinkingEffort? } }).
+function setDefaultModelsEnabled(route, enabledModelIds, modelSettings) {
+  const { key, meta } = resolveConnectorMeta(route)
   if (!isDefaultModelsChannel(meta)) {
     throw new Error(`route '${key}' has no defaultModels in channels.json`)
   }
+  const requested = normalizeEnabledModelIds(enabledModelIds)
+  const incoming = normalizeIncomingModelSettings(modelSettings)
+  if (!requested.length && !incoming) {
+    throw new Error('enabledModelIds must be a non-empty array of model IDs')
+  }
   const entries = defaultModelEntries(meta)
   const known = new Set(entries.map((m) => m.id))
-  const requested = [...new Set(enabledModelIds.map((x) => String(x || '').trim()).filter(Boolean))]
   const cleanIds = requested.filter((id) => known.has(id))
   const ignoredModelIds = requested.filter((id) => !known.has(id))
-  if (!cleanIds.length) {
+  if (requested.length && !cleanIds.length) {
     throw new Error(`enabledModelIds does not match any known model of route '${key}' (known: ${[...known].join(', ')})`)
   }
-  const keep = new Set(cleanIds)
-  const disabledModels = entries.filter((m) => !keep.has(m.id)).map((m) => m.id)
 
   if (!fs.existsSync(CHANNELS_FILE)) throw new Error(`channels.json not found: ${CHANNELS_FILE}`)
   const doc = readChannelsDocRaw()
@@ -1782,7 +1896,16 @@ function setDefaultModelsEnabled(route, enabledModelIds) {
   const channel = list.find((c) => c && String(c.route || '').trim().toLowerCase() === key)
   if (!channel) throw new Error(`route '${key}' not registered in channels.json`)
 
-  channel.disabledModels = disabledModels
+  const keep = new Set(cleanIds)
+  const disabledModels = entries.filter((m) => !keep.has(m.id)).map((m) => m.id)
+  // No enabledModelIds supplied => keep the currently persisted enabled/disabled split untouched.
+  const nextDisabled = cleanIds.length
+    ? disabledModels
+    : (Array.isArray(channel.disabledModels) ? channel.disabledModels.map((x) => String(x || '').trim()).filter(Boolean) : [])
+
+  const appliedSettings = mergeChannelModelSettings(channel, incoming, known)
+  if (cleanIds.length || Array.isArray(channel.disabledModels)) channel.disabledModels = nextDisabled
+  if (incoming && key === 'qwenwork') syncQwenworkGenerationTier(key, channel)
   const backup = backupRoutesFile(CHANNELS_FILE, 'channels.json')
   writeChannelsFileAtomic(doc)
 
@@ -1792,9 +1915,10 @@ function setDefaultModelsEnabled(route, enabledModelIds) {
     route: key,
     source: 'channels.json',
     manager: 'defaultModels',
-    enabledModelIds: cleanIds,
-    disabledModelIds: disabledModels,
+    enabledModelIds: entries.filter((m) => !nextDisabled.includes(m.id)).map((m) => m.id),
+    disabledModelIds: nextDisabled,
     ignoredModelIds,
+    ...(appliedSettings ? { modelSettings: appliedSettings } : {}),
     backup,
     routes: listRoutes(),
     catalog: getDefaultModelsCatalog(key, next.meta),
@@ -1819,6 +1943,9 @@ function getRouteCatalog(route) {
   if (!region) throw new Error(`region not found in ${key}.yml`)
   const enabledSet = new Set(Array.isArray(region.enabledModelIds) ? region.enabledModelIds : [])
   const catalogList = Array.isArray(region.lastCatalog) ? region.lastCatalog : []
+  const budgets = region.contextBudgets && typeof region.contextBudgets === 'object' ? region.contextBudgets : {}
+  const efforts = (region.thinkingEfforts && typeof region.thinkingEfforts === 'object' ? region.thinkingEfforts : null)
+    || (region.defaultThinkingEfforts && typeof region.defaultThinkingEfforts === 'object' ? region.defaultThinkingEfforts : {})
   const seen = new Set()
   const models = catalogList.map((m) => {
     seen.add(m.id)
@@ -1827,37 +1954,114 @@ function getRouteCatalog(route) {
       ? reasoning.supportedEfforts
       : Array.isArray(reasoning.supported) ? reasoning.supported : []
     const multiplier = typeof m.creditMultiplier === 'number' ? m.creditMultiplier : null
+    const native = typeof m.contextWindow === 'number' ? m.contextWindow : null
+    const max = typeof m.maxContextWindow === 'number' ? m.maxContextWindow : null
     return {
       id: m.id,
       name: m.name || m.id,
       enabled: enabledSet.has(m.id),
       multiplier,
       free: multiplier === 0,
-      contextWindow: typeof m.contextWindow === 'number' ? m.contextWindow : null,
-      maxContextWindow: typeof m.maxContextWindow === 'number' ? m.maxContextWindow : null,
+      contextWindow: native,
+      maxContextWindow: max,
+      contextOptions: computeContextOptions(key, native, max),
+      currentBudget: typeof budgets[m.id] === 'number' ? budgets[m.id] : null,
       supportedEfforts: supported,
+      defaultEffort: reasoning.defaultEffort || null,
+      currentEffort: typeof efforts[m.id] === 'string' ? efforts[m.id] : null,
     }
   })
   // Include any enabled IDs not present in lastCatalog
   for (const id of enabledSet) {
     if (!seen.has(id)) {
-      models.unshift({ id, name: id, enabled: true, multiplier: null, free: false, contextWindow: null, maxContextWindow: null, supportedEfforts: [] })
+      models.unshift({
+        id,
+        name: id,
+        enabled: true,
+        multiplier: null,
+        free: false,
+        contextWindow: null,
+        maxContextWindow: null,
+        contextOptions: [],
+        currentBudget: typeof budgets[id] === 'number' ? budgets[id] : null,
+        supportedEfforts: [],
+        defaultEffort: null,
+        currentEffort: typeof efforts[id] === 'string' ? efforts[id] : null,
+      })
     }
   }
-  return { ok: true, route, region: regionName, enabledModelIds: [...enabledSet], totalCatalog: models.length, models }
+  return {
+    ok: true,
+    route,
+    region: regionName,
+    manager: 'enabledModelIds',
+    enabledModelIds: [...enabledSet],
+    totalCatalog: models.length,
+    models,
+  }
 }
 
-function setRouteEnabledModels(route, enabledModelIds) {
+function normalizeEnabledModelIds(raw) {
+  if (!Array.isArray(raw)) return []
+  return [...new Set(raw.map((x) => String(x || '').trim()).filter(Boolean))]
+}
+
+// Write per-model context/effort overrides into a route yml's region node.
+// `contextWindow: null` / `thinkingEffort: ''` remove the corresponding key.
+function applyYmlModelSettings(doc, region, settings) {
+  if (!settings) return null
+  const ensureMap = (parent, key) => {
+    const existing = parent.get(key, true)
+    if (existing && typeof existing.set === 'function') return existing
+    const node = doc.createNode({})
+    node.flow = false
+    parent.set(key, node)
+    return node
+  }
+  const applied = {}
+  for (const [id, entry] of Object.entries(settings)) {
+    const effective = {}
+    if (Object.prototype.hasOwnProperty.call(entry, 'contextWindow')) {
+      if (typeof entry.contextWindow === 'number') {
+        ensureMap(region, 'contextBudgets').set(id, doc.createNode(entry.contextWindow))
+        effective.contextWindow = entry.contextWindow
+      } else {
+        const node = region.get('contextBudgets', true)
+        if (node && typeof node.delete === 'function') node.delete(id)
+        effective.contextWindow = null
+      }
+    }
+    if (Object.prototype.hasOwnProperty.call(entry, 'thinkingEffort')) {
+      if (entry.thinkingEffort) {
+        ensureMap(region, 'thinkingEfforts').set(id, doc.createNode(entry.thinkingEffort))
+        effective.thinkingEffort = entry.thinkingEffort
+      } else {
+        for (const k of ['thinkingEfforts', 'defaultThinkingEfforts']) {
+          const node = region.get(k, true)
+          if (node && typeof node.delete === 'function') node.delete(id)
+        }
+        effective.thinkingEffort = null
+      }
+    }
+    applied[id] = effective
+  }
+  return applied
+}
+
+// Persist the enabled-model list and (optionally) per-model settings
+// (`{ [modelId]: { contextWindow?, thinkingEffort? } }`). Passing only modelSettings is allowed:
+// the enabled list is then left untouched.
+function setRouteEnabledModels(route, enabledModelIds, modelSettings) {
   const { key, meta, pluginId } = resolveConnectorMeta(route)
   if (meta && !supportsModelManagerFor(meta)) {
     throw new Error(`Model catalog management is not supported for route '${key}'`)
   }
-  if (isDefaultModelsChannel(meta)) return setDefaultModelsEnabled(key, enabledModelIds)
-  if (!Array.isArray(enabledModelIds) || !enabledModelIds.length) {
+  const settings = normalizeIncomingModelSettings(modelSettings)
+  if (isDefaultModelsChannel(meta)) return setDefaultModelsEnabled(key, enabledModelIds, modelSettings)
+  const requested = normalizeEnabledModelIds(enabledModelIds)
+  if (!requested.length && !settings) {
     throw new Error('enabledModelIds must be a non-empty array of model IDs')
   }
-  const cleanIds = [...new Set(enabledModelIds.map((x) => String(x || '').trim()).filter(Boolean))]
-  if (!cleanIds.length) throw new Error('enabledModelIds cannot be empty')
   const yaml = loadYaml()
   if (!yaml) throw new Error('yaml package not found')
   const file = path.join(ROUTES_DIR, `${key}.yml`)
@@ -1883,9 +2087,24 @@ function setRouteEnabledModels(route, enabledModelIds) {
   const regions = cfg && cfg.get('regions', true)
   const region = (regions && regions.get && regions.get('cn')) || (regions && regions.items && regions.items[0] && regions.items[0].value)
   if (!region) throw new Error(`region not found in ${pluginId}`)
-  region.set('enabledModelIds', doc.createNode(cleanIds))
+  let cleanIds = requested
+  if (cleanIds.length) {
+    region.set('enabledModelIds', doc.createNode(cleanIds))
+  } else {
+    const current = region.get('enabledModelIds')
+    cleanIds = current && Array.isArray(current.items) ? current.items.map((n) => n && n.value).filter(Boolean) : []
+  }
+  const appliedSettings = applyYmlModelSettings(doc, region, settings)
   fs.writeFileSync(file, doc.toString(), 'utf8')
-  return { ok: true, route: key, manager: 'enabledModelIds', enabledModelIds: cleanIds, routes: listRoutes(), catalog: getRouteCatalog(key) }
+  return {
+    ok: true,
+    route: key,
+    manager: 'enabledModelIds',
+    enabledModelIds: cleanIds,
+    ...(appliedSettings ? { modelSettings: appliedSettings } : {}),
+    routes: listRoutes(),
+    catalog: getRouteCatalog(key),
+  }
 }
 
 // ---------- per-dispatch overlay (context window) ----------
@@ -2885,7 +3104,7 @@ const TOOLS = [
   {
     name: 'deepseek_manage_models',
     description:
-      'Inspect the full candidate model catalog for any connector route in routes/channels.json, or change which models are selectable without opening the DSH desktop GUI. Routes backed by routes/<route>.yml (WorkBuddy, Trae) update enabledModelIds; routes backed by channels.json defaultModels (QwenWork, Doubao, …) update disabledModels in routes/channels.json (atomic write, backup kept).',
+      'Inspect the full candidate model catalog for any connector route in routes/channels.json, or change which models are selectable without opening the DSH desktop GUI. Routes backed by routes/<route>.yml (WorkBuddy, Trae) update enabledModelIds (plus per-model contextBudgets / thinkingEfforts); routes backed by channels.json defaultModels (QwenWork, Doubao, …) update disabledModels and per-model modelSettings in routes/channels.json (atomic write, backup kept).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -2896,6 +3115,7 @@ const TOOLS = [
           items: { type: 'string' },
           description: 'Required when action=set. Full list of model IDs to keep enabled for this route.',
         },
+        modelSettings: { type: 'object', description: 'Optional per-model { contextWindow, thinkingEffort } overrides.' },
       },
       required: ['action', 'route'],
       additionalProperties: false,
@@ -2966,6 +3186,7 @@ const TOOLS = [
           items: { type: 'string' },
           description: 'Required when action=manageModelsSet. Full list of model IDs to keep enabled for this route.',
         },
+        modelSettings: { type: 'object', description: 'Optional per-model { contextWindow, thinkingEffort } overrides.' },
       },
       required: ['action'],
       additionalProperties: false,
@@ -3041,7 +3262,7 @@ async function callTool(name, args) {
     }
     if (action === 'manageModelsSet') {
       try {
-        const res = setRouteEnabledModels(args.route, args.enabledModelIds)
+        const res = setRouteEnabledModels(args.route, args.enabledModelIds, args.modelSettings)
         return {
           content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
           structuredContent: res,
@@ -3228,7 +3449,7 @@ async function callTool(name, args) {
   if (name === 'deepseek_manage_models') {
     try {
       const res = args.action === 'set'
-        ? setRouteEnabledModels(args.route, args.enabledModelIds)
+        ? setRouteEnabledModels(args.route, args.enabledModelIds, args.modelSettings)
         : getRouteCatalog(args.route)
       return {
         content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
