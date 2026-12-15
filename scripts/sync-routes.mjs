@@ -523,6 +523,10 @@ function main() {
 
     const desktopNodeModules = path.join(desktopHome, 'profiles', 'desktop', 'node_modules')
     for (const channel of channelList) {
+      // `custom-api` channels (third-party OpenAI/Anthropic/Gemini endpoints) own their route
+      // file: the MCP server writes routes/<route>.yml from channels.json (llm-pi-ai provider).
+      // They are neither connectors to mirror nor errors to report — leave them untouched.
+      if (channel && String(channel.kind || '') === 'custom-api') continue
       if (!channel || channel.kind !== 'connector' || !channel.pluginId) continue
       const pluginId = String(channel.pluginId)
       const pluginPackage = channel.pluginPackage ? String(channel.pluginPackage) : pluginId
@@ -679,6 +683,8 @@ function main() {
   }
 
   for (const channel of channelList) {
+    // Same rule in standalone mode: never overwrite or complain about a custom-api route.
+    if (channel && String(channel.kind || '') === 'custom-api') continue
     if (!channel || channel.kind !== 'connector') continue
     const pluginId = channel.pluginId ? String(channel.pluginId) : ''
     const pluginPackage = channel.pluginPackage ? String(channel.pluginPackage) : pluginId

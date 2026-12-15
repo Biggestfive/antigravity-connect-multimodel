@@ -586,6 +586,17 @@ async function main() {
 
   const homeDsh = path.join(os.homedir(), '.dsh')
   const dshHomeForKeys = process.env.DSH_HOME ? path.resolve(process.env.DSH_HOME) : homeDsh
+  // custom-api channels keep their key in the same DSH home the MCP server writes
+  // (<DSH_HOME>/.env): desktop ~/.dsh when it exists, else the plugin's standalone home.
+  const customApiHome = (() => {
+    const envHome = String(process.env.DSH_HOME || '').trim()
+    if (envHome) return path.resolve(envHome)
+    const explicit = String(args.desktophome || process.env.NEON_DSH_DESKTOP_HOME || '').trim()
+    if (explicit && isDir(path.resolve(explicit))) return path.resolve(explicit)
+    if (isDir(homeDsh)) return homeDsh
+    if (standaloneHome && isDir(standaloneHome)) return standaloneHome
+    return homeDsh
+  })()
 
   const envKey = typeof process.env.DEEPSEEK_API_KEY === 'string' ? process.env.DEEPSEEK_API_KEY.trim() : ''
   if (process.env.DEEPSEEK_API_KEY !== undefined && envKey === '') delete process.env.DEEPSEEK_API_KEY
@@ -597,6 +608,17 @@ async function main() {
       return false
     }
   }
+  // `NAME=value` in a dotenv file, for arbitrary credential variable names
+  // (custom-api channels name their key ACM_CUSTOM_<ROUTE>_API_KEY).
+  const envFileHasVar = (file, name) => {
+    try {
+      if (!isFile(file) || !name) return false
+      const escaped = String(name).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+      return new RegExp('^\\s*' + escaped + '\\s*=\\s*\\S+', 'm').test(readTextFile(file))
+    } catch {
+      return false
+    }
+  }
   const hasKey = Boolean(envKey)
     || keyFileHasKey(path.join(dshHomeForKeys, '.env'))
     || keyFileHasKey(path.join(workDir, '.env'))
@@ -604,6 +626,16 @@ async function main() {
   const channelReady = (ch) => {
     const routeFile = path.join(routesDir, String(ch.route || '') + '.yml')
     if (!isFile(routeFile)) return false
+    // Third-party (custom-api) channels: ready when the apiKeyEnv variable carries a value
+    // in the process env, <DSH_HOME>/.env or <workDir>/.env (same order DSH resolves it in).
+    if (String(ch.kind || '') === 'custom-api') {
+      const envName = String(ch.apiKeyEnv || '').trim()
+      if (!envName) return false
+      const fromProcess = typeof process.env[envName] === 'string' ? process.env[envName].trim() : ''
+      if (fromProcess) return true
+      return envFileHasVar(path.join(customApiHome, '.env'), envName)
+        || envFileHasVar(path.join(workDir, '.env'), envName)
+    }
     if (String(ch.kind || '') === 'connector') {
       if (!connectorHome) return false
       const credentialFile = ch.credentialFile ? String(ch.credentialFile) : ''
@@ -655,12 +687,27 @@ async function main() {
   const kind = String(selectedChannel.kind || 'custom')
   const provider = selectedChannel.provider ? String(selectedChannel.provider) : route
 
+  // 强校验（custom-api）：模型必须是用户在「账号与模型」里启用过的，disabledModels 里的一律拒绝派单。
+  if (kind === 'custom-api' && model) {
+    const disabled = Array.isArray(selectedChannel.disabledModels)
+      ? selectedChannel.disabledModels.map((x) => String(x || '').trim()).filter(Boolean)
+      : []
+    if (disabled.includes(model)) {
+      fail("Model '" + model + "' is disabled for route '" + route
+        + "' (enable it in 账号与模型 / customProviderSave before dispatching).")
+    }
+  }
+
   if (kind === 'connector') {
     if (!connectorHomeForRun) {
       fail('Desktop home not found: ' + desktopHome
         + ' (expected profiles/desktop, a credential file, or ' + (standaloneHome || '<NEON_DSH_DATA_DIR>/dsh-home') + ')')
     }
     process.env.DSH_HOME = connectorHomeForRun
+  }
+  // custom-api: DSH resolves `apiKeyEnv` itself, so point it at the home that holds the key.
+  if (kind === 'custom-api' && !process.env.DSH_HOME && customApiHome) {
+    process.env.DSH_HOME = customApiHome
   }
 
   let overlay = path.join(routesDir, route + '.yml')

@@ -74,6 +74,28 @@ const QUOTA_SAMPLE_TIMEOUT_MS = 4000
 const CONNECTORS_DIR_ENV = resolveEnvPath(process.env.NEON_DSH_CONNECTORS_DIR, '')
 const DESKTOP_PROFILE_DIR = path.join(DESKTOP_HOME, 'profiles', 'desktop')
 
+// ---------- third-party (custom-api) provider constants ----------
+// The four wire protocols @deepseek-ai/dsh-llm-pi-ai/provider accepts in a route's `api:` field.
+const CUSTOM_API_KIND = 'custom-api'
+const CUSTOM_API_PRIORITY = 40
+const CUSTOM_API_PROTOCOLS = ['openai-completions', 'openai-responses', 'anthropic-messages', 'google-generative-ai']
+// Accepted spellings -> canonical protocol (the panel sends whatever the user picked).
+const CUSTOM_API_ALIASES = {
+  openai: 'openai-completions',
+  'openai-chat': 'openai-completions',
+  chat: 'openai-completions',
+  anthropic: 'anthropic-messages',
+  claude: 'anthropic-messages',
+  gemini: 'google-generative-ai',
+  google: 'google-generative-ai',
+  'google-ai': 'google-generative-ai',
+  'google-generative': 'google-generative-ai',
+}
+// Built-in route names a custom provider must never shadow.
+const RESERVED_ROUTE_NAMES = new Set(['workbuddy', 'qwenwork', 'trae', 'doubao', 'apikey', 'account', 'auto'])
+// pi-ai thinking levels, in escalation order (only `off` may leave an empty value).
+const THINKING_EFFORT_ORDER = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
+
 // Standalone fallback home. Without the DSH desktop there is no ~/.dsh, so credential and
 // .env writes (qwenwork_pat / add_apikey / headless logins) land in a plugin-owned home
 // instead of failing with ENOENT.
@@ -778,7 +800,7 @@ function defaultModelEntries(meta) {
 // (disabledModels), even when the legacy flag still says supportsModelManager: false.
 function supportsModelManagerFor(meta) {
   if (!meta) return true
-  if (isDefaultModelsChannel(meta)) return meta.kind === 'connector'
+  if (isDefaultModelsChannel(meta)) return meta.kind === 'connector' || meta.kind === CUSTOM_API_KIND
   if (meta.supportsModelManager !== undefined) return !!meta.supportsModelManager
   return meta.kind === 'connector'
 }
@@ -808,7 +830,9 @@ function listRoutes() {
     }
     let note = meta.note || (meta.kind === 'official' ? '官方付费通道（非明确要求不默认使用）。' : `${meta.displayName || route} 通道。`)
     if (metadataDegraded) note += '（未找到 yaml 解析包，模型元数据已降级）'
-    const supportsContextOverride = meta.supportsContextOverride !== undefined ? !!meta.supportsContextOverride : meta.kind === 'connector'
+    const supportsContextOverride = meta.supportsContextOverride !== undefined
+      ? !!meta.supportsContextOverride
+      : (meta.kind === 'connector' || meta.kind === CUSTOM_API_KIND)
     const supportsModelManager = supportsModelManagerFor(meta)
     out.push({
       route,
@@ -1950,12 +1974,23 @@ function writeChannelsFileAtomic(doc) {
 
 function getDefaultModelsCatalog(key, meta) {
   const disabled = disabledModelSet(meta)
-  const models = defaultModelEntries(meta).map((m) => ({ ...m, enabled: !disabled.has(m.id) }))
+  const customApi = !!meta && meta.kind === CUSTOM_API_KIND
+  const models = defaultModelEntries(meta).map((m) => {
+    // custom-api: the effective window may come from modelSettings, so the selectable
+    // context tiers are recomputed from it instead of the scanned default.
+    const effectiveWindow = typeof m.currentBudget === 'number' ? m.currentBudget : m.contextWindow
+    return {
+      ...m,
+      ...(customApi ? { contextOptions: computeContextOptions('custom', effectiveWindow, m.maxContextWindow) } : {}),
+      enabled: !disabled.has(m.id),
+    }
+  })
   return {
     ok: true,
     route: key,
     source: 'channels.json',
     manager: 'defaultModels',
+    ...(customApi ? { kind: CUSTOM_API_KIND, api: normalizeCustomApi(meta.api), baseURL: meta.baseURL || null } : {}),
     region: null,
     enabledModelIds: models.filter((m) => m.enabled).map((m) => m.id),
     disabledModelIds: models.filter((m) => !m.enabled).map((m) => m.id),
@@ -2057,8 +2092,17 @@ function setDefaultModelsEnabled(route, enabledModelIds, modelSettings) {
   const appliedSettings = mergeChannelModelSettings(channel, incoming, known)
   if (cleanIds.length || Array.isArray(channel.disabledModels)) channel.disabledModels = nextDisabled
   if (incoming && key === 'qwenwork') syncQwenworkGenerationTier(key, channel)
+  if (String(channel.kind || '') === CUSTOM_API_KIND) sanitizeCustomModelSettings(channel)
+  if (String(channel.kind || '') === CUSTOM_API_KIND && entries.length && nextDisabled.length >= entries.length) {
+    throw new Error('至少要启用 1 个模型，否则该通道无法派单')
+  }
   const backup = backupRoutesFile(CHANNELS_FILE, 'channels.json')
   writeChannelsFileAtomic(doc)
+
+  // custom-api: routes/<route>.yml is generated from channels.json, so any enabled-model /
+  // modelSettings change has to be mirrored into the pi-ai provider block right away —
+  // otherwise DSH keeps offering a model the user just disabled.
+  const routeFile = String(channel.kind || '') === CUSTOM_API_KIND ? writeCustomRouteFile(channel) : null
 
   const next = resolveConnectorMeta(key)
   return {
@@ -2071,6 +2115,7 @@ function setDefaultModelsEnabled(route, enabledModelIds, modelSettings) {
     ignoredModelIds,
     ...(appliedSettings ? { modelSettings: appliedSettings } : {}),
     backup,
+    ...(routeFile ? { routeFile } : {}),
     routes: listRoutes(),
     catalog: getDefaultModelsCatalog(key, next.meta),
   }
@@ -2258,15 +2303,610 @@ function setRouteEnabledModels(route, enabledModelIds, modelSettings) {
   }
 }
 
+// ---------- third-party (custom-api) providers ----------
+//
+// A `custom-api` channel is one third-party endpoint exposed through DSH's bundled
+// `@deepseek-ai/dsh-llm-pi-ai/provider`. Everything the desktop normally keeps in its GUI
+// lives here: channels.json holds the channel + the full scanned model list + which models
+// the user enabled + per-model context/effort overrides, and routes/<route>.yml is always
+// regenerated from that record (never hand-edited). The API key never enters either file —
+// only the env-var name does, and the value lives in <DSH_HOME>/.env.
+
+function normalizeCustomApi(api) {
+  const raw = String(api || '').trim().toLowerCase()
+  if (!raw) return CUSTOM_API_PROTOCOLS[0]
+  const canonical = CUSTOM_API_ALIASES[raw] || raw
+  return CUSTOM_API_PROTOCOLS.includes(canonical) ? canonical : CUSTOM_API_PROTOCOLS[0]
+}
+
+function trimTrailingSlash(url) {
+  return String(url || '').trim().replace(/\/+$/, '')
+}
+
+function isValidHttpUrl(value) {
+  try {
+    const parsed = new URL(String(value || '').trim())
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:'
+  } catch { return false }
+}
+
+// Plain model ids / route names stay bare; anything carrying `/`, `:`, spaces or other
+// YAML-significant characters becomes a JSON-quoted scalar (valid YAML double-quoted form).
+function yamlScalar(value) {
+  const text = String(value === undefined || value === null ? '' : value)
+  if (!text) return "''"
+  return /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(text) ? text : JSON.stringify(text)
+}
+
+// Context window a model family normally ships, used only when the remote listing is silent.
+function guessCustomContextWindow(id) {
+  const text = String(id || '')
+  if (/claude/i.test(text)) return 200000
+  if (/gemini/i.test(text)) return 1000000
+  if (/gpt-5|o1|o3|o4/i.test(text)) return 400000
+  if (/gpt-4/i.test(text)) return 128000
+  if (/deepseek/i.test(text)) return 128000
+  if (/qwen/i.test(text)) return 131072
+  if (/kimi|moonshot/i.test(text)) return 262144
+  if (/glm/i.test(text)) return 128000
+  if (/minimax/i.test(text)) return 204800
+  if (/step/i.test(text)) return 128000
+  if (/llama|mistral|mixtral|command/i.test(text)) return 131072
+  return 200000
+}
+
+// Reasoning-capable families get thinking levels even when the gateway does not advertise them.
+function guessCustomSupportedEfforts(id) {
+  const text = String(id || '')
+  if (!/reason|thinking|o1|o3|o4|gpt-5|claude|gemini-2\.5|gemini-3|deepseek|qwen|glm|kimi|minimax|step/i.test(text)) return []
+  if (/o1|o3|o4|gpt-5/i.test(text)) return ['low', 'medium', 'high', 'xhigh']
+  return ['low', 'medium', 'high']
+}
+
+function normalizeCustomThinkingEffort(value) {
+  const raw = String(value === undefined || value === null ? '' : value).trim().toLowerCase()
+  if (!raw) return ''
+  return THINKING_EFFORT_ORDER.includes(raw) ? raw : ''
+}
+
+// One stored/scanned model record. Every field the UI needs is materialised here so both
+// listRoutes() and the model manager read the same shape without re-scanning the upstream.
+function buildCustomModel(item) {
+  const source = item && typeof item === 'object' ? item : {}
+  const id = String(source.id || '').trim()
+  if (!id) return null
+  const rawContext = toFiniteNumber(
+    source.contextWindow !== undefined && source.contextWindow !== null
+      ? source.contextWindow
+      : (source.context_window ?? source.context_length ?? source.max_input_tokens ?? source.inputTokenLimit),
+  )
+  const contextWindow = rawContext !== null && rawContext > 0 ? Math.round(rawContext) : guessCustomContextWindow(id)
+  const rawEfforts = Array.isArray(source.supportedEfforts)
+    ? source.supportedEfforts
+    : (Array.isArray(source.supported_efforts) ? source.supported_efforts : null)
+  const efforts = rawEfforts
+    ? [...new Set(rawEfforts.map((x) => String(x || '').trim().toLowerCase()).filter((x) => THINKING_EFFORT_ORDER.includes(x)))]
+    : guessCustomSupportedEfforts(id)
+  const rawMax = toFiniteNumber(
+    source.maxTokens ?? source.max_tokens ?? source.maxOutputTokens ?? source.max_output_tokens
+      ?? source.outputTokenLimit ?? (source.top_provider && source.top_provider.max_completion_tokens),
+  )
+  const defaultEffort = normalizeCustomThinkingEffort(source.defaultEffort)
+  return {
+    id,
+    name: String(source.name || source.displayName || source.display_name || id).trim() || id,
+    contextWindow,
+    contextOptions: computeContextOptions('custom', contextWindow, null),
+    supportedEfforts: efforts,
+    ...(defaultEffort ? { defaultEffort } : {}),
+    ...(rawMax !== null && rawMax > 0 ? { maxTokens: Math.round(rawMax) } : {}),
+  }
+}
+
+function normalizeCustomModelEntry(item) {
+  if (!item) return null
+  if (typeof item === 'string') {
+    const id = item.trim()
+    return id ? buildCustomModel({ id }) : null
+  }
+  if (typeof item !== 'object' || Array.isArray(item)) return null
+  return buildCustomModel({ ...item, id: String(item.id || item.model || item.name || '').trim() })
+}
+
+function normalizeCustomModelList(raw) {
+  if (!Array.isArray(raw)) return null
+  const out = []
+  const seen = new Set()
+  for (const item of raw) {
+    const model = normalizeCustomModelEntry(item)
+    if (!model || seen.has(model.id)) continue
+    seen.add(model.id)
+    out.push(model)
+  }
+  return out
+}
+
+function customApiKeyEnvName(route) {
+  return `ACM_CUSTOM_${String(route || '').toUpperCase().replace(/[^A-Z0-9]/g, '_')}_API_KEY`
+}
+
+// The stored key never leaves this helper except as a mask/boolean.
+function readCustomApiKey(channel) {
+  const envName = String((channel && channel.apiKeyEnv) || '').trim()
+  if (!envName) return { name: '', value: null, source: null }
+  const fromProcess = typeof process.env[envName] === 'string' ? String(process.env[envName]).trim() : ''
+  if (fromProcess) return { name: envName, value: fromProcess, source: 'env' }
+  const envFile = path.join(effectiveDshHome(), '.env')
+  const fromFile = readEnvFileValue(envFile, envName)
+  if (fromFile) return { name: envName, value: fromFile, source: envFile }
+  return { name: envName, value: null, source: null }
+}
+
+function customProviderPublicView(channel) {
+  const record = channel && typeof channel === 'object' ? channel : {}
+  const route = String(record.route || '').trim().toLowerCase()
+  const key = readCustomApiKey(record)
+  const models = normalizeCustomModelList(record.defaultModels) || []
+  const disabled = [...disabledModelSet(record)]
+  const enabledModelIds = models.filter((m) => !disabled.includes(m.id)).map((m) => m.id)
+  return {
+    route,
+    displayName: record.displayName || route,
+    kind: CUSTOM_API_KIND,
+    api: normalizeCustomApi(record.api),
+    baseURL: record.baseURL || null,
+    apiKeyEnv: key.name || null,
+    apiKeyMasked: maskSecret(key.value),
+    hasApiKey: !!key.value,
+    enabledModelIds,
+    disabledModels: disabled,
+    enabledCount: enabledModelIds.length,
+    totalCount: models.length,
+    models,
+    modelSettings: normalizeStoredModelSettings(record.modelSettings),
+    priority: typeof record.priority === 'number' ? record.priority : CUSTOM_API_PRIORITY,
+    autoEligible: record.autoEligible !== false,
+  }
+}
+
+function listCustomProviders() {
+  const { list } = loadChannelRegistry()
+  return list
+    .filter((ch) => String(ch.kind || '') === CUSTOM_API_KIND)
+    .map((ch) => customProviderPublicView(ch))
+}
+
+// Candidate listing URLs, most likely first. Mirrors dsh-llm-pi-ai's discovery.listingUrl():
+// OpenAI protocols list at {base}/models, Anthropic at {root}/v1/models, Gemini at
+// {baseURL}/models?pageSize=… where the base already carries the API version.
+function customScanUrls(api, baseURL) {
+  const base = trimTrailingSlash(baseURL)
+  if (!base) return []
+  if (api === 'anthropic-messages') {
+    if (/\/v1$/i.test(base)) return [`${base}/models?limit=1000`]
+    return [`${base}/v1/models?limit=1000`]
+  }
+  if (api === 'google-generative-ai') {
+    const urls = [`${base}/models?pageSize=1000`]
+    if (!/\/v1beta\b/i.test(base)) urls.push(`${base}/v1beta/models?pageSize=1000`)
+    return [...new Set(urls)]
+  }
+  // openai-completions / openai-responses: a base that already carries an API version
+  // segment (…/v1, …/openai/v1) is complete, otherwise try the versioned path too.
+  const pathPart = base.replace(/^https?:\/\/[^/]+/i, '')
+  if (/\/v\d+(\/|$)/i.test(pathPart)) return [`${base}/models`]
+  return [`${base}/models`, `${base}/v1/models`]
+}
+
+function customScanHeaders(api, apiKey) {
+  const key = String(apiKey || '').trim()
+  if (api === 'anthropic-messages') {
+    return { 'x-api-key': key, 'anthropic-version': '2023-06-01', accept: 'application/json' }
+  }
+  if (api === 'google-generative-ai') {
+    return { 'x-goog-api-key': key, accept: 'application/json' }
+  }
+  return { authorization: `Bearer ${key}`, accept: 'application/json' }
+}
+
+async function fetchJsonOnce(url, headers, timeoutMs) {
+  const ctl = new AbortController()
+  const timer = setTimeout(() => ctl.abort(), timeoutMs)
+  try {
+    const res = await fetch(url, { method: 'GET', headers, signal: ctl.signal })
+    const text = await res.text().catch(() => '')
+    let json = null
+    try { json = text ? JSON.parse(text) : null } catch { json = null }
+    return { ok: res.ok, status: res.status, text, json }
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+function parseScannedModels(api, json) {
+  if (!json || typeof json !== 'object') return []
+  const raw = Array.isArray(json.data) ? json.data
+    : (Array.isArray(json.models) ? json.models
+      : (Array.isArray(json.result) ? json.result : []))
+  const out = []
+  const seen = new Set()
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue
+    if (api === 'google-generative-ai') {
+      const methods = Array.isArray(item.supportedGenerationMethods) ? item.supportedGenerationMethods : null
+      if (methods && !methods.includes('generateContent')) continue
+      const id = String(item.id || item.name || '').trim().replace(/^models\//i, '')
+      if (!id || seen.has(id)) continue
+      seen.add(id)
+      out.push(buildCustomModel({
+        id,
+        name: item.displayName || item.display_name || id,
+        contextWindow: item.inputTokenLimit,
+        maxTokens: item.outputTokenLimit,
+      }))
+      continue
+    }
+    const id = String(item.id || item.name || item.model || '').trim()
+    if (!id || seen.has(id)) continue
+    seen.add(id)
+    out.push(buildCustomModel({ ...item, id }))
+  }
+  return out.filter(Boolean)
+}
+
+async function scanCustomProviderModels({ route, api, baseURL, apiKey, timeoutMs } = {}) {
+  const { byRoute } = loadChannelRegistry()
+  const key = route ? String(route).trim().toLowerCase() : ''
+  const existing = key ? byRoute.get(key) : null
+  if (existing && String(existing.kind || '') !== CUSTOM_API_KIND) {
+    throw new Error(`route '${key}' 不是自定义 API 通道（kind=${existing.kind || 'unknown'}），无法扫描`)
+  }
+  const protocol = normalizeCustomApi(api || (existing && existing.api) || CUSTOM_API_PROTOCOLS[0])
+  const target = trimTrailingSlash(baseURL || (existing && existing.baseURL) || '')
+  if (!target) throw new Error('扫描需要 baseURL（例如 https://host/v1）')
+  if (!isValidHttpUrl(target)) throw new Error(`baseURL 不是有效的 http(s) 地址：${target}`)
+  const storedKey = readCustomApiKey(existing || { apiKeyEnv: customApiKeyEnvName(key) })
+  const keyValue = String(apiKey || storedKey.value || '').trim()
+  if (!keyValue) throw new Error('扫描需要 API Key：请填写 apiKey，或先保存该通道的密钥')
+  const headers = customScanHeaders(protocol, keyValue)
+  const urls = customScanUrls(protocol, target)
+  const timeout = Math.min(60000, Math.max(5000, toFiniteNumber(timeoutMs) || 20000))
+  const failures = []
+  for (const url of urls) {
+    let res
+    try {
+      res = await fetchJsonOnce(url, headers, timeout)
+    } catch (err) {
+      failures.push(`${url} -> ${String((err && err.message) || err)}`)
+      continue
+    }
+    if (!res.ok) {
+      failures.push(`${url} -> HTTP ${res.status}`)
+      continue
+    }
+    const models = parseScannedModels(protocol, res.json)
+    if (!models.length) {
+      failures.push(`${url} -> 未解析到模型（响应缺少 data / models 数组）`)
+      continue
+    }
+    return {
+      ok: true,
+      route: key || null,
+      api: protocol,
+      baseURL: target,
+      scannedUrl: url,
+      count: models.length,
+      models,
+      apiKeyEnv: storedKey.name || null,
+      apiKeyMasked: maskSecret(keyValue),
+      hasApiKey: true,
+      warnings: failures,
+    }
+  }
+  throw new Error(`模型扫描失败：${failures.join('；') || '上游无响应'}`)
+}
+
+function validateCustomProviderRoute(raw) {
+  const key = String(raw || '').trim().toLowerCase()
+  if (!key) throw new Error('route is required')
+  if (!/^[a-z0-9][a-z0-9_-]*$/.test(key)) {
+    throw new Error(`route 只能由小写字母、数字、下划线和连字符组成，且须以字母或数字开头：'${raw}'`)
+  }
+  if (RESERVED_ROUTE_NAMES.has(key)) throw new Error(`route '${key}' 是内置通道保留名，请换一个名称`)
+  return key
+}
+
+// Keep channels.json discipline: only known ids, only valid thinking levels. `modelSettings`
+// is always materialised ({} when no overrides) so the record shape stays uniform.
+function sanitizeCustomModelSettings(channel) {
+  const settings = normalizeStoredModelSettings(channel && channel.modelSettings)
+  const out = {}
+  for (const [rawId, entry] of Object.entries(settings)) {
+    const next = {}
+    if (typeof entry.contextWindow === 'number' && entry.contextWindow > 0) next.contextWindow = Math.round(entry.contextWindow)
+    const effort = normalizeCustomThinkingEffort(entry.thinkingEffort)
+    if (effort) next.thinkingEffort = effort
+    if (Object.keys(next).length) out[rawId] = next
+  }
+  channel.modelSettings = out
+  return out
+}
+
+// The pi-ai provider block: only enabled models, each with its configured context window and
+// the thinking levels the selector should offer. `reasoning` is a provider-level field in
+// dsh-llm-pi-ai (model entries accept only id/name/contextWindow/maxTokens/input/
+// reasoningEfforts/compat), so a per-model effort becomes the route default only when every
+// configured model agrees on it.
+function renderCustomRouteYml(channel) {
+  const record = channel && typeof channel === 'object' ? channel : {}
+  const route = String(record.route || '').trim().toLowerCase()
+  const api = normalizeCustomApi(record.api)
+  const displayName = String(record.displayName || route)
+  const disabled = disabledModelSet(record)
+  const settings = normalizeStoredModelSettings(record.modelSettings)
+  const models = (normalizeCustomModelList(record.defaultModels) || []).filter((m) => !disabled.has(m.id))
+  const lines = []
+  lines.push(`# Route: ${displayName} (custom-api · ${api})`)
+  lines.push('# 本文件由 antigravity-connect-multimodel 自动生成：模型启用状态、上下文窗口、思考强度都请在')
+  lines.push('# 插件的「账号与模型」里修改，手工编辑会在下次保存/同步时被覆盖。')
+  lines.push('# 说明：模型级可选思考等级见 reasoningEfforts；DSH 只在 provider 级提供默认等级 reasoning，')
+  lines.push('#       逐模型的默认思考强度保存在 channels.json 的 modelSettings[modelId].thinkingEffort。')
+  lines.push('- id: llm-pi-ai')
+  lines.push('  config:')
+  lines.push('    providers:')
+  lines.push(`      ${yamlScalar(route)}:`)
+  lines.push(`        displayName: ${yamlScalar(displayName)}`)
+  lines.push(`        api: ${yamlScalar(api)}`)
+  lines.push(`        baseURL: ${yamlScalar(trimTrailingSlash(record.baseURL))}`)
+  lines.push(`        apiKeyEnv: ${yamlScalar(record.apiKeyEnv || customApiKeyEnvName(route))}`)
+  const routeDefaultEffort = (() => {
+    const votes = new Set()
+    for (const model of models) {
+      const effort = settings[model.id] && normalizeCustomThinkingEffort(settings[model.id].thinkingEffort)
+      if (effort) votes.add(effort)
+    }
+    return votes.size === 1 ? [...votes][0] : ''
+  })()
+  if (routeDefaultEffort) lines.push(`        reasoning: ${yamlScalar(routeDefaultEffort)}`)
+  if (models.length) {
+    lines.push('        models:')
+    for (const model of models) {
+      const override = settings[model.id] || {}
+      const contextWindow = typeof override.contextWindow === 'number' && override.contextWindow > 0
+        ? Math.round(override.contextWindow)
+        : model.contextWindow
+      lines.push(`          - id: ${yamlScalar(model.id)}`)
+      lines.push(`            name: ${yamlScalar(model.name || model.id)}`)
+      if (contextWindow) lines.push(`            contextWindow: ${contextWindow}`)
+      if (model.maxTokens) lines.push(`            maxTokens: ${Math.round(model.maxTokens)}`)
+      const efforts = Array.isArray(model.supportedEfforts) ? model.supportedEfforts : []
+      if (!efforts.length) {
+        lines.push('            reasoningEfforts: false')
+        continue
+      }
+      lines.push('            reasoningEfforts:')
+      // `off` always appears with an empty value (no thinking field is sent); the quoted key
+      // keeps YAML 1.1 parsers from reading it as a boolean. Every other level is its wire name.
+      lines.push("              'off':")
+      for (const level of THINKING_EFFORT_ORDER) {
+        if (level === 'off' || !efforts.includes(level)) continue
+        lines.push(`              ${level}: ${level}`)
+      }
+    }
+  }
+  lines.push('- id: agent-default-model')
+  lines.push('  config:')
+  lines.push(`    provider: ${yamlScalar(route)}`)
+  if (models.length) lines.push(`    model: ${yamlScalar(models[0].id)}`)
+  return lines.join('\n') + '\n'
+}
+
+function writeCustomRouteFile(channel) {
+  const route = String((channel && channel.route) || '').trim().toLowerCase()
+  if (!route) throw new Error('custom provider route is required')
+  fs.mkdirSync(ROUTES_DIR, { recursive: true })
+  const file = path.join(ROUTES_DIR, `${route}.yml`)
+  if (fs.existsSync(file)) backupRoutesFile(file, `${route}.yml`)
+  fs.writeFileSync(file, renderCustomRouteYml(channel), 'utf8')
+  return file
+}
+
+// `- id: llm-pi-ai` block of a generated route yml (custom-api routes only).
+function findPiAiEntryAst(doc) {
+  const contents = doc && doc.contents
+  if (!contents || !Array.isArray(contents.items)) return null
+  for (const item of contents.items) {
+    if (!item || typeof item.get !== 'function') continue
+    if (String(item.get('id') || '') === 'llm-pi-ai') return item
+  }
+  return null
+}
+
+function saveCustomProvider(rawArgs) {
+  const input = rawArgs && typeof rawArgs === 'object' ? rawArgs : {}
+  const routeKey = validateCustomProviderRoute(input.route)
+  const doc = readChannelsDocRaw()
+  if (!Array.isArray(doc.channels)) doc.channels = []
+  const list = doc.channels
+  const existingIndex = list.findIndex((c) => c && String(c.route || '').trim().toLowerCase() === routeKey)
+  const existing = existingIndex >= 0 ? list[existingIndex] : null
+  if (existing && String(existing.kind || '') !== CUSTOM_API_KIND) {
+    throw new Error(`route '${routeKey}' 已被内置通道占用（kind=${existing.kind || 'unknown'}），请换一个名称`)
+  }
+
+  const api = normalizeCustomApi(input.api || (existing && existing.api) || CUSTOM_API_PROTOCOLS[0])
+  const baseURL = trimTrailingSlash(input.baseURL || (existing && existing.baseURL) || '')
+  if (!baseURL) throw new Error('baseURL is required')
+  if (!isValidHttpUrl(baseURL)) throw new Error(`baseURL 不是有效的 http(s) 地址：${baseURL}`)
+  const displayName = String(input.displayName || (existing && existing.displayName) || routeKey).trim() || routeKey
+
+  // API key -> env var name only; an empty apiKey on an existing channel keeps the stored one.
+  const apiKeyEnv = String((existing && existing.apiKeyEnv) || customApiKeyEnvName(routeKey)).trim()
+  const rawKey = typeof input.apiKey === 'string' ? input.apiKey.trim() : ''
+  if (rawKey && /\s/.test(rawKey)) throw new Error('apiKey 不能包含空白字符或换行')
+  let wroteKey = null
+  if (rawKey) {
+    const envFile = path.join(ensureEffectiveDshHome(), '.env')
+    const wrote = upsertEnvFileVar(envFile, apiKeyEnv, rawKey)
+    wroteKey = { file: envFile, replaced: wrote.replaced, created: wrote.created, masked: maskSecret(rawKey) }
+  } else if (!readCustomApiKey({ apiKeyEnv }).value) {
+    throw new Error(`新建自定义通道 '${routeKey}' 必须提供 apiKey（保存后会写入 <DSH_HOME>/.env 的 ${apiKeyEnv}）`)
+  }
+
+  const customConfig = input.customConfig && typeof input.customConfig === 'object' && !Array.isArray(input.customConfig)
+    ? input.customConfig
+    : {}
+  const incomingModels = normalizeCustomModelList(input.models !== undefined ? input.models : customConfig.models)
+  const previousModels = normalizeCustomModelList(existing && existing.defaultModels) || []
+  const models = incomingModels && incomingModels.length ? incomingModels : previousModels
+  if (!models.length) throw new Error('models 至少要包含一个模型（先执行 customProviderScan，或手工传 models）')
+  const known = new Set(models.map((m) => m.id))
+
+  // Enabled/disabled split. Priority: the explicit enabledModelIds list (what the panel sends
+  // from its checkboxes) > an explicit customConfig.disabledModels > per-model flags plus the
+  // previously disabled survivors.
+  const prevDisabled = new Set(
+    (Array.isArray(existing && existing.disabledModels) ? existing.disabledModels : [])
+      .map((x) => String(x || '').trim()).filter(Boolean),
+  )
+  const explicitDisabled = Array.isArray(customConfig.disabledModels)
+    ? new Set(customConfig.disabledModels.map((x) => String(x || '').trim()).filter(Boolean))
+    : null
+  const flagSource = Array.isArray(input.models)
+    ? input.models
+    : (Array.isArray(customConfig.models) ? customConfig.models : [])
+  const flaggedDisabled = new Set(
+    flagSource
+      .filter((m) => m && typeof m === 'object' && (m.enabled === false || m.disabled === true))
+      .map((m) => String(m.id || m.model || '').trim()).filter(Boolean),
+  )
+  const requestedEnabled = normalizeEnabledModelIds(
+    input.enabledModelIds !== undefined ? input.enabledModelIds : customConfig.enabledModelIds,
+  )
+  let disabledModels
+  if (requestedEnabled.length) {
+    const keep = new Set(requestedEnabled.filter((id) => known.has(id)))
+    if (!keep.size) {
+      throw new Error(`enabledModelIds 与已知模型不匹配（已知：${[...known].join(', ')}）`)
+    }
+    disabledModels = models.filter((m) => !keep.has(m.id)).map((m) => m.id)
+  } else if (explicitDisabled) {
+    disabledModels = models.filter((m) => explicitDisabled.has(m.id)).map((m) => m.id)
+  } else {
+    disabledModels = models
+      .filter((m) => flaggedDisabled.has(m.id) || prevDisabled.has(m.id))
+      .map((m) => m.id)
+  }
+  if (disabledModels.length >= models.length) {
+    throw new Error('至少要启用 1 个模型，否则该通道无法派单')
+  }
+
+  const channel = {
+    route: routeKey,
+    displayName,
+    provider: routeKey,
+    kind: CUSTOM_API_KIND,
+    api,
+    baseURL,
+    apiKeyEnv,
+    priority: CUSTOM_API_PRIORITY,
+    autoEligible: true,
+    supportsContextOverride: true,
+    supportsModelManager: true,
+    defaultModels: models,
+    disabledModels,
+    note: `${displayName} 第三方 API 通道（${api}，${baseURL}）。`,
+  }
+
+  // Per-model overrides: stored values survive for every model this save does not mention (a
+  // partial payload must not wipe unrelated models), and the incoming map wins field by field.
+  // An explicit null in the incoming map clears that override.
+  const settingsIncoming = normalizeIncomingModelSettings(
+    customConfig.modelSettings !== undefined ? customConfig.modelSettings : input.modelSettings,
+  )
+  const carriedSettings = {}
+  for (const [id, entry] of Object.entries(normalizeStoredModelSettings(existing && existing.modelSettings))) {
+    if (!known.has(id)) continue
+    if (settingsIncoming && Object.prototype.hasOwnProperty.call(settingsIncoming, id)) continue
+    carriedSettings[id] = entry
+  }
+  if (Object.keys(carriedSettings).length) channel.modelSettings = carriedSettings
+  if (settingsIncoming) mergeChannelModelSettings(channel, settingsIncoming, known)
+  sanitizeCustomModelSettings(channel)
+
+  if (existingIndex >= 0) list[existingIndex] = channel
+  else list.push(channel)
+  const backup = fs.existsSync(CHANNELS_FILE) ? backupRoutesFile(CHANNELS_FILE, 'channels.json') : null
+  writeChannelsFileAtomic(doc)
+  const routeFile = writeCustomRouteFile(channel)
+  return {
+    ok: true,
+    created: existingIndex < 0,
+    route: routeKey,
+    channel: customProviderPublicView(channel),
+    apiKey: wroteKey,
+    routeFile,
+    backup,
+    routes: listRoutes(),
+    catalog: getDefaultModelsCatalog(routeKey, channel),
+  }
+}
+
+// Only a `custom-api` channel may be deleted, and deleting it removes both the channels.json
+// record and the generated route yml (the stored env var is left intact on purpose).
+function deleteCustomProvider({ route } = {}) {
+  const key = String(route || '').trim().toLowerCase()
+  if (!key) throw new Error('route is required')
+  const doc = readChannelsDocRaw()
+  const list = Array.isArray(doc.channels) ? doc.channels : []
+  const index = list.findIndex((c) => c && String(c.route || '').trim().toLowerCase() === key)
+  if (index < 0) throw new Error(`自定义通道 '${key}' 不存在`)
+  const channel = list[index]
+  if (String(channel.kind || '') !== CUSTOM_API_KIND) {
+    throw new Error(`通道 '${key}' 不是自定义 API 通道（kind=${channel.kind || 'unknown'}），拒绝删除`)
+  }
+  list.splice(index, 1)
+  const backup = backupRoutesFile(CHANNELS_FILE, 'channels.json')
+  writeChannelsFileAtomic(doc)
+  const routeFile = path.join(ROUTES_DIR, `${key}.yml`)
+  let removedRouteFile = null
+  if (fs.existsSync(routeFile)) {
+    backupRoutesFile(routeFile, `${key}.yml`)
+    try {
+      fs.unlinkSync(routeFile)
+      removedRouteFile = routeFile
+    } catch {}
+  }
+  return {
+    ok: true,
+    route: key,
+    removedRouteFile,
+    keptEnvVar: channel.apiKeyEnv || null,
+    backup,
+    routes: listRoutes(),
+  }
+}
+
 // ---------- per-dispatch overlay (context window) ----------
 
 function buildBudgetOverlay(route, model, contextWindow) {
-  const { key, pluginId } = resolveConnectorMeta(route)
+  const { key, pluginId, meta } = resolveConnectorMeta(route)
   const yaml = loadYaml()
   if (!yaml) throw new Error('yaml package not found (set NEON_DSH_YAML to its package.json)')
   const file = path.join(ROUTES_DIR, `${key}.yml`)
   if (!fs.existsSync(file)) throw new Error(`route file not found: ${file}`)
   const doc = yaml.parseDocument(fs.readFileSync(file, 'utf8'))
+  // custom-api: the per-request window lives on the pi-ai provider's model entry.
+  if (meta && String(meta.kind || '') === CUSTOM_API_KIND) {
+    const piEntry = findPiAiEntryAst(doc)
+    if (!piEntry) throw new Error(`entry llm-pi-ai not found in ${key}.yml`)
+    const modelsNode = piEntry.getIn(['config', 'providers', key, 'models'])
+    const items = modelsNode && Array.isArray(modelsNode.items) ? modelsNode.items : []
+    const target = items.find((item) => item && typeof item.get === 'function' && String(item.get('id') || '') === String(model))
+    if (!target) throw new Error(`model '${model}' 未在通道 '${key}' 中启用（routes/${key}.yml 里没有该模型）`)
+    target.set('contextWindow', doc.createNode(contextWindow))
+    return doc.toString()
+  }
   const entry = findRouteEntryAst(doc, pluginId)
   if (!entry) throw new Error(`entry ${pluginId} not found in ${key}.yml`)
   if (pluginId === 'llm-qwenwork') {
@@ -2455,6 +3095,24 @@ function validateWorkerInput(input) {
     const { meta } = resolveConnectorMeta(route)
     if (!route || route === 'auto' || (meta && meta.supportsContextOverride === false)) {
       return `contextWindow override is not supported for route '${route || 'auto'}'`
+    }
+  }
+  // 强校验：显式派单的模型必须确实在该通道里「已启用」。listRoutes() 已经把
+  // disabledModels 过滤掉，所以这里命中不到就等于用户没在「账号与模型」里勾选它。
+  if (inp.route && inp.route !== 'auto' && inp.model) {
+    const routeKey = String(inp.route).trim().toLowerCase()
+    let routes = []
+    try { routes = listRoutes() } catch { routes = [] }
+    const target = routes.find((r) => r && String(r.route || '').toLowerCase() === routeKey)
+    if (target && Array.isArray(target.models)) {
+      // A route whose yml was never synced with a model list (metadataDegraded) cannot answer
+      // "was this model enabled?", so it is left to the worker; a populated list that lacks the
+      // model means the user did not enable it.
+      const canJudge = target.models.length > 0 || !target.metadataDegraded
+      const known = target.models.some((m) => m && m.id === inp.model)
+      if (canJudge && !known) {
+        return `模型 '${inp.model}' 未在通道 '${inp.route}' 中启用，请先在「账号与模型」中启用后再派单。`
+      }
     }
   }
   return null
@@ -3345,22 +4003,61 @@ const TOOLS = [
   {
     name: 'neon_dsh_state',
     description:
-      'App-only tool to read/write panel preferences and dispatch history. Also acts as the app-visible fallback for model-catalog management (manageModelsList / manageModelsSet) when the host has not enabled the regular deepseek_manage_models tool, and for connector checks/updates and route sync (connectorsCheck / connectorsUpdate / syncRoutes) when the host has not enabled deepseek_connectors / deepseek_sync_routes.',
+      'App-only tool to read/write panel preferences and dispatch history. Also acts as the app-visible fallback for model-catalog management (manageModelsList / manageModelsSet) when the host has not enabled the regular deepseek_manage_models tool, and for connector checks/updates and route sync (connectorsCheck / connectorsUpdate / syncRoutes) when the host has not enabled deepseek_connectors / deepseek_sync_routes. Third-party OpenAI/Anthropic/Gemini-compatible endpoints are managed here too: customProviderList / customProviderScan (auto-discover models from /models) / customProviderSave (persist channel + enabled models + context/effort, regenerate routes/<route>.yml) / customProviderDelete. API keys are stored in <DSH_HOME>/.env and only ever returned masked.',
     inputSchema: {
       type: 'object',
       properties: {
         action: {
           type: 'string',
-          enum: ['get', 'savePrefs', 'clearHistory', 'manageModelsList', 'manageModelsSet', 'connectorsCheck', 'connectorsUpdate', 'syncRoutes'],
+          enum: [
+            'get', 'savePrefs', 'clearHistory', 'manageModelsList', 'manageModelsSet',
+            'connectorsCheck', 'connectorsUpdate', 'syncRoutes',
+            'customProviderList', 'customProviderScan', 'customProviderSave', 'customProviderDelete',
+          ],
         },
         prefs: { type: 'object' },
-        route: { type: 'string', description: 'Target connector route id (used by manageModelsList / manageModelsSet).' },
+        route: {
+          type: 'string',
+          description: 'Target route id (used by manageModelsList / manageModelsSet and by the customProvider* actions: lowercase [a-z0-9][a-z0-9_-]*, never a built-in route name).',
+        },
         enabledModelIds: {
           type: 'array',
           items: { type: 'string' },
           description: 'Required when action=manageModelsSet. Full list of model IDs to keep enabled for this route.',
         },
         modelSettings: { type: 'object', description: 'Optional per-model { contextWindow, thinkingEffort } overrides.' },
+        displayName: { type: 'string', description: 'customProviderSave: channel display name (defaults to the route id).' },
+        api: {
+          type: 'string',
+          enum: [...CUSTOM_API_PROTOCOLS, 'openai', 'anthropic', 'gemini'],
+          description: 'customProviderSave / customProviderScan: wire protocol of the third-party endpoint.',
+        },
+        baseURL: { type: 'string', description: 'customProviderSave / customProviderScan: endpoint base URL (e.g. https://host/v1).' },
+        apiKey: {
+          type: 'string',
+          description: 'customProviderSave: third-party API key. Stored only in <DSH_HOME>/.env under apiKeyEnv; never echoed back (only apiKeyMasked).',
+        },
+        models: {
+          type: 'array',
+          description: 'customProviderSave: full model list for the channel (usually the customProviderScan result). Entries may carry enabled:false to leave a model disabled.',
+          items: {
+            type: 'object',
+            properties: {
+              id: { type: 'string' },
+              name: { type: 'string' },
+              contextWindow: { type: 'integer' },
+              maxTokens: { type: 'integer' },
+              supportedEfforts: { type: 'array', items: { type: 'string' } },
+              enabled: { type: 'boolean' },
+            },
+            required: ['id'],
+            additionalProperties: true,
+          },
+        },
+        customConfig: {
+          type: 'object',
+          description: 'customProviderSave: extra channel config — { modelSettings, disabledModels, models }.',
+        },
         packages: {
           type: 'array',
           items: { type: 'string' },
@@ -3498,6 +4195,40 @@ async function callTool(name, args) {
         return { content: [{ type: 'text', text: String(err && err.message || err) }], isError: true }
       }
     }
+    if (action === 'customProviderList') {
+      const providers = listCustomProviders()
+      const res = { ok: true, action, count: providers.length, providers, routes: listRoutes() }
+      return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }], structuredContent: res, isError: false }
+    }
+    if (action === 'customProviderScan') {
+      try {
+        const res = { action, ...(await scanCustomProviderModels({
+          route: args.route,
+          api: args.api,
+          baseURL: args.baseURL,
+          apiKey: args.apiKey,
+        })) }
+        return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }], structuredContent: res, isError: false }
+      } catch (err) {
+        return { content: [{ type: 'text', text: String(err && err.message || err) }], isError: true }
+      }
+    }
+    if (action === 'customProviderSave') {
+      try {
+        const res = { action, ...saveCustomProvider(args) }
+        return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }], structuredContent: res, isError: false }
+      } catch (err) {
+        return { content: [{ type: 'text', text: String(err && err.message || err) }], isError: true }
+      }
+    }
+    if (action === 'customProviderDelete') {
+      try {
+        const res = { action, ...deleteCustomProvider({ route: args.route }) }
+        return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }], structuredContent: res, isError: false }
+      } catch (err) {
+        return { content: [{ type: 'text', text: String(err && err.message || err) }], isError: true }
+      }
+    }
     const saved = readPanelState()
     const withUsage = { ...saved, usageStats: buildUsageStats(saved.history) }
     return {
@@ -3603,6 +4334,15 @@ async function callTool(name, args) {
       return { content: [{ type: 'text', text: normalized.error || 'tasks must be a non-empty array' }], isError: true }
     }
     const tasks = normalized.tasks
+    // Same "only an enabled model may be dispatched" gate as deepseek_code, per subagent.
+    const taskErrors = []
+    tasks.forEach((task, i) => {
+      const err = validateWorkerInput(task)
+      if (err) taskErrors.push(`tasks[${i}]${task && task.id ? `(${task.id})` : ''}: ${err}`)
+    })
+    if (taskErrors.length) {
+      return { content: [{ type: 'text', text: taskErrors.join('；') }], isError: true }
+    }
     const maxConcurrency = toFiniteNumber(args.maxConcurrency)
     if (args.async === true) {
       const batchJobId = newJobId()
