@@ -25,7 +25,7 @@ description: 多模型决策-执行编排。主模型规划/审计/验收，通�
 
 | 角色 / 擅长场景 | 首选通道与旗舰模型（倍率 / 上下文） | 备选通道 | 能力长板 | 能力边界（勿派） |
 | :--- | :--- | :--- | :--- | :--- |
-| **主力后端 / 算法 / 疑难排错** | `workbuddy/deepseek-v4.1-flash`（x0.11, 1M, high/max） | `trae/deepseek-v4.1-flash`（x0.06）<br>`qwenwork/deepseek-v4-pro`（x0.2, 1M） | DeepSWE 77.0 / Terminal-Bench 4.0 顶级；极高性价比推理与终端 Agent 执行 | 审美敏感的精细 UI 视觉设计 |
+| **主力后端 / 算法 / 疑难排错** | `workbuddy/deepseek-v4.1-flash`（x0.11, 1M, high/max） | `trae/deepseek-v4.1-flash`（x0.06）<br>`qwenwork/deepseek-flash`（x0.1, 1M） | DeepSeek 最新 Flash（DeepSWE 77.0 / Terminal-Bench 4.0 顶级）；极速低成本推理与终端 Agent 执行，优先于旧版 v4-pro | 审美敏感的精细 UI 视觉设计 |
 | **前端 UI / 整仓超长上下文** | `workbuddy/kimi-k3.1-pro`（x0.97, 1M, high） | `trae/kimi-k3.1-pro`（x1.2）<br>`qwenwork/kimi-k3.1-pro`（x2.4） | 2.8T MoE + 1M+ 上下文；前端页面/动效生成与整仓级跨文件理解最强 | 简单 CRUD 或小文件改动（倍率偏高） |
 | **大型架构 / 复杂多文件特性** | `qwenwork/qwen4-max`（x1.6, 1M, high/max） | `trae/qwen4-max`（x0.69，目录可选） | 2.4T MoE，DeepSWE 75.7 / Vibe Code 74.0；长程规划与复杂业务状态机强 | 琐碎小改（思考冗长、耗时/倍率高） |
 | **代码审计 / 安全与边界复核** | `qwenwork/glm-5.4`（x1.2, 1M, max） | `workbuddy/glm-5.4`（x0.69，目录可选） | Loop Transformer 双轮反思，KingBench 4 55.3%；抓并发/安全/隐蔽 Bug 最稳 | 高频脚手架或纯文档批量生成 |
