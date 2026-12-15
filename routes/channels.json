@@ -1,0 +1,133 @@
+{
+  "version": 1,
+  "channels": [
+    {
+      "route": "workbuddy",
+      "displayName": "WorkBuddy",
+      "provider": "workbuddy",
+      "kind": "connector",
+      "pluginId": "dsh-connect-workbuddy",
+      "pluginPackage": "dsh-connect-workbuddy",
+      "credentialFile": ".workbuddy-pool.cn.json",
+      "priority": 10,
+      "autoEligible": true,
+      "supportsContextOverride": true,
+      "supportsModelManager": true,
+      "note": "WorkBuddy 连接器通道；hy4flash-free 为 0 倍率免费，其他模型按倍率消耗积分。"
+    },
+    {
+      "route": "qwenwork",
+      "displayName": "千问办公 (QwenWork)",
+      "provider": "qwenwork",
+      "kind": "connector",
+      "pluginId": "llm-qwenwork",
+      "pluginPackage": "dsh-qwenwork-connect",
+      "credentialFile": ".credentials.yaml",
+      "priority": 15,
+      "autoEligible": true,
+      "supportsContextOverride": true,
+      "supportsModelManager": false,
+      "defaultModels": [
+        { "id": "flash", "name": "QwenWork Flash", "multiplier": 0, "free": true, "contextWindow": 1000000, "contextOptions": [200000, 400000, 1000000], "supportedEfforts": ["low", "medium", "high", "xhigh"], "defaultEffort": "high" },
+        { "id": "deepseek-flash", "name": "DeepSeek-Flash", "multiplier": 0.1, "contextWindow": 1000000, "contextOptions": [200000, 400000, 1000000], "supportedEfforts": ["low", "high", "max"], "defaultEffort": "high" },
+        { "id": "deepseek-v4-pro", "name": "DeepSeek-V4-Pro", "multiplier": 0.2, "contextWindow": 1000000, "contextOptions": [200000, 400000, 1000000], "supportedEfforts": ["low", "high", "max"], "defaultEffort": "high" },
+        { "id": "qwen3.8-flash", "name": "Qwen3.8-Flash", "multiplier": 0.1, "contextWindow": 1000000, "contextOptions": [200000, 400000, 1000000], "supportedEfforts": ["low", "medium", "xhigh"], "defaultEffort": "medium" },
+        { "id": "ling-3.1-flash", "name": "Ling-3.1-Flash", "multiplier": 0.1, "contextWindow": 1000000, "contextOptions": [200000, 400000, 1000000], "supportedEfforts": ["low", "medium", "high", "xhigh"], "defaultEffort": "high" },
+        { "id": "glm-5.3-flash", "name": "GLM-5.3-Flash", "multiplier": 0.2, "contextWindow": 1000000, "contextOptions": [200000, 400000, 1000000], "supportedEfforts": ["low", "high", "max"], "defaultEffort": "high" },
+        { "id": "minimax-m4", "name": "MiniMax-M4", "multiplier": 0.64, "contextWindow": 500000, "contextOptions": [200000, 400000, 500000], "supportedEfforts": ["low", "high"], "defaultEffort": "low" },
+        { "id": "step-5", "name": "Step-5", "multiplier": 0.7, "contextWindow": 1000000, "contextOptions": [200000, 400000, 1000000], "supportedEfforts": ["low", "medium", "high"], "defaultEffort": "medium" },
+        { "id": "minimax-m3.1-flash", "name": "MiniMax-M3.1-Flash", "multiplier": 0.8, "contextWindow": 1000000, "contextOptions": [200000, 400000, 1000000], "supportedEfforts": ["low", "medium", "high"], "defaultEffort": "medium" },
+        { "id": "pro", "name": "QwenWork Pro", "multiplier": 1, "contextWindow": 1000000, "contextOptions": [200000, 400000, 1000000], "supportedEfforts": ["low", "medium", "high", "xhigh"], "defaultEffort": "high" },
+        { "id": "glm-5.4", "name": "GLM-5.4", "multiplier": 1.2, "contextWindow": 1000000, "contextOptions": [200000, 400000, 1000000], "supportedEfforts": ["low", "high", "max"], "defaultEffort": "high" },
+        { "id": "glm-5.3", "name": "GLM-5.3", "multiplier": 1.2, "contextWindow": 1000000, "contextOptions": [200000, 400000, 1000000], "supportedEfforts": ["low", "high", "max"], "defaultEffort": "high" },
+        { "id": "qwen4-max", "name": "Qwen4-Max", "multiplier": 1.6, "contextWindow": 1000000, "contextOptions": [200000, 400000, 1000000], "supportedEfforts": ["low", "high", "max"], "defaultEffort": "high" },
+        { "id": "qwen3.8-max-preview", "name": "Qwen3.8-Max-Preview", "multiplier": 1.8, "contextWindow": 1000000, "contextOptions": [200000, 400000, 1000000], "supportedEfforts": ["low", "medium", "xhigh"], "defaultEffort": "medium" },
+        { "id": "kimi-k3.1-pro", "name": "Kimi-K3.1-Pro", "multiplier": 2.4, "contextWindow": 1000000, "contextOptions": [200000, 400000, 1000000], "supportedEfforts": ["low", "high", "max"], "defaultEffort": "high" }
+      ],
+      "note": "千问办公连接器通道（cn）；支持 15 个高性价比多品牌模型（最高 1M 上下文），含 DeepSeek/GLM/Qwen/MiniMax/Kimi。"
+    },
+    {
+      "route": "trae",
+      "displayName": "Trae",
+      "provider": "trae",
+      "kind": "connector",
+      "pluginId": "dsh-connect-trae",
+      "pluginPackage": "dsh-connect-trae",
+      "credentialFile": ".trae-auth.cn.json",
+      "priority": 20,
+      "autoEligible": true,
+      "supportsContextOverride": true,
+      "supportsModelManager": true,
+      "note": "Trae 连接器通道；上游偶发 429 软限流，遇限流可切回其他非官方通道或稍后重试。"
+    },
+    {
+      "route": "doubao",
+      "displayName": "豆包 (Doubao)",
+      "provider": "doubao",
+      "kind": "connector",
+      "pluginId": "dsh-connect-doubao",
+      "pluginPackage": "dsh-connect-doubao",
+      "priority": 30,
+      "autoEligible": true,
+      "supportsContextOverride": false,
+      "supportsModelManager": false,
+      "defaultModels": [
+        { "id": "0", "name": "豆包 快速" },
+        { "id": "3", "name": "豆包 2.1 Turbo · 专家" },
+        { "id": "seed-lite-7b", "name": "豆包 2.1 Lite · 工作任务" },
+        { "id": "5", "name": "豆包 2.1 Pro · 工作任务" },
+        { "id": "9", "name": "豆包 自动 · 工作任务" }
+      ],
+      "defaultEfforts": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "note": "豆包连接器通道（复用本机 DPAPI 浏览器会话，内置 5 个对话/工作任务模型，默认间隔 8 秒串行请求）。"
+    },
+    {
+      "route": "apikey",
+      "displayName": "DeepSeek API Key",
+      "provider": "deepseek-official",
+      "kind": "official",
+      "priority": 90,
+      "autoEligible": false,
+      "supportsContextOverride": false,
+      "supportsModelManager": false,
+      "defaultModels": [
+        "deepseek-v4-flash",
+        "deepseek-v4-pro",
+        "deepseek-flash"
+      ],
+      "defaultEfforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh"
+      ],
+      "note": "DeepSeek 官方 API Key 通道（付费，非明确要求不默认使用）。"
+    },
+    {
+      "route": "account",
+      "displayName": "DeepSeek 账号",
+      "provider": "deepseek-account",
+      "kind": "official",
+      "priority": 95,
+      "autoEligible": false,
+      "supportsContextOverride": false,
+      "supportsModelManager": false,
+      "defaultModels": [
+        "deepseek-v4-flash",
+        "deepseek-v4-pro",
+        "deepseek-flash"
+      ],
+      "defaultEfforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh"
+      ],
+      "note": "DeepSeek 官方账号通道（付费，非明确要求不默认使用）。"
+    }
+  ]
+}

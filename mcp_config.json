@@ -1,0 +1,18 @@
+{
+  "mcpServers": {
+    "multimodel": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/server.mjs"
+      ],
+      "env": {
+        "NEON_DSH_WORKER": "${PLUGIN_ROOT}/scripts/dsh-worker.ps1",
+        "NEON_DSH_SYNC_SCRIPT": "${PLUGIN_ROOT}/scripts/sync-routes.ps1",
+        "NEON_DSH_ROUTES": "${PLUGIN_ROOT}/routes",
+        "NEON_DSH_DATA_DIR": "${PLUGIN_DATA}",
+        "NEON_DSH_DESKTOP_HOME": "${DSH_DESKTOP_HOME}",
+        "NEON_DSH_ROOT": "${DSH_ROOT}"
+      }
+    }
+  }
+}

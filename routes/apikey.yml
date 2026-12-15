@@ -1,0 +1,5 @@
+# Route: DeepSeek official API key (DEEPSEEK_API_KEY from env, <cwd>/.env, or $DSH_HOME/.env)
+- id: agent-default-model
+  config:
+    provider: deepseek-official
+    model: deepseek-v4-pro
