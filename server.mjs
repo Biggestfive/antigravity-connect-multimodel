@@ -1606,14 +1606,18 @@ async function updateConnectors({ packages } = {}) {
   for (const t of targets) {
     const workDir = t.location === 'plugin' ? __dirname : DESKTOP_PROFILE_DIR
     if (!byDir.has(workDir)) byDir.set(workDir, [])
-    byDir.get(workDir).push(t.packageName)
+    byDir.get(workDir).push({ packageName: t.packageName, latestVersion: t.latestVersion || null })
   }
 
   const logs = []
-  for (const [workDir, pkgNames] of byDir.entries()) {
+  for (const [workDir, items] of byDir.entries()) {
     const usePnpm = workDir === DESKTOP_PROFILE_DIR && fs.existsSync(path.join(workDir, 'pnpm-lock.yaml'))
-    const specs = pkgNames.map((p) => `${p}@latest`)
-    const cmdLine = usePnpm ? `pnpm add ${specs.join(' ')}` : `npm install --no-audit --no-fund ${specs.join(' ')}`
+    // 有精确最新版本时直接钉版本号，绕开 pnpm minimumReleaseAge 对 @latest 的静默拦截
+    const specs = items.map((item) => item.latestVersion ? `${item.packageName}@${item.latestVersion}` : `${item.packageName}@latest`)
+    const cmdLine = usePnpm
+      ? `pnpm add --reporter=append-only ${specs.join(' ')}`
+      : `npm install --no-audit --no-fund ${specs.join(' ')}`
+    const timeoutMs = usePnpm ? 180000 : 120000
     const res = await new Promise((resolve) => {
       const child = spawn(POWER_SHELL, ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', `Set-Location -LiteralPath '${workDir.replace(/'/g, "''")}'; ${cmdLine}`], {
         windowsHide: true,
@@ -1621,7 +1625,7 @@ async function updateConnectors({ packages } = {}) {
       })
       let out = ''
       let err = ''
-      const timer = setTimeout(() => { killProcessTree(child); resolve({ ok: false, error: 'update timed out (120s)' }) }, 120000)
+      const timer = setTimeout(() => { killProcessTree(child); resolve({ ok: false, error: `update timed out (${Math.round(timeoutMs / 1000)}s)` }) }, timeoutMs)
       child.stdout.on('data', (d) => { out += d.toString('utf8') })
       child.stderr.on('data', (d) => { err += d.toString('utf8') })
       child.on('error', (e) => { clearTimeout(timer); resolve({ ok: false, error: String(e) }) })
@@ -1632,7 +1636,11 @@ async function updateConnectors({ packages } = {}) {
     })
     logs.push(res)
     if (!res.ok) {
-      return { ok: false, error: `更新失败 (${cmdLine}): ${res.stderrTail || res.error || 'exit ' + res.exitCode}`, logs }
+      const detail = res.stderrTail || res.error || 'exit ' + res.exitCode
+      const lockedHint = /EBUSY|EPERM|ELIFECYCLE|locked|os error 32|另一个程序正在使用此文件|being used by another process/i.test(`${res.stderrTail || ''}\n${res.stdoutTail || ''}`)
+        ? '（可能被正在运行的 DSH 桌面端占用文件，请先关闭 DSH 桌面端后重试）'
+        : ''
+      return { ok: false, error: `更新失败 (${cmdLine}): ${detail}${lockedHint}`, logs }
     }
   }
 
