@@ -2115,6 +2115,65 @@ html[data-theme="dark"] .dot--live { animation-name: dot-pulse-dark; }
     }
   }
 
+  // ---------- 连接器 / 路由同步工具调用（带回退） ----------
+  // 同理：部分宿主未启用 deepseek_connectors / deepseek_sync_routes（tool ... is not enabled），
+  // 此时自动回退到 App-only 的 neon_dsh_state（connectorsCheck / connectorsUpdate / syncRoutes）。
+  async function callConnectorsTool(payload) {
+    var p = payload || {};
+    var isUpdate = p.action === 'update';
+    var packages = Array.isArray(p.packages) ? p.packages : [];
+    var timeoutMs = isUpdate ? 175000 : 20000;
+    var primaryErr = null;
+    try {
+      var args = { action: isUpdate ? 'update' : 'check' };
+      if (isUpdate && packages.length) args.packages = packages;
+      var sc = await callServerTool('deepseek_connectors', args, timeoutMs);
+      var res = normalizeManageResult(sc);
+      if (res.ok) return res;
+      primaryErr = new Error(res.error || '连接器操作失败');
+    } catch (err) {
+      primaryErr = new Error((err && err.message) || String(err));
+    }
+    try {
+      var args2 = { action: isUpdate ? 'connectorsUpdate' : 'connectorsCheck' };
+      if (isUpdate && packages.length) args2.packages = packages;
+      var sc2 = await callServerTool('neon_dsh_state', args2, timeoutMs);
+      var res2 = normalizeManageResult(sc2);
+      if (res2.ok) return res2;
+      throw new Error(res2.error || '连接器操作失败');
+    } catch (err2) {
+      var msg1 = primaryErr.message;
+      var msg2 = (err2 && err2.message) || String(err2);
+      throw new Error(msg2 && msg2 !== msg1 ? (msg2 + '（deepseek_connectors: ' + msg1 + '）') : (msg1 || msg2));
+    }
+  }
+
+  async function callSyncRoutesTool(payload) {
+    var p = payload || {};
+    var discover = p.discover !== false;
+    var dryRun = !!p.dryRun;
+    var timeoutMs = 35000;
+    var primaryErr = null;
+    try {
+      var sc = await callServerTool('deepseek_sync_routes', { discover: discover, dryRun: dryRun }, timeoutMs);
+      var res = normalizeManageResult(sc);
+      if (res.ok) return res;
+      primaryErr = new Error(res.error || '路由同步失败');
+    } catch (err) {
+      primaryErr = new Error((err && err.message) || String(err));
+    }
+    try {
+      var sc2 = await callServerTool('neon_dsh_state', { action: 'syncRoutes', discover: discover, dryRun: dryRun }, timeoutMs);
+      var res2 = normalizeManageResult(sc2);
+      if (res2.ok) return res2;
+      throw new Error(res2.error || '路由同步失败');
+    } catch (err2) {
+      var msg1 = primaryErr.message;
+      var msg2 = (err2 && err2.message) || String(err2);
+      throw new Error(msg2 && msg2 !== msg1 ? (msg2 + '（deepseek_sync_routes: ' + msg1 + '）') : (msg1 || msg2));
+    }
+  }
+
   // ---------- 模型列表就地更新 ----------
   function updateMgrCount() {
     var enabledCnt = state.mgrModels.filter(function (m) { return !!state.mgrSelected[m.id]; }).length;
@@ -2471,18 +2530,41 @@ html[data-theme="dark"] .dot--live { animation-name: dot-pulse-dark; }
     });
   }
 
+  // 检查失败时在列表区给出清晰原因与重试入口（宿主未启用 deepseek_connectors 时尤其需要）。
+  function renderConnectorsError(message) {
+    var list = $('connList');
+    $('updateAllConnBtn').hidden = true;
+    $('connSub').textContent = '检查失败';
+    list.innerHTML = '';
+    var box = document.createElement('div');
+    box.className = 'empty';
+    box.innerHTML =
+      '<p class="hint hint--err">连接器检查失败：' + esc(message) + '</p>' +
+      '<p class="hint">可能是宿主未启用 deepseek_connectors，且 App 端回退通道也未返回结果。可稍后重试，或先点「同步路由」。</p>';
+    var retry = document.createElement('button');
+    retry.className = 'btn btn--primary btn--xs';
+    retry.type = 'button';
+    retry.textContent = '重试';
+    retry.addEventListener('click', function () { checkConnectors(); });
+    box.appendChild(retry);
+    list.appendChild(box);
+  }
+
   async function checkConnectors() {
     $('checkConnBtn').disabled = true;
+    $('connList').innerHTML = '<div class="empty">正在检查连接器版本…</div>';
     try {
-      var sc = await callServerTool('deepseek_connectors', { action: 'check' }, 20000);
+      var sc = await callConnectorsTool({ action: 'check' });
       if (sc && sc.ok) {
         renderConnectors(sc);
         showToast(sc.updatesAvailable ? ('发现 ' + sc.updatesAvailable + ' 个可更新连接器') : '所有连接器均为最新', 'ok');
       } else {
-        showToast('检查失败：' + ((sc && sc.error) || ''), 'err');
+        renderConnectorsError((sc && sc.error) || '未知错误');
+        showToast('检查失败', 'err');
       }
     } catch (err) {
-      showToast('检查失败：' + err.message, 'err');
+      renderConnectorsError((err && err.message) || String(err));
+      showToast('检查失败', 'err');
     } finally {
       $('checkConnBtn').disabled = false;
     }
@@ -2493,18 +2575,16 @@ html[data-theme="dark"] .dot--live { animation-name: dot-pulse-dark; }
     $('updateAllConnBtn').disabled = true;
     showToast('正在更新连接器并同步路由…');
     try {
-      var args = { action: 'update' };
-      if (Array.isArray(packages) && packages.length) args.packages = packages;
-      var sc = await callServerTool('deepseek_connectors', args, 150000);
+      var sc = await callConnectorsTool({ action: 'update', packages: packages });
       if (sc && sc.ok) {
         if (sc.status) renderConnectors(sc.status);
         if (Array.isArray(sc.routes)) setRoutes(sc.routes);
         showToast(sc.updated && sc.updated.length ? ('已更新：' + sc.updated.join(', ')) : '已是最新', 'ok');
       } else {
-        showToast('更新失败：' + ((sc && sc.error) || ''), 'err');
+        showToast('更新失败：' + ((sc && sc.error) || '未知错误'), 'err');
       }
     } catch (err) {
-      showToast('更新失败：' + err.message, 'err');
+      showToast('更新失败：' + ((err && err.message) || String(err)), 'err');
     } finally {
       $('checkConnBtn').disabled = false;
       $('updateAllConnBtn').disabled = false;
@@ -2553,17 +2633,17 @@ html[data-theme="dark"] .dot--live { animation-name: dot-pulse-dark; }
     $('syncBtn').disabled = true;
     showToast('正在同步并扫描桌面连接器…');
     try {
-      var sc = await callServerTool('deepseek_sync_routes', { discover: true }, 35000);
+      var sc = await callSyncRoutesTool({ discover: true });
       if (sc && sc.ok) {
         if (Array.isArray(sc.updatedRoutes)) setRoutes(sc.updatedRoutes);
         if (state.activeTab === 'manage') loadManagedModels(state.mgrRoute);
         var extra = (Array.isArray(sc.discovered) && sc.discovered.length) ? (' · 新发现：' + sc.discovered.join(', ')) : '';
         showToast('路由同步成功' + extra, 'ok');
       } else {
-        showToast('同步失败：' + ((sc && sc.error) || ''), 'err');
+        showToast('同步失败：' + ((sc && sc.error) || '未知错误'), 'err');
       }
     } catch (err) {
-      showToast('同步失败：' + err.message, 'err');
+      showToast('同步失败：' + ((err && err.message) || String(err)), 'err');
     } finally {
       $('syncBtn').disabled = false;
     }

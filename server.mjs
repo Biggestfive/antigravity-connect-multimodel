@@ -3174,11 +3174,14 @@ const TOOLS = [
   {
     name: 'neon_dsh_state',
     description:
-      'App-only tool to read/write panel preferences and dispatch history. Also acts as the app-visible fallback for model-catalog management (manageModelsList / manageModelsSet) when the host has not enabled the regular deepseek_manage_models tool.',
+      'App-only tool to read/write panel preferences and dispatch history. Also acts as the app-visible fallback for model-catalog management (manageModelsList / manageModelsSet) when the host has not enabled the regular deepseek_manage_models tool, and for connector checks/updates and route sync (connectorsCheck / connectorsUpdate / syncRoutes) when the host has not enabled deepseek_connectors / deepseek_sync_routes.',
     inputSchema: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['get', 'savePrefs', 'clearHistory', 'manageModelsList', 'manageModelsSet'] },
+        action: {
+          type: 'string',
+          enum: ['get', 'savePrefs', 'clearHistory', 'manageModelsList', 'manageModelsSet', 'connectorsCheck', 'connectorsUpdate', 'syncRoutes'],
+        },
         prefs: { type: 'object' },
         route: { type: 'string', description: 'Target connector route id (used by manageModelsList / manageModelsSet).' },
         enabledModelIds: {
@@ -3187,6 +3190,13 @@ const TOOLS = [
           description: 'Required when action=manageModelsSet. Full list of model IDs to keep enabled for this route.',
         },
         modelSettings: { type: 'object', description: 'Optional per-model { contextWindow, thinkingEffort } overrides.' },
+        packages: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional package or route names to update (used by connectorsUpdate). Omit to update all outdated connectors.',
+        },
+        discover: { type: 'boolean', description: 'Used by syncRoutes: discover new connector routes while syncing (default true).' },
+        dryRun: { type: 'boolean', description: 'Used by syncRoutes: report what would change without writing (default false).' },
       },
       required: ['action'],
       additionalProperties: false,
@@ -3267,6 +3277,44 @@ async function callTool(name, args) {
           content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
           structuredContent: res,
           isError: false,
+        }
+      } catch (err) {
+        return { content: [{ type: 'text', text: String(err && err.message || err) }], isError: true }
+      }
+    }
+    // Connector / route-sync fallbacks: the host may not expose deepseek_connectors
+    // or deepseek_sync_routes to the app, so the panel routes them through here.
+    if (action === 'connectorsCheck') {
+      try {
+        const res = await checkConnectors()
+        return {
+          content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
+          structuredContent: res,
+          isError: !res.ok,
+        }
+      } catch (err) {
+        return { content: [{ type: 'text', text: String(err && err.message || err) }], isError: true }
+      }
+    }
+    if (action === 'connectorsUpdate') {
+      try {
+        const res = await updateConnectors({ packages: args.packages })
+        return {
+          content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
+          structuredContent: res,
+          isError: !res.ok,
+        }
+      } catch (err) {
+        return { content: [{ type: 'text', text: String(err && err.message || err) }], isError: true }
+      }
+    }
+    if (action === 'syncRoutes') {
+      try {
+        const result = await runSyncRoutes({ dryRun: !!args.dryRun, discover: args.discover !== false })
+        return {
+          content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
+          structuredContent: result,
+          isError: !result.ok,
         }
       } catch (err) {
         return { content: [{ type: 'text', text: String(err && err.message || err) }], isError: true }
