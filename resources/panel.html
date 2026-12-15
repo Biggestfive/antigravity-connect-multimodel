@@ -621,9 +621,11 @@ html[data-theme="dark"] .dot--live { animation-name: dot-pulse-dark; }
                   border-bottom: 1px solid var(--line-subtle); }
 .mg-name { font: 600 var(--text-xs)/1 var(--font-sans); color: var(--fg-muted); }
 .model-row { display: flex; align-items: center; gap: var(--sp-4); padding: var(--sp-3) var(--sp-2);
-             border-bottom: 1px solid var(--line-subtle); }
+             border-bottom: 1px solid var(--line-subtle); cursor: pointer;
+             -webkit-user-select: none; user-select: none; }
 .model-row:last-child { border-bottom: 0; }
 .model-row:hover { background: var(--overlay-hover); }
+.model-row:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; border-radius: var(--r-sm); }
 .model-row .mid { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
                   font: 500 var(--text-xs)/1.3 var(--font-mono); color: var(--fg); }
 .model-row .mname { flex: 0 1 auto; min-width: 0; max-width: 38%; overflow: hidden; text-overflow: ellipsis;
@@ -1050,6 +1052,7 @@ html[data-theme="dark"] .dot--live { animation-name: dot-pulse-dark; }
     mgrModels: [],
     mgrSelected: {},
     mgrInitial: {},
+    mgrRows: {},
     mgrSupported: false,
   };
 
@@ -1834,7 +1837,14 @@ html[data-theme="dark"] .dot--live { animation-name: dot-pulse-dark; }
 
   // ---------- Tab 4: Models & Accounts ----------
   function ensureManageLoaded() {
-    if (!state.mgrRoute && state.routes.length) state.mgrRoute = state.selectedRoute || state.routes[0].route;
+    if (!state.routes.length) {
+      renderMgrRoutePills();
+      setMgrUnavailable('未检测到可用通道，请先点「同步桌面配置」', '不支持');
+      return;
+    }
+    if (!state.mgrRoute || !routeById(state.mgrRoute)) {
+      state.mgrRoute = state.selectedRoute || state.routes[0].route;
+    }
     renderMgrRoutePills();
     loadAccounts().then(renderAccountSection);
     loadManagedModels(state.mgrRoute);
@@ -1853,6 +1863,7 @@ html[data-theme="dark"] .dot--live { animation-name: dot-pulse-dark; }
       b.setAttribute('aria-checked', r.route === state.mgrRoute ? 'true' : 'false');
       b.textContent = r.displayName || r.route;
       b.addEventListener('click', function () {
+        if (r.route === state.mgrRoute && state.mgrSupported) return;
         state.mgrRoute = r.route;
         renderMgrRoutePills();
         renderAccountSection();
@@ -1999,29 +2010,112 @@ html[data-theme="dark"] .dot--live { animation-name: dot-pulse-dark; }
     }
   }
 
+  // ---------- 模型目录工具调用（带回退） ----------
+  function normalizeManageResult(sc) {
+    if (sc && typeof sc === 'object') {
+      if (typeof sc.ok === 'boolean') return sc;
+      // tools/call 返回 isError 时只有 content[0].text，unwrapResult 会变成 { text }
+      if (typeof sc.text === 'string' && sc.text) return { ok: false, error: sc.text };
+      if (typeof sc.error === 'string' && sc.error) return { ok: false, error: sc.error };
+    }
+    if (sc == null) return { ok: false, error: '宿主未返回结果' };
+    return { ok: false, error: '无法识别的工具返回' };
+  }
+
+  // 优先用 deepseek_manage_models；部分宿主未对该工具放行（tool ... is not enabled），
+  // 此时自动回退到 App-only 的 neon_dsh_state（manageModelsList / manageModelsSet）。
+  async function callManageModelsTool(payload) {
+    var p = payload || {};
+    var isSet = p.action === 'set';
+    var ids = Array.isArray(p.enabledModelIds) ? p.enabledModelIds : [];
+    var primaryErr = null;
+    try {
+      var sc = await callServerTool(
+        'deepseek_manage_models',
+        isSet ? { action: 'set', route: p.route, enabledModelIds: ids } : { action: 'list', route: p.route },
+        15000
+      );
+      var res = normalizeManageResult(sc);
+      if (res.ok) return res;
+      primaryErr = new Error(res.error || '模型目录操作失败');
+    } catch (err) {
+      primaryErr = new Error((err && err.message) || String(err));
+    }
+    try {
+      var sc2 = await callServerTool(
+        'neon_dsh_state',
+        isSet
+          ? { action: 'manageModelsSet', route: p.route, enabledModelIds: ids }
+          : { action: 'manageModelsList', route: p.route },
+        15000
+      );
+      var res2 = normalizeManageResult(sc2);
+      if (res2.ok) return res2;
+      throw new Error(res2.error || '模型目录操作失败');
+    } catch (err2) {
+      var msg1 = primaryErr.message;
+      var msg2 = (err2 && err2.message) || String(err2);
+      throw new Error(msg2 && msg2 !== msg1 ? (msg2 + '（deepseek_manage_models: ' + msg1 + '）') : (msg1 || msg2));
+    }
+  }
+
+  // ---------- 模型列表就地更新 ----------
+  function updateMgrCount() {
+    var enabledCnt = state.mgrModels.filter(function (m) { return !!state.mgrSelected[m.id]; }).length;
+    $('mgrCount').textContent = '已启用 ' + enabledCnt + ' / ' + state.mgrModels.length;
+  }
+
+  function applyMgrRowState(id) {
+    var entry = state.mgrRows && state.mgrRows[id];
+    if (!entry || !entry.row) return;
+    var checked = state.mgrSelected[id] ? 'true' : 'false';
+    entry.row.setAttribute('aria-checked', checked);
+    if (!!state.mgrSelected[id] !== !!state.mgrInitial[id]) entry.row.classList.add('is-dirty');
+    else entry.row.classList.remove('is-dirty');
+    if (entry.switchEl) entry.switchEl.setAttribute('aria-checked', checked);
+  }
+
+  function refreshMgrRowStates() {
+    Object.keys(state.mgrRows || {}).forEach(applyMgrRowState);
+    updateMgrCount();
+  }
+
+  function toggleMgrModel(id) {
+    state.mgrSelected[id] = !state.mgrSelected[id];
+    applyMgrRowState(id);
+    updateMgrCount();
+  }
+
+  function setMgrUnavailable(message, countText) {
+    state.mgrSupported = false;
+    state.mgrModels = [];
+    state.mgrSelected = {};
+    state.mgrInitial = {};
+    state.mgrRows = {};
+    $('mgrCount').textContent = countText || '已启用 0 / 0';
+    $('mgrAllBtn').disabled = true;
+    $('mgrInvertBtn').disabled = true;
+    $('mgrSaveBtn').disabled = true;
+    $('mgrList').innerHTML = '<div class="empty">' + esc(message) + '</div>';
+  }
+
   async function loadManagedModels(route) {
     var r = routeById(route);
-    var list = $('mgrList');
+    state.mgrRows = {};
     if (!r || !r.supportsModelManager) {
-      state.mgrSupported = false;
-      state.mgrModels = [];
-      $('mgrCount').textContent = '不支持';
-      $('mgrAllBtn').disabled = true;
-      $('mgrInvertBtn').disabled = true;
-      $('mgrSaveBtn').disabled = true;
-      list.innerHTML = '<div class="empty">当前通道使用固定默认模型，无需管理目录</div>';
+      setMgrUnavailable('当前通道使用固定默认模型，无需管理目录', '不支持');
       return;
     }
-    list.innerHTML = '<div class="empty">加载模型目录中…</div>';
+    $('mgrList').innerHTML = '<div class="empty">加载模型目录中…</div>';
+    $('mgrAllBtn').disabled = true;
+    $('mgrInvertBtn').disabled = true;
+    $('mgrSaveBtn').disabled = true;
     try {
-      var sc = await callServerTool('deepseek_manage_models', { action: 'list', route: route }, 15000);
-      if (!sc || !sc.ok) {
-        state.mgrSupported = false;
-        list.innerHTML = '<div class="empty">' + esc((sc && sc.error) || '读取失败') + '</div>';
-        return;
-      }
+      var sc = await callManageModelsTool({ action: 'list', route: route });
+      // 加载期间可能已切到别的通道，丢弃过期响应
+      if (route !== state.mgrRoute) return;
       state.mgrSupported = true;
-      state.mgrModels = sc.models || [];
+      state.mgrModels = Array.isArray(sc.models) ? sc.models : [];
       state.mgrSelected = {};
       state.mgrInitial = {};
       state.mgrModels.forEach(function (m) {
@@ -2033,25 +2127,32 @@ html[data-theme="dark"] .dot--live { animation-name: dot-pulse-dark; }
       $('mgrSaveBtn').disabled = false;
       renderMgrList();
     } catch (err) {
-      list.innerHTML = '<div class="empty">加载失败：' + esc(err.message) + '</div>';
+      if (route !== state.mgrRoute) return;
+      setMgrUnavailable('加载失败：' + ((err && err.message) || String(err)));
     }
   }
 
   function renderMgrList() {
     var list = $('mgrList');
-    var q = ($('mgrSearch').value || '').trim().toLowerCase();
-    var enabledCnt = state.mgrModels.filter(function (m) { return state.mgrSelected[m.id]; }).length;
-    $('mgrCount').textContent = '已启用 ' + enabledCnt + ' / ' + state.mgrModels.length;
+    var q = (($('mgrSearch') && $('mgrSearch').value) || '').trim().toLowerCase();
+    updateMgrCount();
     var filtered = state.mgrModels.filter(function (m) {
       if (!q) return true;
-      return (m.id || '').toLowerCase().indexOf(q) >= 0 || (m.name || '').toLowerCase().indexOf(q) >= 0;
+      return String(m.id || '').toLowerCase().indexOf(q) >= 0 || String(m.name || '').toLowerCase().indexOf(q) >= 0;
     });
+    state.mgrRows = {};
     if (!filtered.length) { list.innerHTML = '<div class="empty">无匹配模型</div>'; return; }
-    list.innerHTML = '';
+    var frag = document.createDocumentFragment();
     filtered.forEach(function (m) {
-      var dirty = !!state.mgrSelected[m.id] !== !!state.mgrInitial[m.id];
+      var on = !!state.mgrSelected[m.id];
+      var checked = on ? 'true' : 'false';
       var row = document.createElement('div');
-      row.className = 'model-row' + (dirty ? ' is-dirty' : '');
+      row.className = 'model-row' + (on !== !!state.mgrInitial[m.id] ? ' is-dirty' : '');
+      // 整行即开关：键盘 Enter / Space 等价于点击
+      row.setAttribute('role', 'switch');
+      row.setAttribute('aria-checked', checked);
+      row.setAttribute('tabindex', '0');
+      row.setAttribute('aria-label', '启用 ' + m.id);
       var tags = '';
       if (m.free) tags += '<span class="tag tag--ok">免费</span>';
       else if (m.multiplier != null) tags += '<span class="tag tag--mono">x' + m.multiplier + '</span>';
@@ -2060,32 +2161,46 @@ html[data-theme="dark"] .dot--live { animation-name: dot-pulse-dark; }
         '<span class="mid" title="' + esc(m.id) + '">' + esc(m.id) + '</span>' +
         (m.name && m.name !== m.id ? '<span class="mname" title="' + esc(m.name) + '">' + esc(m.name) + '</span>' : '') +
         '<span class="mmeta">' + tags + '</span>' +
-        '<button class="switch" type="button" role="switch" aria-checked="' + (state.mgrSelected[m.id] ? 'true' : 'false') + '" aria-label="启用 ' + esc(m.id) + '"></button>';
-      row.querySelector('.switch').addEventListener('click', function () {
-        state.mgrSelected[m.id] = !state.mgrSelected[m.id];
-        renderMgrList();
+        '<button class="switch" type="button" tabindex="-1" aria-hidden="true" aria-checked="' + checked + '"></button>';
+      var switchEl = row.querySelector('.switch');
+      // 点击整行切换；内部交互子元素（按钮/输入/链接）自己处理，避免重复触发
+      row.addEventListener('click', function (e) {
+        var t = e.target;
+        if (t && t.closest && t.closest('button, a, input, select, textarea, [data-no-toggle]')) return;
+        toggleMgrModel(m.id);
       });
-      list.appendChild(row);
+      switchEl.addEventListener('click', function (e) {
+        e.stopPropagation();
+        toggleMgrModel(m.id);
+      });
+      row.addEventListener('keydown', function (e) {
+        if (e.key !== 'Enter' && e.key !== ' ' && e.key !== 'Spacebar') return;
+        var t = e.target;
+        if (t && t !== row && t.closest && t.closest('button, a, input, select, textarea')) return;
+        e.preventDefault();
+        toggleMgrModel(m.id);
+      });
+      state.mgrRows[m.id] = { row: row, switchEl: switchEl };
+      frag.appendChild(row);
     });
+    list.innerHTML = '';
+    list.appendChild(frag);
   }
 
   async function saveManagedModels() {
     if (!state.mgrSupported || !state.mgrRoute) return;
-    var ids = state.mgrModels.filter(function (m) { return state.mgrSelected[m.id]; }).map(function (m) { return m.id; });
+    var ids = state.mgrModels.filter(function (m) { return !!state.mgrSelected[m.id]; }).map(function (m) { return m.id; });
     if (!ids.length) { showToast('至少保留 1 个启用模型', 'err'); return; }
     $('mgrSaveBtn').disabled = true;
     try {
-      var sc = await callServerTool('deepseek_manage_models', { action: 'set', route: state.mgrRoute, enabledModelIds: ids }, 15000);
-      if (sc && sc.ok) {
-        if (Array.isArray(sc.routes)) setRoutes(sc.routes);
-        state.mgrModels.forEach(function (m) { state.mgrInitial[m.id] = !!state.mgrSelected[m.id]; });
-        renderMgrList();
-        showToast('已保存 ' + state.mgrRoute + ' 的 ' + ids.length + ' 个启用模型', 'ok');
-      } else {
-        showToast('保存失败：' + ((sc && sc.error) || ''), 'err');
-      }
+      var sc = await callManageModelsTool({ action: 'set', route: state.mgrRoute, enabledModelIds: ids });
+      if (Array.isArray(sc.routes)) setRoutes(sc.routes);
+      state.mgrModels.forEach(function (m) { state.mgrInitial[m.id] = !!state.mgrSelected[m.id]; });
+      // 就地刷新，避免重建 DOM 丢失滚动位置
+      refreshMgrRowStates();
+      showToast('已保存 ' + state.mgrRoute + ' 的 ' + ids.length + ' 个启用模型', 'ok');
     } catch (err) {
-      showToast('保存失败：' + err.message, 'err');
+      showToast('保存失败：' + ((err && err.message) || String(err)), 'err');
     } finally {
       $('mgrSaveBtn').disabled = false;
     }
@@ -2269,11 +2384,11 @@ html[data-theme="dark"] .dot--live { animation-name: dot-pulse-dark; }
   $('mgrSearch').addEventListener('input', renderMgrList);
   $('mgrAllBtn').addEventListener('click', function () {
     state.mgrModels.forEach(function (m) { state.mgrSelected[m.id] = true; });
-    renderMgrList();
+    refreshMgrRowStates();
   });
   $('mgrInvertBtn').addEventListener('click', function () {
     state.mgrModels.forEach(function (m) { state.mgrSelected[m.id] = !state.mgrSelected[m.id]; });
-    renderMgrList();
+    refreshMgrRowStates();
   });
   $('mgrSaveBtn').addEventListener('click', saveManagedModels);
   $('checkConnBtn').addEventListener('click', checkConnectors);

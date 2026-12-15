@@ -2953,12 +2953,19 @@ const TOOLS = [
   },
   {
     name: 'neon_dsh_state',
-    description: 'App-only tool to read/write panel preferences and dispatch history.',
+    description:
+      'App-only tool to read/write panel preferences and dispatch history. Also acts as the app-visible fallback for model-catalog management (manageModelsList / manageModelsSet) when the host has not enabled the regular deepseek_manage_models tool.',
     inputSchema: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['get', 'savePrefs', 'clearHistory'] },
+        action: { type: 'string', enum: ['get', 'savePrefs', 'clearHistory', 'manageModelsList', 'manageModelsSet'] },
         prefs: { type: 'object' },
+        route: { type: 'string', description: 'Target connector route id (used by manageModelsList / manageModelsSet).' },
+        enabledModelIds: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Required when action=manageModelsSet. Full list of model IDs to keep enabled for this route.',
+        },
       },
       required: ['action'],
       additionalProperties: false,
@@ -3019,6 +3026,30 @@ async function callTool(name, args) {
       const current = readPanelState()
       const next = writePanelState({ ...current, history: [] })
       return { content: [{ type: 'text', text: JSON.stringify(next) }], structuredContent: next, isError: false }
+    }
+    if (action === 'manageModelsList') {
+      try {
+        const res = getRouteCatalog(args.route)
+        return {
+          content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
+          structuredContent: res,
+          isError: false,
+        }
+      } catch (err) {
+        return { content: [{ type: 'text', text: String(err && err.message || err) }], isError: true }
+      }
+    }
+    if (action === 'manageModelsSet') {
+      try {
+        const res = setRouteEnabledModels(args.route, args.enabledModelIds)
+        return {
+          content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
+          structuredContent: res,
+          isError: false,
+        }
+      } catch (err) {
+        return { content: [{ type: 'text', text: String(err && err.message || err) }], isError: true }
+      }
     }
     const saved = readPanelState()
     const withUsage = { ...saved, usageStats: buildUsageStats(saved.history) }
