@@ -174,18 +174,60 @@ async function testWorkbuddyOAuth() {
     launches.push({ cmd, args, opts })
     return { unref() {}, on() {} }
   }
-  const win = openExternalUrl('https://example.com/login?a=1&b=2', { platform: 'win32', spawnImpl })
-  assert(win.ok === true && win.launcher === 'cmd', 'windows launcher is cmd')
-  assert(launches[0].args[0] === '/c' && launches[0].args[1] === 'start' && launches[0].args[2] === '', 'windows uses cmd /c start "" <url>')
-  assert(launches[0].args[3] === 'https://example.com/login?a=1&b=2', 'url passed through verbatim')
-  assert(launches[0].opts.detached === true && launches[0].opts.stdio === 'ignore' && launches[0].opts.windowsHide === true, 'launcher is detached, silent and window-less')
+  // A real WorkBuddy/codebuddy OAuth URL: the `&` between query params is exactly what
+  // `cmd /c start` used to eat, truncating the sign-in URL at "state=abc".
+  const oauthUrl = 'https://www.codebuddy.cn/login?state=abc&platform=workbuddy'
+  const win = openExternalUrl(oauthUrl, { platform: 'win32', spawnImpl })
+  assert(win.ok === true && win.launcher === 'rundll32.exe', 'windows launcher is rundll32.exe')
+  assert(launches[0].cmd === 'rundll32.exe', 'windows never spawns cmd.exe for a URL')
+  assert(launches[0].args.length === 2, 'rundll32 receives exactly two args (entry point + url)')
+  assert(launches[0].args[0] === 'url.dll,FileProtocolHandler', 'rundll32 gets the FileProtocolHandler entry point')
+  assert(launches[0].args[1] === oauthUrl, 'the OAuth url is passed through verbatim, `&` included')
+  assert(launches[0].args[1].includes('&') && launches[0].args[1].includes('platform=workbuddy'), 'the `&` query separator survives (no shell re-parsing)')
+  assert(launches[0].opts.detached === true && launches[0].opts.stdio === 'ignore', 'launcher is detached and silent')
+  assert(launches[0].opts.windowsHide !== true, 'windowsHide is not set (it can suppress the browser window)')
+
+  // -- rundll32 unavailable -> powershell.exe Start-Process fallback, url quoted as a literal --
+  const fallbackCalls = []
+  const fallbackSpawn = (cmd, args, opts) => {
+    fallbackCalls.push({ cmd, args, opts })
+    if (cmd === 'rundll32.exe') throw new Error('spawn rundll32.exe ENOENT')
+    return { unref() {}, on() {} }
+  }
+  const fallback = openExternalUrl(oauthUrl, { platform: 'win32', spawnImpl: fallbackSpawn })
+  assert(fallback.ok === true && fallback.launcher === 'powershell.exe', 'a throwing rundll32 falls back to powershell.exe')
+  assert(fallbackCalls.length === 2 && fallbackCalls[0].cmd === 'rundll32.exe' && fallbackCalls[1].cmd === 'powershell.exe', 'the fallback is only spawned after rundll32 throws')
+  const psArgs = fallbackCalls[1].args
+  assert(psArgs.includes('-NoProfile') && psArgs.includes('-NonInteractive'), 'powershell runs without profile or interaction')
+  assert(psArgs[psArgs.length - 2] === '-Command', 'powershell receives the fallback as one -Command script')
+  assert(
+    psArgs[psArgs.length - 1] === `Start-Process -FilePath '${oauthUrl}'`,
+    'powershell gets the url as a quoted literal, so `-Command` cannot split it at `&`',
+  )
+  assert(fallbackCalls[1].opts.windowsHide !== true, 'the powershell fallback also keeps the browser window visible')
+
+  // A URL may legitimately contain a quote (href keeps it); it must be doubled inside the
+  // PowerShell literal instead of terminating it early.
+  const quotedCalls = []
+  const quotedSpawn = (cmd, args) => {
+    quotedCalls.push({ cmd, args })
+    if (cmd === 'rundll32.exe') throw new Error('spawn rundll32.exe ENOENT')
+    return { unref() {}, on() {} }
+  }
+  const apostrophe = openExternalUrl("https://example.com/a'b?x=1&y=2", { platform: 'win32', spawnImpl: quotedSpawn })
+  assert(apostrophe.ok === true, 'a url containing an apostrophe still launches')
+  const escaped = quotedCalls[0].args[1].replace(/'/g, "''")
+  assert(quotedCalls[1].args[quotedCalls[1].args.length - 1] === `Start-Process -FilePath '${escaped}'`, 'an apostrophe in the url is doubled for the PowerShell literal')
+
   const mac = openExternalUrl('https://example.com/', { platform: 'darwin', spawnImpl })
-  assert(mac.launcher === 'open' && launches[1].args[0] === 'https://example.com/', 'macOS launcher is open')
+  assert(mac.launcher === 'open' && launches[1].cmd === 'open' && launches[1].args[0] === 'https://example.com/', 'macOS launcher is open')
+  assert(launches[1].opts.windowsHide !== true, 'macOS launcher is not window-hidden')
   const linux = openExternalUrl('https://example.com/', { platform: 'linux', spawnImpl })
-  assert(linux.launcher === 'xdg-open', 'linux launcher is xdg-open')
+  assert(linux.launcher === 'xdg-open' && launches[2].args[0] === 'https://example.com/', 'linux launcher is xdg-open')
+  assert(launches[2].opts.windowsHide !== true, 'linux launcher is not window-hidden')
   const broken = openExternalUrl('https://example.com/', { platform: 'linux', spawnImpl: () => { throw new Error('no xdg-open') } })
   assert(broken.ok === false && /no xdg-open/.test(broken.error), 'a missing launcher is reported, not thrown')
-  ok('browser launcher: http(s)-only, cmd /c start on win32, open / xdg-open elsewhere, failures reported')
+  ok('browser launcher: http(s)-only, rundll32 (not cmd) on win32, open / xdg-open elsewhere, no windowsHide, failures reported')
 }
 
 // ---------- 2. Trae local client decryption + sync ----------

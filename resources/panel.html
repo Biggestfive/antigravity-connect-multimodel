@@ -2621,9 +2621,25 @@ html[data-theme="dark"] {
     return single ? [String(single)] : [];
   }
 
+  async function openExternalLink(url) {
+    if (typeof url !== 'string' || !/^https?:\/\//i.test(url)) return false;
+    try {
+      var result = await rpcRequest('ui/open-link', { url: url }, 3000);
+      if (result && result.ok === false) throw new Error('host open-link failed');
+      return true;
+    } catch (err) {
+      try {
+        var opened = window.open(url, '_blank', 'noopener,noreferrer');
+        return !!opened;
+      } catch (openErr) {
+        return false;
+      }
+    }
+  }
+
   function oauthVerificationLink(uri) {
     if (!/^https?:\/\//i.test(uri)) return '<code>' + esc(uri) + '</code>';
-    return '<a href="' + esc(uri) + '" target="_blank" rel="noopener noreferrer">' + esc(uri) + '</a>';
+    return '<a href="' + esc(uri) + '" data-oauth-url="' + esc(uri) + '" target="_blank" rel="noopener noreferrer">' + esc(uri) + '</a>';
   }
 
   function showWorkbuddyLogin(runId) {
@@ -2649,6 +2665,19 @@ html[data-theme="dark"] {
       $('wbOAuthCancelBtn').hidden = true;
       $('wbOAuthStartBtn').disabled = false;
     });
+    $('wbOAuthStatus').addEventListener('click', async function (event) {
+      var link = event.target && event.target.closest ? event.target.closest('[data-oauth-url]') : null;
+      if (!link) return;
+      event.preventDefault();
+      var url = link.getAttribute('data-oauth-url');
+      var opened = await openExternalLink(url);
+      try {
+        await callAccountsTool('open_browser', 'accountsOpenBrowser', { url: url });
+      } catch (err) {
+        // 前端已尝试打开；后端兜底失败时保留可复制链接即可。
+      }
+      if (!opened) showToast('浏览器可能未能自动打开，请复制授权链接到浏览器中继续。', 'warn');
+    });
     $('wbOAuthStartBtn').addEventListener('click', async function () {
       var startBtn = $('wbOAuthStartBtn');
       var cancelBtn = $('wbOAuthCancelBtn');
@@ -2667,7 +2696,19 @@ html[data-theme="dark"] {
         var loginId = sc.loginId;
         var verificationUri = sc.verificationUri || sc.verification_uri;
         if (!loginId || !verificationUri) throw new Error('OAuth 返回缺少 loginId 或 verificationUri');
-        status.innerHTML = '已打开浏览器，请在页面中完成扫码/授权登录…<br>若浏览器未自动弹出，请点击或复制此链接：' + oauthVerificationLink(verificationUri);
+        var browserOpened = sc.browserOpened === true;
+        if (!browserOpened) {
+          browserOpened = await openExternalLink(verificationUri);
+          if (!browserOpened) {
+            try {
+              await callAccountsTool('open_browser', 'accountsOpenBrowser', { url: verificationUri });
+            } catch (openErr) {
+              // 保留页面上的授权链接，供用户手动复制。
+            }
+          }
+        }
+        if (currentRun !== state.loginGuideRun || !document.body.contains(status)) return;
+        status.innerHTML = (browserOpened ? '已打开浏览器，' : '') + '请在页面中完成扫码/授权登录…<br>若浏览器未自动弹出，请点击或复制此链接：' + oauthVerificationLink(verificationUri);
         cancelBtn.hidden = false;
         var attempts = 0;
         var polling = false;
@@ -2697,7 +2738,7 @@ html[data-theme="dark"] {
               refreshQuota(true);
               return;
             }
-            status.innerHTML = '已打开浏览器，请在页面中完成扫码/授权登录…<br>若浏览器未自动弹出，请点击或复制此链接：' + oauthVerificationLink(verificationUri) +
+            status.innerHTML = (browserOpened ? '已打开浏览器，' : '') + '请在页面中完成扫码/授权登录…<br>若浏览器未自动弹出，请点击或复制此链接：' + oauthVerificationLink(verificationUri) +
               '<br><span class="hint">正在等待授权（' + attempts + ' / 180）…</span>';
           } catch (err) {
             if (currentRun !== state.loginGuideRun || !document.body.contains(status)) return;
@@ -2770,7 +2811,11 @@ html[data-theme="dark"] {
     try {
       var sc = await callAccountsTool('open_browser', 'accountsOpenBrowser', { route: route });
       if (!sc || sc.ok === false || sc.error) throw new Error((sc && sc.error) || '宿主未返回结果');
-      showToast((route === 'doubao' ? '豆包' : '千问办公') + '网页已打开，请在页面中完成登录', 'ok');
+      var browserOpened = sc.browserOpened === true;
+      if (!browserOpened && sc.url) browserOpened = await openExternalLink(sc.url);
+      showToast((route === 'doubao' ? '豆包' : '千问办公') +
+        (browserOpened ? '网页已打开，请在页面中完成登录' : '未确认浏览器已打开，请检查系统浏览器后重试'),
+        browserOpened ? 'ok' : 'warn');
       return sc;
     } catch (err) {
       showToast('打开网页失败：' + err.message, 'err');

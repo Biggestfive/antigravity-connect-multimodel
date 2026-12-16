@@ -157,13 +157,65 @@ export function maskSecret(secret) {
 // ---------- opening a URL in the default browser ----------
 
 /**
+ * Wrap `value` as a PowerShell single-quoted literal.
+ *
+ * The content is what has to be escaped, not the shell: PowerShell ends the string at `'`,
+ * so every embedded quote is doubled. Without this a URL that happens to contain an
+ * apostrophe would break out of the literal (and could inject a pipeline).
+ */
+function powershellLiteral(value) {
+  return `'${String(value).replace(/'/g, "''")}'`
+}
+
+/**
+ * The launchers to try for one platform, in preference order.
+ *
+ * Windows MUST NOT go through `cmd /c start`: `cmd.exe` re-parses its command line, so the
+ * `&` separators of an OAuth callback URL (`.../login?state=abc&platform=workbuddy`) split
+ * it into two commands and the browser opens a truncated URL (or nothing at all).
+ * `rundll32 url.dll,FileProtocolHandler` hands the argument straight to ShellExecute, so
+ * the URL is never re-parsed by a shell.
+ */
+function launcherPlan(href, platform) {
+  if (platform === 'win32') {
+    return [
+      // ShellExecute directly: no cmd.exe, no quoting rules, `&` stays literal.
+      { command: 'rundll32.exe', args: ['url.dll,FileProtocolHandler', href] },
+      {
+        // Fallback when rundll32 is unavailable. `Start-Process -FilePath <url>` goes through
+        // ShellExecute just like rundll32; the URL is embedded as a PowerShell *literal*
+        // because `-Command` receives the remaining argv joined into one line and re-parses
+        // it — passing the URL as a bare token makes PowerShell reject the `&`
+        // ("The ampersand (&) character is not allowed") instead of opening the page.
+        command: 'powershell.exe',
+        args: [
+          '-NoProfile',
+          '-NonInteractive',
+          '-WindowStyle',
+          'Hidden',
+          '-Command',
+          `Start-Process -FilePath ${powershellLiteral(href)}`,
+        ],
+      },
+    ]
+  }
+  if (platform === 'darwin') return [{ command: 'open', args: [href] }]
+  return [{ command: 'xdg-open', args: [href] }]
+}
+
+/**
  * Open `url` in the user's default browser, detached and without blocking.
  *
  * Only `http:` / `https:` may be opened: the URL usually comes from an MCP tool
  * argument, so anything else (`file:`, `javascript:`, a bare shell fragment) is
- * rejected before a process is spawned. A failure to spawn is reported as
+ * rejected before a process is spawned. A failure to spawn every launcher is reported as
  * `{ ok: false }` rather than thrown so the caller can still hand the user the
- * URL to open manually.
+ * URL to open manually. A launcher that fails synchronously (missing binary,
+ * EINVAL) falls through to the next candidate.
+ *
+ * The child is spawned with `windowsHide` deliberately left unset: on some Windows builds
+ * it also hides the GUI window the helper process spawns, i.e. the browser never becomes
+ * visible and the sign-in looks like it silently did nothing.
  *
  * @param {string} url
  * @param {{ spawnImpl?: Function, platform?: NodeJS.Platform }} [options]
@@ -183,30 +235,30 @@ export function openExternalUrl(url, { spawnImpl, platform = process.platform } 
   }
 
   const href = parsed.href
-  let command
-  let args
-  if (platform === 'win32') {
-    // `start` treats the first quoted argument as the window title, hence the empty one.
-    command = 'cmd'
-    args = ['/c', 'start', '', href]
-  } else if (platform === 'darwin') {
-    command = 'open'
-    args = [href]
-  } else {
-    command = 'xdg-open'
-    args = [href]
+  const plan = launcherPlan(href, platform)
+  const run = typeof spawnImpl === 'function' ? spawnImpl : spawn
+
+  let launcher = null
+  let lastError
+  for (const candidate of plan) {
+    launcher = candidate.command
+    try {
+      const child = run(candidate.command, candidate.args, { detached: true, stdio: 'ignore' })
+      // `unref` keeps the parent free to exit while the launcher keeps running, and the
+      // `error` listener stops a missing launcher from crashing the server with ENOENT.
+      if (child && typeof child.unref === 'function') child.unref()
+      if (child && typeof child.on === 'function') child.on('error', () => {})
+      return { ok: true, url: href, launcher: candidate.command }
+    } catch (error) {
+      lastError = error
+    }
   }
 
-  const run = typeof spawnImpl === 'function' ? spawnImpl : spawn
-  try {
-    const child = run(command, args, { detached: true, stdio: 'ignore', windowsHide: true })
-    // `unref` keeps the parent free to exit while the launcher keeps running, and the
-    // `error` listener stops a missing launcher from crashing the server with ENOENT.
-    if (child && typeof child.unref === 'function') child.unref()
-    if (child && typeof child.on === 'function') child.on('error', () => {})
-    return { ok: true, url: href, launcher: command }
-  } catch (error) {
-    return { ok: false, url: href, launcher: command, error: messageOf(error) }
+  return {
+    ok: false,
+    url: href,
+    launcher,
+    error: messageOf(lastError || 'no browser launcher available for this platform'),
   }
 }
 
