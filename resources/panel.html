@@ -2320,7 +2320,6 @@ html[data-theme="dark"] {
 
   // deepseek_accounts 在部分宿主未放行；自动回退到 App-only 的 neon_dsh_state。
   async function callAccountsTool(dsAction, appAction, payload) {
-    var p = payload || {};
     var fallbackActions = {
       list: 'accountsList',
       add_apikey: 'accountsAddApiKey',
@@ -2332,10 +2331,19 @@ html[data-theme="dark"] {
       sync_desktop: 'accountsSyncDesktop',
       open_browser: 'accountsOpenBrowser',
     };
-    // 兼容旧的 callAccountsTool({ action: ... }) 调用；新交互使用三参数形式。
+    var p;
     if (dsAction && typeof dsAction === 'object') {
+      // 兼容旧的 callAccountsTool({ action: ... }) 调用；新交互使用三参数形式。
       p = dsAction;
-      appAction = fallbackActions[p.action];
+      appAction = appAction || fallbackActions[p.action];
+    } else if (typeof dsAction === 'string') {
+      // 三参数形式：字符串动作必须写进 p.action，否则宿主按默认的 list 处理，
+      // oauth_start 拿不到 loginId / verificationUri，open_browser 根本不会执行。
+      p = Object.assign({ action: dsAction }, payload || {});
+      // payload 里若自带 action，仍以 dsAction 为准（不改动传入的 payload 对象）。
+      p.action = dsAction;
+    } else {
+      p = payload || {};
     }
     var fallbackAction = appAction || fallbackActions[p.action];
     if (!fallbackAction) throw new Error('不支持的账号操作：' + p.action);

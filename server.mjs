@@ -2062,12 +2062,18 @@ function accountsOpenBrowser({ route, url } = {}) {
   const out = {
     action: 'accountsOpenBrowser',
     ok: !!opened.ok,
+    // Same field accountsOAuthStart reports, so the panel can tell whether a browser
+    // really got launched instead of assuming the backend call was enough.
+    browserOpened: !!opened.ok,
     route: key || null,
     url: opened.url,
     launcher: opened.launcher,
     loginUrl: ACCOUNTS_LOGIN_URLS[key] || null,
   }
-  if (!opened.ok) out.error = opened.error || '无法打开浏览器'
+  if (!opened.ok) {
+    out.browserError = opened.error || null
+    out.error = opened.error || '无法打开浏览器'
+  }
   return out
 }
 

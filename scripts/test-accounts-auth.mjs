@@ -12,6 +12,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import vm from 'node:vm'
 
 import {
   decryptTraeStorageValue,
@@ -669,6 +670,130 @@ async function testServerStdio() {
   }
 }
 
+// ---------- 4. panel / server contract ----------
+
+// Both checks below read the real source and EXECUTE the extracted function against stubs.
+// A plain regex would still pass if the action were dropped at runtime; running it proves
+// what is actually sent to the host.
+function extractFunction(source, signature) {
+  const start = source.indexOf(signature)
+  if (start < 0) throw new Error(`signature not found in source: ${signature}`)
+  // Skip the parameter list first: a destructured parameter (`{ route, url }`) would
+  // otherwise be mistaken for the function body.
+  const open = source.indexOf('(', start)
+  if (open < 0) throw new Error(`parameter list not found: ${signature}`)
+  let parens = 0
+  let close = -1
+  for (let i = open; i < source.length; i += 1) {
+    if (source[i] === '(') parens += 1
+    else if (source[i] === ')') {
+      parens -= 1
+      if (parens === 0) { close = i; break }
+    }
+  }
+  if (close < 0) throw new Error(`unbalanced parameter list: ${signature}`)
+  const begin = source.indexOf('{', close)
+  if (begin < 0) throw new Error(`function body not found: ${signature}`)
+  let depth = 0
+  let mode = null
+  let quote = null
+  for (let i = begin; i < source.length; i += 1) {
+    const ch = source[i]
+    const next = source[i + 1]
+    if (mode === 'line') { if (ch === '\n') mode = null; continue }
+    if (mode === 'block') { if (ch === '*' && next === '/') { mode = null; i += 1 } continue }
+    if (mode === 'string') {
+      if (ch === '\\') { i += 1; continue }
+      if (ch === quote) { mode = null; quote = null }
+      continue
+    }
+    if (ch === '/' && next === '/') { mode = 'line'; i += 1; continue }
+    if (ch === '/' && next === '*') { mode = 'block'; i += 1; continue }
+    if (ch === '"' || ch === "'" || ch === '`') { mode = 'string'; quote = ch; continue }
+    if (ch === '{') { depth += 1; continue }
+    if (ch === '}') {
+      depth -= 1
+      if (depth === 0) return source.slice(start, i + 1)
+    }
+  }
+  throw new Error(`unbalanced function body: ${signature}`)
+}
+
+async function testPanelAndServerContract() {
+  step('4. panel.html / server.mjs contract: dsAction reaches p.action, open_browser reports browserOpened')
+
+  // -- a) panel.html callAccountsTool must forward the string action into p.action --
+  const panelSource = fs.readFileSync(path.join(pluginRoot, 'resources', 'panel.html'), 'utf8')
+  const callSource = extractFunction(panelSource, 'async function callAccountsTool(')
+  const sent = []
+  let dsEnabled = true
+  const callAccountsTool = vm.runInNewContext(`(${callSource})`, {
+    callServerTool: async (tool, args, timeoutMs) => {
+      sent.push({ tool, args, timeoutMs })
+      const ok = tool === 'deepseek_accounts' ? dsEnabled : true
+      return {
+        structuredContent: ok ? { ok: true, tool, action: args.action } : { ok: false, error: tool + ' 未放行' },
+      }
+    },
+    normalizeManageResult: (sc) => (sc && sc.structuredContent) || { ok: false, error: 'empty result' },
+  })
+
+  const payload = { url: 'https://www.codebuddy.cn/login?state=abc&platform=workbuddy' }
+  await callAccountsTool('open_browser', 'accountsOpenBrowser', payload)
+  assert(sent.length === 1 && sent[0].tool === 'deepseek_accounts', 'open_browser goes to deepseek_accounts first')
+  assert(
+    sent[0].args.action === 'open_browser',
+    'the string dsAction is assigned to p.action (it was undefined before the fix, so the host ran "list")',
+  )
+  assert(sent[0].args.url === payload.url && sent[0].args.url.includes('&platform=workbuddy'), 'payload fields are merged next to the action')
+  assert(sent[0].timeoutMs === 15000, 'open_browser keeps the default 15s timeout')
+  assert(!('action' in payload), 'the caller payload object is not mutated')
+  ok('callAccountsTool("open_browser", ...) sends action=open_browser with the caller payload')
+
+  await callAccountsTool('oauth_start', 'accountsOAuthStart', { route: 'workbuddy', region: 'cn' })
+  assert(sent[1].args.action === 'oauth_start', 'oauth_start is forwarded the same way')
+  assert(sent[1].timeoutMs === 25000, 'the oauth_start 25s timeout branch works again (it keys off p.action)')
+  ok('oauth_start / oauth_poll style actions carry their action and the long timeout')
+
+  await callAccountsTool({ action: 'list' })
+  assert(sent[2].args.action === 'list', 'the legacy single-object form still works')
+  await callAccountsTool('oauth_poll', 'accountsOAuthPoll', { action: 'list', route: 'workbuddy', loginId: 'wbo_x' })
+  assert(sent[3].args.action === 'oauth_poll', 'dsAction wins over a stray payload.action')
+  ok('legacy object form unchanged, dsAction always wins')
+
+  dsEnabled = false
+  const fallback = await callAccountsTool('open_browser', 'accountsOpenBrowser', { route: 'doubao' })
+  const last = sent[sent.length - 1]
+  assert(last.tool === 'neon_dsh_state', 'the app-only fallback is used when deepseek_accounts is unavailable')
+  assert(fallback && fallback.tool === 'neon_dsh_state', 'the fallback result is returned')
+  assert(last.args.action === 'accountsOpenBrowser' && last.args.route === 'doubao', 'the fallback maps open_browser -> accountsOpenBrowser')
+  ok('fallback to neon_dsh_state maps open_browser to accountsOpenBrowser')
+
+  // -- b) server.mjs accountsOpenBrowser must report a boolean browserOpened --
+  const serverSource = fs.readFileSync(serverPath, 'utf8')
+  const openSource = extractFunction(serverSource, 'function accountsOpenBrowser(')
+  const sandboxFor = (opened) => vm.runInNewContext(`(${openSource})`, {
+    openExternalUrl: () => opened,
+    ACCOUNTS_LOGIN_URLS: {
+      doubao: 'https://www.doubao.com/',
+      qwenwork: 'https://qianwen.aliyun.com/',
+      workbuddy: 'https://www.codebuddy.cn/',
+      trae: 'https://www.trae.cn/',
+    },
+  })
+
+  const opened = sandboxFor({ ok: true, url: 'https://www.doubao.com/', launcher: 'powershell.exe' })({ route: 'doubao' })
+  assert(opened.browserOpened === true && typeof opened.browserOpened === 'boolean', 'a successful launch reports browserOpened===true')
+  assert(opened.ok === true && opened.url === 'https://www.doubao.com/', 'the launch result is still returned')
+  const failed = sandboxFor({ ok: false, url: 'https://www.doubao.com/', launcher: 'explorer.exe', error: 'spawn ENOENT' })({ route: 'doubao' })
+  assert(failed.browserOpened === false && typeof failed.browserOpened === 'boolean', 'a failed launch reports browserOpened===false')
+  assert(failed.ok === false && failed.browserError === 'spawn ENOENT', 'browserError carries the launcher failure')
+  let noTarget = null
+  try { sandboxFor({ ok: true })({}) } catch (err) { noTarget = err }
+  assert(noTarget && /url/.test(noTarget.message), 'no url and no known route still throws')
+  ok('accountsOpenBrowser returns browserOpened (boolean) plus browserError on failure')
+}
+
 // ---------- runner ----------
 
 async function main() {
@@ -677,6 +802,7 @@ async function main() {
     ['WorkBuddy browser OAuth', testWorkbuddyOAuth],
     ['Trae local client sync', testTraeSync],
     ['server.mjs stdio integration', testServerStdio],
+    ['panel / server contract', testPanelAndServerContract],
   ]
   for (const [name, fn] of cases) {
     try {
