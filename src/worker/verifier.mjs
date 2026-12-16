@@ -73,11 +73,22 @@ function terminateProcessTree(child) {
     } catch {}
   }
 
-  try { child.kill('SIGTERM') } catch {}
+  // POSIX: the child is spawned in its own process group (PGID === child.pid),
+  // so signal the whole group to kill the shell and any grandchildren that
+  // would otherwise keep stdout/stderr pipes open.
+  try {
+    process.kill(-child.pid, 'SIGTERM')
+  } catch {
+    try { child.kill('SIGTERM') } catch {}
+  }
   // A command may ignore SIGTERM. Escalate without keeping the event loop alive
   // indefinitely if the shell never emits close/error.
   const escalation = setTimeout(() => {
-    try { child.kill('SIGKILL') } catch {}
+    try {
+      process.kill(-child.pid, 'SIGKILL')
+    } catch {
+      try { child.kill('SIGKILL') } catch {}
+    }
   }, KILL_ESCALATION_MS)
   escalation.unref?.()
   return escalation
@@ -122,6 +133,7 @@ function runOne(command, workDir, defaultTimeoutMs, env, maxOutputChars) {
         cwd,
         shell: true,
         windowsHide: true,
+        detached: process.platform !== 'win32',
         env: env ?? process.env,
       })
     } catch (error) {
