@@ -1312,6 +1312,107 @@ async function testPoolRotationAndCheckin() {
     assert(noneUsable.ok === false && noneUsable.accountId === null, 'an all-expired pool selects nothing')
     ok('selectBestPoolAccount ranks by credit and skips expired / token-less / spent accounts')
 
+    // -- a2) expiring credit is spent FIRST, and only then does the balance decide --
+    // Credit that lapses unspent is simply lost, so a small balance about to expire must be used
+    // before a large one that never expires — while two accounts with no pending expiry keep the
+    // original "highest total wins" order.
+    const dayMs = 86400e3
+    const base = (accountId, total, extra = {}) => ({
+      accountId,
+      accountName: accountId,
+      accessToken: `at-${accountId}`,
+      expiresAtMs: now + 30 * dayMs,
+      total,
+      ...extra,
+    })
+    const rich = base('rich', 10000)
+    const expiringB = base('expiring-b', 200, { expiringSoon: 50, nearestExpiryMs: now + 2 * dayMs })
+    const expiringC = base('expiring-c', 200, { expiringSoon: 40, nearestExpiryMs: now + 1 * dayMs })
+
+    const expiringWins = selectBestPoolAccount({ accounts: [rich, expiringB], nowMs: now })
+    assert(expiringWins.ok === true, 'a pool with an expiring account still selects one')
+    assert(expiringWins.accountId === 'expiring-b',
+      'the account whose 200 credits lapse in 2 days is spent before the 10000 that never expire: ' + JSON.stringify(expiringWins))
+    assert(expiringWins.total === 200, 'the chosen balance is reported: ' + JSON.stringify(expiringWins.total))
+    assert(expiringWins.expiringSoon === 50, 'the chosen expiringSoon is reported: ' + JSON.stringify(expiringWins.expiringSoon))
+    assert(expiringWins.nearestExpiryMs === now + 2 * dayMs, 'the chosen nearestExpiryMs is reported: ' + JSON.stringify(expiringWins.nearestExpiryMs))
+    assert(expiringWins.expiringSoonPreferred === true, 'the selection flags that expiring credit drove the choice')
+
+    const soonestFirst = selectBestPoolAccount({ accounts: [rich, expiringB, expiringC], nowMs: now })
+    assert(soonestFirst.accountId === 'expiring-c',
+      'among two expiring accounts the one lapsing SOONEST wins (1 day before 2 days): ' + JSON.stringify(soonestFirst))
+    const orderInsensitive = selectBestPoolAccount({ accounts: [expiringC, rich, expiringB], nowMs: now })
+    assert(orderInsensitive.accountId === 'expiring-c', 'the row order of the input never decides the choice')
+
+    // expiringSoon alone (no nearestExpiryMs yet) already marks an account as expiring.
+    const expiringNoDeadline = selectBestPoolAccount({
+      accounts: [rich, base('expiring-no-deadline', 200, { expiringSoon: 30 })],
+      nowMs: now,
+    })
+    assert(expiringNoDeadline.accountId === 'expiring-no-deadline',
+      'expiringSoon > 0 alone puts an account ahead of a bigger non-expiring balance: ' + JSON.stringify(expiringNoDeadline))
+    assert(expiringNoDeadline.expiringSoonPreferred === true, 'the flagged account is reported as chosen for its expiring credit')
+    assert(expiringNoDeadline.nearestExpiryMs === null, 'an unknown nearestExpiryMs stays null instead of being invented')
+
+    // The 7-day window: an expiry inside it counts, an expiry beyond it does not.
+    const justInside = selectBestPoolAccount({
+      accounts: [rich, base('inside-window', 200, { nearestExpiryMs: now + 7 * dayMs })],
+      nowMs: now,
+    })
+    assert(justInside.accountId === 'inside-window', 'an expiry inside the 7-day window outranks a bigger balance')
+    const beyondWindow = selectBestPoolAccount({
+      accounts: [rich, base('beyond-window', 200, { nearestExpiryMs: now + 7 * dayMs + 1 })],
+      nowMs: now,
+    })
+    assert(beyondWindow.accountId === 'rich', 'an expiry just OUTSIDE the 7-day window does not outrank the bigger balance')
+    const alreadyLapsed = selectBestPoolAccount({
+      accounts: [rich, base('lapsed', 900, { expiringSoon: 0, nearestExpiryMs: now - dayMs })],
+      nowMs: now,
+    })
+    assert(alreadyLapsed.accountId === 'rich', 'a nearestExpiryMs in the past is not a reason to jump the queue')
+
+    // No pending expiry anywhere: the original balance ranking is untouched.
+    const plainPoor = base('plain-poor', 200)
+    const byBalance = selectBestPoolAccount({ accounts: [plainPoor, rich], nowMs: now })
+    assert(byBalance.accountId === 'rich', 'without expiring credit the highest total still wins (original order): ' + JSON.stringify(byBalance))
+    assert(byBalance.expiringSoonPreferred === false, 'a balance-driven choice is not flagged as expiring')
+    const zeroExpiring = selectBestPoolAccount({
+      accounts: [plainPoor, base('measured-zero', 480, { expiringSoon: 0, nearestExpiryMs: now + 20 * dayMs })],
+      nowMs: now,
+    })
+    assert(zeroExpiring.accountId === 'measured-zero', 'expiringSoon: 0 with a far expiry keeps the balance ranking (480 > 200)')
+
+    // The pool FILE's credit cache carries the same window, so a file-driven choice agrees.
+    const expiryPoolFile = path.join(root, 'pool-expiring', '.workbuddy-pool.cn.json')
+    fs.mkdirSync(path.dirname(expiryPoolFile), { recursive: true })
+    fs.writeFileSync(expiryPoolFile, JSON.stringify({
+      version: 1,
+      accounts: {
+        rich: { accountId: 'rich', accountName: '余额充足', accessToken: 'at-rich', expiresAtMs: now + 30 * dayMs },
+        lapsing: { accountId: 'lapsing', accountName: '临期', accessToken: 'at-lapsing', expiresAtMs: now + 30 * dayMs },
+      },
+      credits: {
+        rich: { atMs: now, credits: { total: 10000, expiringSoon: 0 } },
+        lapsing: { atMs: now, credits: { total: 200, expiringSoon: 50, nearestExpiryMs: now + 2 * dayMs } },
+      },
+    }, null, 2), 'utf8')
+    const fromExpiringFile = selectBestPoolAccount({ poolFile: expiryPoolFile, nowMs: now })
+    assert(fromExpiringFile.accountId === 'lapsing',
+      'the pool file credit cache is enough to prefer the expiring balance: ' + JSON.stringify(fromExpiringFile))
+    // The dispatch path passes its own rows (id / token / total); the expiry window still comes
+    // from the pool file, so the same account is chosen there too.
+    const fromRows = selectBestPoolAccount({
+      poolFile: expiryPoolFile,
+      nowMs: now,
+      accounts: [
+        { accountId: 'rich', accessToken: 'at-rich', expiresAtMs: now + 30 * dayMs, total: 10000 },
+        { accountId: 'lapsing', accessToken: 'at-lapsing', expiresAtMs: now + 30 * dayMs, total: 200 },
+      ],
+    })
+    assert(fromRows.accountId === 'lapsing',
+      'caller rows without expiry fields are enriched from the pool file cache: ' + JSON.stringify(fromRows))
+    ok('selectBestPoolAccount spends expiring credit first (soonest expiry first), then falls back to the balance order')
+
     // -- b) the same choice from a pool FILE (the `credits` cache is the ranking input) --
     const poolDir = path.join(root, 'pool')
     fs.mkdirSync(poolDir, { recursive: true })

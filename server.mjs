@@ -4551,6 +4551,37 @@ function deleteCustomProvider({ route } = {}) {
 
 // ---------- per-dispatch overlay (context window) ----------
 
+// Physical per-channel context ceiling (tokens). A dispatch that asks for more than the channel
+// can physically hold is rejected upstream with HTTP 400 ("context length exceeded") and the run
+// dies with zero tool calls, so the local dispatch layer clamps it and reports a warning instead.
+// Custom (custom-api) channels are user-defined and have no known physical ceiling.
+const ROUTE_CONTEXT_WINDOW_CAPS = Object.freeze({
+  trae: 350000,
+  doubao: 131072,
+  workbuddy: 1000000,
+  qwenwork: 1000000,
+  apikey: 1000000,
+  account: 1000000,
+})
+
+// Clamp a requested per-dispatch context window to the channel's physical ceiling.
+// Returns `{ contextWindow, clamped, warning }`; never throws, never blocks the dispatch.
+function clampContextWindowForRoute(route, contextWindow) {
+  const unchanged = { contextWindow, clamped: false, warning: null }
+  const key = String(route || '').trim().toLowerCase()
+  if (!key || !Object.prototype.hasOwnProperty.call(ROUTE_CONTEXT_WINDOW_CAPS, key)) return unchanged
+  const requested = toFiniteNumber(contextWindow)
+  if (requested === null || requested <= 0) return unchanged
+  const cap = ROUTE_CONTEXT_WINDOW_CAPS[key]
+  const normalized = Math.round(requested)
+  if (normalized <= cap) return unchanged
+  return {
+    contextWindow: cap,
+    clamped: true,
+    warning: `contextWindow ${normalized} 超出 ${key} 通道物理上限 ${cap}，已自动钳制为 ${cap}`,
+  }
+}
+
 function buildBudgetOverlay(route, model, contextWindow) {
   const { key, pluginId, meta } = resolveConnectorMeta(route)
   const yaml = loadYaml()
@@ -5220,6 +5251,9 @@ async function runWorker(input, opts = {}) {
     task, taskFile, workDir, sessionId, route, model, thinkingEffort, contextWindow,
     dryRun, noContract, timeoutMs,
   } = input || {}
+  // Context-window clamp warnings are collected here and merged into whatever report this
+  // dispatch ends up returning (success, cancellation or spawn failure), never blocking the run.
+  const contextWindowWarnings = []
   // Same-channel account failover, step 1: point the pool's rotation at a usable account
   // BEFORE the worker reads it. A pool whose current account expired or ran dry would
   // otherwise be selected again and fail exactly like the previous attempt. A healthy (or
@@ -5289,8 +5323,13 @@ async function runWorker(input, opts = {}) {
       cleanup()
       return { ok: false, error: `contextWindow override is not supported for route '${route || 'auto'}'` }
     }
+    // A window above the channel's physical ceiling is a guaranteed upstream 400, so clamp it
+    // locally and keep the dispatch alive with a warning instead of failing the whole run.
+    const clampedCtx = clampContextWindowForRoute(route, contextWindow)
+    const effectiveContextWindow = clampedCtx.contextWindow
+    if (clampedCtx.clamped && clampedCtx.warning) contextWindowWarnings.push(clampedCtx.warning)
     try {
-      const text = buildBudgetOverlay(route, model, contextWindow)
+      const text = buildBudgetOverlay(route, model, effectiveContextWindow)
       tmpOverlayFile = path.join(os.tmpdir(), `neon-dsh-overlay-${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}.yml`)
       fs.writeFileSync(tmpOverlayFile, text, 'utf8')
       pushValueArg('OverlayFile', tmpOverlayFile)
@@ -5391,6 +5430,7 @@ async function runWorker(input, opts = {}) {
       quotaAfter: null,
       quotaDelta: null,
     }
+    if (contextWindowWarnings.length) cancelledReport.warnings = [...contextWindowWarnings]
     if (!options.keepActiveOnRetry) finishJob(jobId, 'cancelled', cancelledReport)
     return cancelledReport
   }
@@ -5426,6 +5466,7 @@ async function runWorker(input, opts = {}) {
       quotaAfter: null,
       quotaDelta: null,
     }
+    if (contextWindowWarnings.length) spawnErrReport.warnings = [...contextWindowWarnings]
     if (!options.keepActiveOnRetry) finishJob(jobId, 'failed', spawnErrReport)
     return spawnErrReport
   }
@@ -5502,6 +5543,10 @@ async function runWorker(input, opts = {}) {
   report.quotaBefore = quotaBefore
   report.quotaAfter = quotaAfter
   report.quotaDelta = quotaDelta
+  if (contextWindowWarnings.length) {
+    const existingWarnings = Array.isArray(report.warnings) ? report.warnings : []
+    report.warnings = [...existingWarnings, ...contextWindowWarnings]
+  }
   return report
 }
 
@@ -6571,5 +6616,6 @@ rl.on('line', async (line) => {
 rl.on('close', () => {})
 
 // Test hook: scripts/test-v17.mjs imports this module (stdin closed, so the JSON-RPC loop
-// exits immediately) to exercise the worker-output parser against real noise fixtures.
-export { parseWorkerJsonOutput }
+// exits immediately) to exercise the worker-output parser against real noise fixtures and the
+// per-channel context-window clamp.
+export { parseWorkerJsonOutput, clampContextWindowForRoute }

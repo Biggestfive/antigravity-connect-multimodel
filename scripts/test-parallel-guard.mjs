@@ -422,6 +422,9 @@ try {
       eq(fs.readFileSync(path.join(repo, 'docs', 'guide.md'), 'utf8'), '# local wip\n', '越界改动未覆盖仓库 WIP')
       assert(!fs.existsSync(path.join(repo, 'src', 'panel', 'evil.js')), '越界新增未写入仓库')
       assert(gitOk(repo, ['status', '--porcelain']).includes('D README.md'), 'git 已识别删除')
+      // This WIP only existed to prove out-of-scope isolation; remove it before
+      // later unrestricted-sync tests so it is not a real concurrent edit.
+      fs.writeFileSync(path.join(repo, 'docs', 'guide.md'), '# guide\n')
 
       eq(res.cleaned, true, 'worktree 已清理')
       assert(!fs.existsSync(wt), 'worktree 目录已移除')
@@ -447,6 +450,65 @@ try {
       eq(fs.readFileSync(path.join(repo, 'src', 'panel', 'view.js'), 'utf8'), 'export const view = 2\n', '内容已回写')
       eq(res.cleaned, true, '清理完成')
       eq(worktreeMetaLeftovers(), [], '无元数据残留')
+    })
+
+    test('并发修改同一文件不同行：三方自动合并并保留双方改动', () => {
+      const rel = 'src/panel/concurrent-lines.mjs'
+      fs.writeFileSync(path.join(repo, rel), 'top = 1\nmiddle = 2\nbottom = 3\n')
+      commitAll(repo, 'add concurrent line merge fixture')
+      const info = createWorktreeForTask({ repoDir: repo, taskId: 'merge-lines' })
+      const wt = info.worktreeDir
+      fs.writeFileSync(path.join(repo, rel), 'top = 10\nmiddle = 2\nbottom = 3\n')
+      fs.writeFileSync(path.join(wt, rel), 'top = 1\nmiddle = 2\nbottom = 30\n')
+
+      const res = syncAndCleanupWorktree({
+        repoDir: repo,
+        worktreeDir: wt,
+        allowPaths: ['src/panel/'],
+        baseCommit: info.baseCommit,
+      })
+
+      eq(res.errors, [], '自动合并没有执行错误')
+      eq(res.mergedFiles, [rel], '该文件通过三方合并回写')
+      eq(res.syncedFiles, [rel], '合并成功计入 syncedFiles')
+      eq(res.copiedFiles, [], '并发合并不应走裸拷贝')
+      eq(res.mergeConflicts, [], `不同行修改不构成冲突：${JSON.stringify(res.mergeConflicts)}`)
+      eq(fs.readFileSync(path.join(repo, rel), 'utf8'), 'top = 10\nmiddle = 2\nbottom = 30\n', '主仓与子任务改动均保留')
+      eq(gitOk(repo, ['ls-files', '--unmerged', '--', rel]), '', '真实索引没有冲突阶段')
+      eq(res.cleaned, true, 'worktree 已清理')
+      assert(!fs.existsSync(wt), 'worktree 目录已移除')
+    })
+
+    test('并发修改同一行：上报冲突且不覆盖主仓，worktree 仍清理', () => {
+      const rel = 'src/panel/concurrent-conflict.mjs'
+      fs.writeFileSync(path.join(repo, rel), 'const shared = "base"\n')
+      commitAll(repo, 'add concurrent conflict fixture')
+      const info = createWorktreeForTask({ repoDir: repo, taskId: 'merge-conflict' })
+      const wt = info.worktreeDir
+      const mainContent = 'const shared = "main"\n'
+      fs.writeFileSync(path.join(repo, rel), mainContent)
+      fs.writeFileSync(path.join(wt, rel), 'const shared = "subagent"\n')
+
+      const res = syncAndCleanupWorktree({
+        repoDir: repo,
+        worktreeDir: wt,
+        allowPaths: ['src/panel/'],
+        baseCommit: info.baseCommit,
+      })
+
+      eq(res.errors, [], '冲突被结构化上报而非执行异常')
+      eq(res.mergedFiles, [], '冲突文件没有合并成功')
+      eq(res.syncedFiles, [], '冲突文件没有同步')
+      eq(res.copiedFiles, [], '冲突文件没有裸拷贝')
+      eq(res.mergeConflicts.length, 1, '准确上报一个冲突')
+      eq(res.mergeConflicts[0].file, rel, '冲突文件路径准确')
+      assert(typeof res.mergeConflicts[0].reason === 'string' && res.mergeConflicts[0].reason.length > 0, '冲突包含原因')
+      eq(fs.readFileSync(path.join(repo, rel), 'utf8'), mainContent, '主仓库文件保持原状')
+      eq(gitOk(repo, ['ls-files', '--unmerged', '--', rel]), '', '失败合并不污染真实索引')
+      eq(gitOk(repo, ['status', '--porcelain', '--', rel]), ` M ${rel}\n`, '主仓仍只有原本的未提交修改')
+      eq(res.cleaned, true, '冲突后 worktree 仍完整清理')
+      assert(!fs.existsSync(wt), 'worktree 目录已移除')
+      eq(worktreeMetaLeftovers(), [], 'worktree 元数据无残留')
     })
 
     test('未显式传 baseCommit 时通过 holder 标记自动发现', () => {

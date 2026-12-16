@@ -382,7 +382,7 @@ export function attributeParallelChanges(results, tasks) {
  * Pipes are unusable in restricted sandboxes (spawn fails with EPERM), so file
  * descriptors keep this module working there.
  */
-function runGit(cwd, args, { timeout = GIT_TIMEOUT_MS } = {}) {
+function runGit(cwd, args, { timeout = GIT_TIMEOUT_MS, env } = {}) {
   const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'acm-git-io-'))
   const outPath = path.join(outDir, 'stdout.bin')
   const errPath = path.join(outDir, 'stderr.bin')
@@ -401,6 +401,7 @@ function runGit(cwd, args, { timeout = GIT_TIMEOUT_MS } = {}) {
         GIT_ASKPASS: 'echo',
         GIT_OPTIONAL_LOCKS: '0',
         GIT_PAGER: 'cat',
+        ...env,
       },
       stdio: ['ignore', outFd, errFd],
     })
@@ -653,8 +654,124 @@ function collectWorktreeChanges({ worktreeDir, baseCommit }) {
     .map(([p, statusKind]) => ({ path: p, status: statusKind, deleted: statusKind === 'deleted' }))
 }
 
+/**
+ * Compare a working-tree file with its base blob using git's clean filters, so
+ * core.autocrlf does not make an unchanged checkout look like a concurrent edit.
+ */
+function worktreeFileMatchesBase(repoDir, dest, rel, baseCommit) {
+  const base = runGit(repoDir, ['rev-parse', '--verify', `${baseCommit}:${rel}`])
+  if (base.status !== 0) return false
+  const current = runGit(repoDir, ['hash-object', '--path', rel, dest])
+  if (current.status !== 0) {
+    const err = new Error(`无法比较主仓库文件（failed to hash ${rel}）：${(current.stderr || '').trim()}`)
+    err.code = 'GIT_COMMAND_FAILED'
+    throw err
+  }
+  return current.text.trim() === base.text.trim()
+}
+
+/**
+ * Three-way merge one changed path without ever staging changes in the real
+ * repository. A private index copy lets `git apply --3way --cached` use the
+ * repository's current index as its merge base while leaving both the user's
+ * staging area and working file untouched until the merge is known to succeed.
+ * On failure the caller reports the conflict instead of copying over concurrent
+ * work; on success the merged blob is materialized from the private index.
+ * @returns {{merged: boolean, reason?: string}}
+ */
+function mergeConcurrentWorktreeChange({ repoDir, worktreeDir, dest, rel, baseCommit, deleted, result }) {
+  const baseFile = runGit(repoDir, ['rev-parse', '--verify', `${baseCommit}:${rel}`])
+  if (baseFile.status !== 0) {
+    return { merged: false, reason: `baseCommit 中不存在该文件（missing from baseCommit）：${(baseFile.stderr || '').trim()}` }
+  }
+
+  const ioDir = fs.mkdtempSync(path.join(os.tmpdir(), 'acm-git-merge-'))
+  const patchPath = path.join(ioDir, 'change.patch')
+  const privateIndex = path.join(ioDir, 'index')
+  const original = safeLstat(dest)
+  let originalBytes = null
+  try {
+    // A symlink/directory is rejected by the caller; keep a complete snapshot
+    // as a final safeguard in case materializing a successful merge fails.
+    originalBytes = fs.readFileSync(dest)
+    const diff = runGit(worktreeDir, [
+      'diff', '--binary', '--full-index', '--no-ext-diff', '--no-color',
+      '--no-renames', baseCommit, '--', rel,
+    ])
+    if (diff.status !== 0 || diff.stdout.length === 0) {
+      return {
+        merged: false,
+        reason: `生成 diff 补丁失败（failed to build patch）：${(diff.stderr || diff.text || `exit ${diff.status}`).trim()}`,
+      }
+    }
+    fs.writeFileSync(patchPath, diff.stdout)
+
+    const indexPath = runGit(repoDir, ['rev-parse', '--git-path', 'index'])
+    if (indexPath.status !== 0) {
+      return { merged: false, reason: `无法定位仓库索引（failed to locate index）：${(indexPath.stderr || '').trim()}` }
+    }
+    fs.copyFileSync(path.resolve(repoDir, indexPath.text.trim()), privateIndex)
+
+    // --cached normally checks only the index, which still contains the base
+    // version. Put the current working-tree blob into the private index first
+    // so the three-way merge also sees edits made concurrently in the main repo.
+    const current = runGit(repoDir, ['hash-object', '-w', '--path', rel, dest])
+    if (current.status !== 0) {
+      return { merged: false, reason: `记录主仓库当前内容失败（failed to record current blob）：${(current.stderr || '').trim()}` }
+    }
+    const mode = original.mode & 0o111 ? '100755' : '100644'
+    const indexed = runGit(repoDir, ['update-index', '--add', '--cacheinfo', `${mode},${current.text.trim()},${rel}`], {
+      env: { GIT_INDEX_FILE: privateIndex },
+    })
+    if (indexed.status !== 0) {
+      return { merged: false, reason: `更新临时索引失败（failed to update private index）：${(indexed.stderr || '').trim()}` }
+    }
+    const applied = runGit(repoDir, ['apply', '--3way', '--cached', '--whitespace=nowarn', patchPath], {
+      env: { GIT_INDEX_FILE: privateIndex },
+    })
+    if (applied.status === 0) {
+      if (deleted) {
+        fs.unlinkSync(dest)
+        return { merged: true }
+      }
+      const merged = runGit(repoDir, ['show', `:${rel}`], {
+        env: { GIT_INDEX_FILE: privateIndex },
+      })
+      if (merged.status !== 0) {
+        return {
+          merged: false,
+          reason: `读取合并结果失败（failed to read merged blob）：${(merged.stderr || '').trim()}`,
+        }
+      }
+      fs.writeFileSync(dest, merged.stdout)
+      return { merged: true }
+    }
+
+    // Restore both content and executable bits; the real index was never touched.
+    fs.writeFileSync(dest, originalBytes)
+    if (!IS_WINDOWS) {
+      try { fs.chmodSync(dest, original.mode & 0o777) } catch {}
+    }
+    return {
+      merged: false,
+      reason: `git apply --3way 合并失败（three-way apply failed）：${(applied.stderr || applied.text || `exit ${applied.status}`).trim()}`,
+    }
+  } catch (err) {
+    if (originalBytes !== null) {
+      try {
+        fs.writeFileSync(dest, originalBytes)
+        if (!IS_WINDOWS) fs.chmodSync(dest, original.mode & 0o777)
+      } catch {}
+    }
+    result.errors.push(`${rel}：三方合并失败（three-way merge failed）：${asString(err && err.message || err)}`)
+    return { merged: false, reason: asString(err && err.message || err) }
+  } finally {
+    try { fs.rmSync(ioDir, { recursive: true, force: true }) } catch {}
+  }
+}
+
 /** Copy/delete the in-scope changed files from the worktree into the real repo. */
-function applyWorktreeChanges({ repoDir, worktreeDir, allowPaths, changes, result }) {
+function applyWorktreeChanges({ repoDir, worktreeDir, allowPaths, changes, baseCommit, result }) {
   const repoRoot = path.resolve(repoDir)
   const wtRoot = path.resolve(worktreeDir)
   const applied = new Set()
@@ -686,18 +803,41 @@ function applyWorktreeChanges({ repoDir, worktreeDir, allowPaths, changes, resul
       continue
     }
 
+    let destStat = null
     try {
+      destStat = safeLstat(dest)
+      if (destStat && (destStat.isSymbolicLink() || destStat.isDirectory())) {
+        result.blockedPaths.push({ path: rel, reason: destStat.isDirectory() ? 'dest-is-directory' : 'dest-symlink' })
+        continue
+      }
+
+      // The main repo changed this path while the isolated task was running.
+      // Merge instead of copying; a conflict must leave the main repo untouched.
+      if (baseCommit && destStat) {
+        let matchesBase = false
+        try {
+          matchesBase = worktreeFileMatchesBase(repoDir, dest, rel, baseCommit)
+        } catch (err) {
+          result.errors.push(`${rel}：${asString(err && err.message || err)}`)
+          continue
+        }
+        if (!matchesBase) {
+          const merge = mergeConcurrentWorktreeChange({
+            repoDir, worktreeDir, dest, rel, baseCommit,
+            deleted: change.deleted, result,
+          })
+          if (merge.merged) {
+            result.mergedFiles.push(rel)
+            applied.add(rel)
+          } else {
+            result.mergeConflicts.push({ file: rel, reason: merge.reason })
+          }
+          continue
+        }
+      }
+
       if (change.deleted) {
-        const destStat = safeLstat(dest)
         if (!destStat) continue
-        if (destStat.isDirectory()) {
-          result.blockedPaths.push({ path: rel, reason: 'dest-is-directory' })
-          continue
-        }
-        if (destStat.isSymbolicLink()) {
-          result.blockedPaths.push({ path: rel, reason: 'dest-symlink' })
-          continue
-        }
         fs.unlinkSync(dest)
         result.deletedFiles.push(rel)
         applied.add(rel)
@@ -717,11 +857,6 @@ function applyWorktreeChanges({ repoDir, worktreeDir, allowPaths, changes, resul
         result.blockedPaths.push({ path: rel, reason: 'symlink' })
         continue
       }
-      const destStat = safeLstat(dest)
-      if (destStat && (destStat.isSymbolicLink() || destStat.isDirectory())) {
-        result.blockedPaths.push({ path: rel, reason: destStat.isDirectory() ? 'dest-is-directory' : 'dest-symlink' })
-        continue
-      }
       fs.mkdirSync(path.dirname(dest), { recursive: true })
       fs.copyFileSync(src, dest)
       if (!IS_WINDOWS) {
@@ -738,6 +873,8 @@ function applyWorktreeChanges({ repoDir, worktreeDir, allowPaths, changes, resul
   result.copiedFiles = [...new Set(result.copiedFiles)].sort()
   result.deletedFiles = [...new Set(result.deletedFiles)].sort()
   result.skippedOutOfScope = [...new Set(result.skippedOutOfScope)].sort()
+  result.mergedFiles = [...new Set(result.mergedFiles)].sort()
+  result.mergeConflicts.sort((a, b) => (a.file < b.file ? -1 : a.file > b.file ? 1 : 0))
 }
 
 /**
@@ -837,6 +974,7 @@ function cleanupTaskBranch(repoDir, branchName, headSha, result) {
  * @returns {{
  *   repoDir: string, worktreeDir: string,
  *   syncedFiles: string[], copiedFiles: string[], deletedFiles: string[],
+ *   mergedFiles: string[], mergeConflicts: Array<{file: string, reason: string}>,
  *   skippedOutOfScope: string[],
  *   blockedPaths: Array<{path: string, reason: string}>,
  *   errors: string[], branchDeleted: boolean, cleaned: boolean,
@@ -859,6 +997,8 @@ export function syncAndCleanupWorktree({ repoDir, worktreeDir, allowPaths, branc
     syncedFiles: [],
     copiedFiles: [],
     deletedFiles: [],
+    mergedFiles: [],
+    mergeConflicts: [],
     skippedOutOfScope: [],
     blockedPaths: [],
     errors: [],
@@ -872,7 +1012,11 @@ export function syncAndCleanupWorktree({ repoDir, worktreeDir, allowPaths, branc
     if (headRes.status === 0) headSha = headRes.text.trim()
 
     const changes = collectWorktreeChanges({ worktreeDir: wt, baseCommit })
-    applyWorktreeChanges({ repoDir: repo, worktreeDir: wt, allowPaths, changes, result })
+    const resolvedBaseCommit = resolveBaseCommit({ worktreeDir: wt, baseCommit })
+    applyWorktreeChanges({
+      repoDir: repo, worktreeDir: wt, allowPaths, changes,
+      baseCommit: resolvedBaseCommit, result,
+    })
   } catch (err) {
     result.errors.push(asString(err && err.message || err))
   } finally {

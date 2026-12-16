@@ -8,6 +8,7 @@
 //   5. Windows .ps1 UTF-8 BOM contract, BOM preservation & AST syntax validation
 //   6. SKILL.md documentation completeness
 //   7. dsh-worker.ps1 single-line JSON report (-Compress) & parseWorkerJsonOutput noise resilience
+//   8. per-channel contextWindow physical-ceiling clamp (trae 350000 / doubao 131072 / 1000000)
 import { spawn, execFileSync } from 'node:child_process'
 import path from 'node:path'
 import os from 'node:os'
@@ -358,6 +359,60 @@ console.log(JSON.stringify(out))
   console.log('[OK] 7. parseWorkerJsonOutput recovers the last JSON report through multi-line non-JSON noise')
 }
 
+// 8. Per-channel context-window clamp: asking for more than the channel can physically hold is a
+// guaranteed upstream HTTP 400 (zero tool calls, whole dispatch lost), so it must be clamped
+// locally with a warning instead of being passed through verbatim.
+function testContextWindowClamp() {
+  const cases = [
+    { route: 'trae', contextWindow: 1000000, expected: 350000, clamped: true },
+    { route: 'trae', contextWindow: 120000, expected: 120000, clamped: false },
+    { route: 'doubao', contextWindow: 200000, expected: 131072, clamped: true },
+    { route: 'doubao', contextWindow: 131072, expected: 131072, clamped: false },
+    { route: 'workbuddy', contextWindow: 1200000, expected: 1000000, clamped: true },
+    { route: 'qwenwork', contextWindow: 500000, expected: 500000, clamped: false },
+    { route: 'qwenwork', contextWindow: 1000000, expected: 1000000, clamped: false },
+    { route: 'apikey', contextWindow: 2000000, expected: 1000000, clamped: true },
+    { route: 'account', contextWindow: 1000000, expected: 1000000, clamped: false },
+    // Unknown / custom channels have no known physical ceiling: pass the request through untouched.
+    { route: 'my-custom-route', contextWindow: 5000000, expected: 5000000, clamped: false },
+  ]
+
+  const probe = `
+const { clampContextWindowForRoute } = await import(${JSON.stringify(pathToFileURL(serverPath).href)})
+const cases = ${JSON.stringify(cases)}
+const out = cases.map((c) => ({ route: c.route, requested: c.contextWindow, result: clampContextWindowForRoute(c.route, c.contextWindow) }))
+console.log(JSON.stringify(out))
+`
+  const raw = execFileSync(process.execPath, ['--input-type=module', '-e', probe], {
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+    env: {
+      ...process.env,
+      NEON_DSH_ROUTES: tmpRoutesDir,
+      NEON_DSH_DATA_DIR: tmpDataDir,
+      NEON_DSH_DESKTOP_HOME: tmpDesktopHome,
+    },
+  })
+  const lastLine = raw.trim().split(/\r?\n/).pop()
+  let results
+  try { results = JSON.parse(lastLine) } catch { throw new Error('clampContextWindowForRoute probe produced no JSON line: ' + raw.slice(0, 500)) }
+  assert(Array.isArray(results) && results.length === cases.length, `clamp probe case count ${results && results.length} !== ${cases.length}`)
+
+  for (const [i, c] of cases.entries()) {
+    const res = results[i] && results[i].result
+    const label = `${c.route}/${c.contextWindow}`
+    assert(res && typeof res === 'object', `${label}: clamp returned ${JSON.stringify(res)}`)
+    assert(res.contextWindow === c.expected, `${label}: expected contextWindow ${c.expected}, got ${JSON.stringify(res.contextWindow)}`)
+    assert(res.clamped === c.clamped, `${label}: expected clamped=${c.clamped}, got ${JSON.stringify(res.clamped)}`)
+    if (c.clamped) {
+      assert(typeof res.warning === 'string' && res.warning.includes(String(c.expected)) && res.warning.includes(c.route), `${label}: warning must name the route and the cap, got ${JSON.stringify(res.warning)}`)
+    } else {
+      assert(res.warning === null, `${label}: expected no warning, got ${JSON.stringify(res.warning)}`)
+    }
+  }
+  console.log('[OK] 8. clampContextWindowForRoute: trae 1000000 -> 350000 + warning, qwenwork 500000 untouched')
+}
+
 async function runMcpTests() {
   const child = spawn(process.execPath, [serverPath], {
     stdio: ['pipe', 'pipe', 'pipe'],
@@ -407,6 +462,30 @@ async function runMcpTests() {
     })
     assert(ctxRes.isError === false && ctxRes.structuredContent?.overlayUsed === true, 'buildBudgetOverlay handled - insert: qwenwork.yml; got ' + JSON.stringify(ctxRes))
     console.log('[OK] 3B. server.mjs: deepseek_models / manage_models / buildBudgetOverlay support - insert:')
+
+    // 3C. contextWindow over the channel's physical ceiling is clamped (not sent upstream) and
+    // reported as a warning; an in-range window must stay untouched and warn about nothing.
+    const clampTrae = await rpc('tools/call', {
+      name: 'deepseek_code',
+      arguments: { workDir: pluginRoot, route: 'trae', model: 'deepseek-v4.1-flash', contextWindow: 1000000, task: 'ctx clamp trae', dryRun: true },
+    })
+    const clampTraeRep = clampTrae.structuredContent || {}
+    assert(clampTrae.isError === false && clampTraeRep.overlayUsed === true, 'trae dryRun built overlay; got ' + JSON.stringify(clampTraeRep))
+    const traeWarnings = Array.isArray(clampTraeRep.warnings) ? clampTraeRep.warnings : []
+    assert(
+      traeWarnings.some((w) => typeof w === 'string' && w.includes('350000') && w.includes('trae')),
+      'trae contextWindow 1000000 clamped to 350000 with warning; got ' + JSON.stringify(traeWarnings),
+    )
+
+    const clampQwen = await rpc('tools/call', {
+      name: 'deepseek_code',
+      arguments: { workDir: pluginRoot, route: 'qwenwork', model: 'deepseek-flash', contextWindow: 500000, task: 'ctx no clamp qwenwork', dryRun: true },
+    })
+    const clampQwenRep = clampQwen.structuredContent || {}
+    assert(clampQwen.isError === false && clampQwenRep.overlayUsed === true, 'qwenwork dryRun built overlay; got ' + JSON.stringify(clampQwenRep))
+    const qwenWarnings = Array.isArray(clampQwenRep.warnings) ? clampQwenRep.warnings : []
+    assert(qwenWarnings.length === 0, 'qwenwork contextWindow 500000 kept as-is without clamp warning; got ' + JSON.stringify(qwenWarnings))
+    console.log('[OK] 3C. runWorker clamps trae 1000000 -> 350000 (warning) and keeps qwenwork 500000 as-is')
 
     // 1A. async single dispatch + wait
     const t0 = Date.now()
@@ -598,6 +677,7 @@ try {
   testSyncRoutesInsert()
   testPs1BomAndSkill()
   testWorkerJsonOutputParser()
+  testContextWindowClamp()
   await runMcpTests()
   console.log('\nALL V1.7 TESTS PASSED!')
 } catch (err) {

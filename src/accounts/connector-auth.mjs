@@ -2220,7 +2220,13 @@ function readPoolRotation(poolFile) {
   }
 }
 
-/** One rotation candidate in the shape a choice needs; `total` stays null when unknown. */
+/**
+ * One rotation candidate in the shape a choice needs.
+ *
+ * `total` stays null when the balance was never measured; `expiringSoon` (how much of it is about
+ * to be written off) and `nearestExpiryMs` (when the earliest package lapses) stay null when
+ * unknown, so "no expiring credit known" and "expiring credit is zero" are distinguishable.
+ */
 function normalizePoolCandidate(row, idHint) {
   if (!isPlainObject(row)) return null
   const accessToken = vaultString(row.accessToken) ?? vaultString(row.token) ?? ''
@@ -2236,12 +2242,17 @@ function normalizePoolCandidate(row, idHint) {
     ?? 0
   const rawTotal = row.total ?? row.totalCredits
   const total = typeof rawTotal === 'number' && Number.isFinite(rawTotal) ? rawTotal : null
+  const rawExpiringSoon = row.expiringSoon
+  const expiringSoon = typeof rawExpiringSoon === 'number' && Number.isFinite(rawExpiringSoon) ? rawExpiringSoon : null
+  const nearestExpiryMs = timeToMs(row.nearestExpiryMs) ?? null
   return {
     accountId,
     accountName: vaultString(row.accountName) ?? vaultString(row.nickname) ?? vaultString(row.uin) ?? null,
     accessToken,
     expiresAtMs,
     total,
+    expiringSoon,
+    nearestExpiryMs,
   }
 }
 
@@ -2251,6 +2262,45 @@ function poolCandidateUsable(row, nowMs = Date.now()) {
   if (typeof row.accessToken !== 'string' || row.accessToken.trim() === '') return false
   if (typeof row.expiresAtMs === 'number' && row.expiresAtMs > 0 && row.expiresAtMs <= nowMs) return false
   return true
+}
+
+/**
+ * The `expiringSoon` / `nearestExpiryMs` a pool document's credit cache records, keyed by
+ * account id. The cache is written by the quota probe (`credits[id].credits`), i.e. it is the
+ * only place a pool file knows which balance is about to lapse.
+ *
+ * @param {object|null|undefined} document a parsed pool / credential file
+ * @returns {Map<string, { expiringSoon?: number, nearestExpiryMs?: number }>}
+ */
+function poolExpiryCacheOf(document) {
+  const byAccount = new Map()
+  if (!isPlainObject(document) || !isPlainObject(document.credits)) return byAccount
+  for (const [rawId, entry] of Object.entries(document.credits)) {
+    if (!isPlainObject(entry) || !isPlainObject(entry.credits)) continue
+    const cached = entry.credits
+    const accountId = String(rawId || '').trim()
+    if (accountId === '') continue
+    const fields = {}
+    if (typeof cached.expiringSoon === 'number' && Number.isFinite(cached.expiringSoon)) {
+      fields.expiringSoon = cached.expiringSoon
+    }
+    const nearestExpiryMs = timeToMs(cached.nearestExpiryMs)
+    if (nearestExpiryMs !== undefined) fields.nearestExpiryMs = nearestExpiryMs
+    if (Object.keys(fields).length) byAccount.set(accountId, fields)
+  }
+  return byAccount
+}
+
+/** Fill the expiry window of `rows` from a credit cache, leaving values the caller supplied. */
+function applyExpiryCache(rows, cache) {
+  if (!(cache instanceof Map) || cache.size === 0) return rows
+  for (const row of rows) {
+    const cached = cache.get(row.accountId)
+    if (!cached) continue
+    if (row.expiringSoon === null && cached.expiringSoon !== undefined) row.expiringSoon = cached.expiringSoon
+    if (row.nearestExpiryMs === null && cached.nearestExpiryMs !== undefined) row.nearestExpiryMs = cached.nearestExpiryMs
+  }
+  return rows
 }
 
 /** Candidates read straight from a pool / credential file (used when the caller has none). */
@@ -2277,7 +2327,7 @@ function poolCandidatesFromFile(poolFile) {
     const cached = isPlainObject(entry) && isPlainObject(entry.credits) ? entry.credits : undefined
     if (cached && typeof cached.total === 'number') row.total = cached.total
   }
-  return rows
+  return applyExpiryCache(rows, poolExpiryCacheOf(document))
 }
 
 /** The candidate list a caller brought, else the one its pool file holds. */
@@ -2288,7 +2338,10 @@ function poolCandidateList({ poolFile, accounts }) {
       const candidate = normalizePoolCandidate(row, `index-${index}`)
       if (candidate) rows.push(candidate)
     }
-    return rows
+    // The caller's rows usually carry only id / token / expiry, while the pool file records the
+    // credit expiry window its quota probe measured. Reading it here keeps "spend the expiring
+    // credit first" reachable through the normal dispatch path (which passes `accounts`).
+    return applyExpiryCache(rows, poolExpiryCacheOf(readJsonDocumentFile(poolFile)))
   }
   return poolCandidatesFromFile(poolFile)
 }
@@ -2303,25 +2356,80 @@ function writePoolRotation(poolFile, accountId, atMs = Date.now()) {
   return { accountId, atMs }
 }
 
+/** Credit lapsing within this window is "expiring soon" and is spent first (7 days). */
+export const POOL_EXPIRING_WINDOW_MS = 7 * 86400 * 1000
+
+/**
+ * The expiry prospect of one candidate, as a ranking key.
+ *
+ * `pending` is true when the account is known to hold credit that lapses: either the probe
+ * measured `expiringSoon > 0`, or its earliest package expires inside
+ * {@link POOL_EXPIRING_WINDOW_MS}. `expiryRank` turns "no known expiry" into a value that sorts
+ * after every real timestamp, so an account whose expiry is unknown is only preferred among
+ * pending accounts when nothing else is pending.
+ *
+ * @param {object} row a normalized candidate
+ * @param {number} nowMs
+ * @returns {{ pending: boolean, expiringSoon: number, expiryRank: number }}
+ */
+function poolExpiringProspect(row, nowMs) {
+  const expiringSoon = typeof row.expiringSoon === 'number' && Number.isFinite(row.expiringSoon) ? row.expiringSoon : 0
+  const nearestExpiryMs = typeof row.nearestExpiryMs === 'number' && Number.isFinite(row.nearestExpiryMs) ? row.nearestExpiryMs : null
+  const insideWindow = nearestExpiryMs !== null
+    && nearestExpiryMs > nowMs
+    && nearestExpiryMs - nowMs <= POOL_EXPIRING_WINDOW_MS
+  return {
+    pending: expiringSoon > 0 || insideWindow,
+    expiringSoon,
+    expiryRank: nearestExpiryMs === null ? Number.MAX_SAFE_INTEGER : nearestExpiryMs,
+  }
+}
+
 /**
  * Choose the account a dispatch should serve from one pool.
  *
- * Preference order: a live token (`accessToken` present, not expired) with credit left
- * (`total > 0`), highest `total` first; then, when no account has credit, the first live one.
+ * Only a live token (`accessToken` present, not expired) may be chosen at all.
+ *
+ * Among the candidates that still hold credit (`total > 0`) the order is:
+ *   1. credit that is about to lapse first — an account with `expiringSoon > 0`, or whose
+ *      `nearestExpiryMs` falls inside {@link POOL_EXPIRING_WINDOW_MS}, outranks every account
+ *      without a pending expiry; several pending accounts rank by `nearestExpiryMs` ascending
+ *      (soonest first), then by `expiringSoon` descending (most at risk first);
+ *   2. otherwise the highest `total` first (the original behaviour).
+ *
+ * Using the soonest-lapsing credit first is what stops it from being written off unspent; it
+ * never picks a cheaper account over a richer one when neither is about to expire. When nothing
+ * measures positive, the first live account is returned (also unchanged).
+ *
  * `preferredId` wins over the ranking as long as it satisfies the same "healthy" test — the
  * caller's own pick must never drag a spent / expired account back in.
  *
- * @param {{ poolFile?: string, accounts?: object[], preferredId?: string }} [options]
+ * @param {{ poolFile?: string, accounts?: object[], preferredId?: string, nowMs?: number }} [options]
  * @returns {{ ok: boolean, accountId: string|null, accountName: string|null,
- *   total: number|null, expiresAtMs: number|null, candidateCount: number,
- *   usableCount: number, error?: string }}
+ *   total: number|null, expiresAtMs: number|null, expiringSoon: number|null,
+ *   nearestExpiryMs: number|null, expiringSoonPreferred: boolean,
+ *   candidateCount: number, usableCount: number, error?: string }}
  */
-export function selectBestPoolAccount({ poolFile, accounts, preferredId } = {}) {
+export function selectBestPoolAccount({ poolFile, accounts, preferredId, nowMs } = {}) {
   const rows = poolCandidateList({ poolFile, accounts })
-  const now = Date.now()
+  const now = typeof nowMs === 'number' && Number.isFinite(nowMs) ? nowMs : Date.now()
   const usable = rows.filter((row) => poolCandidateUsable(row, now))
   const byTotalDesc = (left, right) => (right.total ?? -1) - (left.total ?? -1)
-  const withCredit = usable.filter((row) => typeof row.total === 'number' && row.total > 0).sort(byTotalDesc)
+  const prospects = new Map()
+  for (const row of usable) prospects.set(row, poolExpiringProspect(row, now))
+  const byExpiringPriority = (left, right) => {
+    const a = prospects.get(left)
+    const b = prospects.get(right)
+    if (a.pending !== b.pending) return a.pending ? -1 : 1
+    if (a.pending) {
+      if (a.expiryRank !== b.expiryRank) return a.expiryRank - b.expiryRank
+      if (a.expiringSoon !== b.expiringSoon) return b.expiringSoon - a.expiringSoon
+    }
+    return byTotalDesc(left, right)
+  }
+  const withCredit = usable
+    .filter((row) => typeof row.total === 'number' && row.total > 0)
+    .sort(byExpiringPriority)
   const preferred = String(preferredId || '').trim()
   const preferredRow = preferred === '' ? null : usable.find((row) => row.accountId === preferred) || null
 
@@ -2330,12 +2438,16 @@ export function selectBestPoolAccount({ poolFile, accounts, preferredId } = {}) 
   else if (withCredit.length) chosen = withCredit[0]
   else if (usable.length) chosen = usable[0]
 
+  const chosenProspect = chosen ? prospects.get(chosen) : undefined
   const result = {
     ok: chosen !== null,
     accountId: chosen ? chosen.accountId : null,
     accountName: chosen ? chosen.accountName : null,
     total: chosen ? chosen.total : null,
     expiresAtMs: chosen ? chosen.expiresAtMs : null,
+    expiringSoon: chosen ? (typeof chosen.expiringSoon === 'number' ? chosen.expiringSoon : null) : null,
+    nearestExpiryMs: chosen ? (typeof chosen.nearestExpiryMs === 'number' ? chosen.nearestExpiryMs : null) : null,
+    expiringSoonPreferred: chosenProspect ? chosenProspect.pending : false,
     candidateCount: rows.length,
     usableCount: usable.length,
   }
