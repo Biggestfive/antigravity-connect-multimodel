@@ -178,46 +178,83 @@ async function testWorkbuddyOAuth() {
   // `cmd /c start` used to eat, truncating the sign-in URL at "state=abc".
   const oauthUrl = 'https://www.codebuddy.cn/login?state=abc&platform=workbuddy'
   const win = openExternalUrl(oauthUrl, { platform: 'win32', spawnImpl })
-  assert(win.ok === true && win.launcher === 'rundll32.exe', 'windows launcher is rundll32.exe')
-  assert(launches[0].cmd === 'rundll32.exe', 'windows never spawns cmd.exe for a URL')
-  assert(launches[0].args.length === 2, 'rundll32 receives exactly two args (entry point + url)')
-  assert(launches[0].args[0] === 'url.dll,FileProtocolHandler', 'rundll32 gets the FileProtocolHandler entry point')
-  assert(launches[0].args[1] === oauthUrl, 'the OAuth url is passed through verbatim, `&` included')
-  assert(launches[0].args[1].includes('&') && launches[0].args[1].includes('platform=workbuddy'), 'the `&` query separator survives (no shell re-parsing)')
+  assert(win.ok === true && win.launcher === 'powershell.exe', 'windows launcher prefers powershell.exe Start-Process')
+  assert(launches.length === 1, 'the preferred windows launcher is the only one spawned when it works')
+  assert(launches[0].cmd === 'powershell.exe', 'windows never spawns cmd.exe for a URL (and never needs a fallback here)')
+  const winArgs = launches[0].args
+  assert(winArgs.includes('-NoProfile') && winArgs.includes('-NonInteractive'), 'powershell runs without profile or interaction')
+  assert(winArgs[winArgs.length - 2] === '-Command', 'powershell receives one -Command script')
+  assert(
+    winArgs[winArgs.length - 1] === `Start-Process -FilePath '${oauthUrl}'`,
+    'powershell gets the OAuth url as a quoted literal, so `-Command` cannot split it at `&`',
+  )
+  assert(winArgs[winArgs.length - 1].includes('&') && winArgs[winArgs.length - 1].includes('platform=workbuddy'), 'the `&` query separator survives (no shell re-parsing)')
   assert(launches[0].opts.detached === true && launches[0].opts.stdio === 'ignore', 'launcher is detached and silent')
   assert(launches[0].opts.windowsHide !== true, 'windowsHide is not set (it can suppress the browser window)')
-
-  // -- rundll32 unavailable -> powershell.exe Start-Process fallback, url quoted as a literal --
-  const fallbackCalls = []
-  const fallbackSpawn = (cmd, args, opts) => {
-    fallbackCalls.push({ cmd, args, opts })
-    if (cmd === 'rundll32.exe') throw new Error('spawn rundll32.exe ENOENT')
-    return { unref() {}, on() {} }
-  }
-  const fallback = openExternalUrl(oauthUrl, { platform: 'win32', spawnImpl: fallbackSpawn })
-  assert(fallback.ok === true && fallback.launcher === 'powershell.exe', 'a throwing rundll32 falls back to powershell.exe')
-  assert(fallbackCalls.length === 2 && fallbackCalls[0].cmd === 'rundll32.exe' && fallbackCalls[1].cmd === 'powershell.exe', 'the fallback is only spawned after rundll32 throws')
-  const psArgs = fallbackCalls[1].args
-  assert(psArgs.includes('-NoProfile') && psArgs.includes('-NonInteractive'), 'powershell runs without profile or interaction')
-  assert(psArgs[psArgs.length - 2] === '-Command', 'powershell receives the fallback as one -Command script')
-  assert(
-    psArgs[psArgs.length - 1] === `Start-Process -FilePath '${oauthUrl}'`,
-    'powershell gets the url as a quoted literal, so `-Command` cannot split it at `&`',
-  )
-  assert(fallbackCalls[1].opts.windowsHide !== true, 'the powershell fallback also keeps the browser window visible')
 
   // A URL may legitimately contain a quote (href keeps it); it must be doubled inside the
   // PowerShell literal instead of terminating it early.
   const quotedCalls = []
   const quotedSpawn = (cmd, args) => {
     quotedCalls.push({ cmd, args })
-    if (cmd === 'rundll32.exe') throw new Error('spawn rundll32.exe ENOENT')
     return { unref() {}, on() {} }
   }
-  const apostrophe = openExternalUrl("https://example.com/a'b?x=1&y=2", { platform: 'win32', spawnImpl: quotedSpawn })
-  assert(apostrophe.ok === true, 'a url containing an apostrophe still launches')
-  const escaped = quotedCalls[0].args[1].replace(/'/g, "''")
-  assert(quotedCalls[1].args[quotedCalls[1].args.length - 1] === `Start-Process -FilePath '${escaped}'`, 'an apostrophe in the url is doubled for the PowerShell literal')
+  const apostropheUrl = "https://example.com/a'b?x=1&y=2"
+  const apostrophe = openExternalUrl(apostropheUrl, { platform: 'win32', spawnImpl: quotedSpawn })
+  assert(apostrophe.ok === true && apostrophe.launcher === 'powershell.exe', 'a url containing an apostrophe still launches via powershell.exe')
+  assert(quotedCalls.length === 1, 'no fallback needed for the apostrophe url')
+  const expectedLiteral = `Start-Process -FilePath '${apostropheUrl.replace(/'/g, "''")}'`
+  assert(
+    quotedCalls[0].args[quotedCalls[0].args.length - 1] === expectedLiteral,
+    'an apostrophe in the url is doubled for the PowerShell literal',
+  )
+  assert(!quotedCalls[0].args[quotedCalls[0].args.length - 1].endsWith(`a'b'`), 'the literal does not terminate at the embedded quote')
+
+  // -- powershell.exe unavailable -> rundll32.exe FileProtocolHandler fallback --
+  const dwCalls = []
+  const dwSpawn = (cmd, args, opts) => {
+    dwCalls.push({ cmd, args, opts })
+    if (cmd === 'powershell.exe') throw new Error('spawn powershell.exe ENOENT')
+    return { unref() {}, on() {} }
+  }
+  const dwFallback = openExternalUrl(oauthUrl, { platform: 'win32', spawnImpl: dwSpawn })
+  assert(dwFallback.ok === true && dwFallback.launcher === 'rundll32.exe', 'a throwing powershell.exe falls back to rundll32.exe')
+  assert(dwCalls.length === 2 && dwCalls[0].cmd === 'powershell.exe' && dwCalls[1].cmd === 'rundll32.exe', 'rundll32 is only spawned after powershell.exe throws')
+  assert(dwCalls[1].args.length === 2, 'rundll32 receives exactly two args (entry point + url)')
+  assert(dwCalls[1].args[0] === 'url.dll,FileProtocolHandler', 'rundll32 gets the FileProtocolHandler entry point')
+  assert(dwCalls[1].args[1] === oauthUrl, 'the OAuth url is passed through verbatim to rundll32, `&` included')
+  assert(dwCalls[1].opts.detached === true && dwCalls[1].opts.stdio === 'ignore', 'the rundll32 fallback is detached and silent')
+  assert(dwCalls[1].opts.windowsHide !== true, 'the rundll32 fallback also keeps the browser window visible')
+
+  // -- powershell.exe + rundll32.exe unavailable -> explorer.exe last resort --
+  const exCalls = []
+  const exSpawn = (cmd, args, opts) => {
+    exCalls.push({ cmd, args, opts })
+    if (cmd === 'powershell.exe' || cmd === 'rundll32.exe') throw new Error(`spawn ${cmd} ENOENT`)
+    return { unref() {}, on() {} }
+  }
+  const exFallback = openExternalUrl(oauthUrl, { platform: 'win32', spawnImpl: exSpawn })
+  assert(exFallback.ok === true && exFallback.launcher === 'explorer.exe', 'a throwing rundll32.exe falls back to explorer.exe')
+  assert(exCalls.length === 3, 'the last resort is only reached after both earlier launchers threw')
+  assert(
+    exCalls.map((call) => call.cmd).join(',') === 'powershell.exe,rundll32.exe,explorer.exe',
+    'the windows launcher order is powershell.exe -> rundll32.exe -> explorer.exe',
+  )
+  assert(exCalls[2].args.length === 1 && exCalls[2].args[0] === oauthUrl, 'explorer.exe receives the url as its only argument')
+  assert(exCalls[2].opts.detached === true && exCalls[2].opts.stdio === 'ignore', 'the explorer fallback is detached and silent')
+  assert(exCalls[2].opts.windowsHide !== true, 'the explorer fallback also keeps the browser window visible')
+
+  // -- every windows launcher throwing is reported, not thrown --
+  const deadCalls = []
+  const deadSpawn = (cmd, args, opts) => {
+    deadCalls.push({ cmd, args, opts })
+    throw new Error(`spawn ${cmd} ENOENT`)
+  }
+  const dead = openExternalUrl(oauthUrl, { platform: 'win32', spawnImpl: deadSpawn })
+  assert(dead.ok === false && /ENOENT/.test(dead.error), 'all windows launchers failing is reported as ok:false')
+  assert(dead.launcher === 'explorer.exe', 'the reported launcher is the last one tried')
+  assert(deadCalls.length === 3, 'all three windows launchers were attempted')
+  ok('win32 launcher order: powershell.exe -> rundll32.exe -> explorer.exe, url never shell-parsed, failures reported')
 
   const mac = openExternalUrl('https://example.com/', { platform: 'darwin', spawnImpl })
   assert(mac.launcher === 'open' && launches[1].cmd === 'open' && launches[1].args[0] === 'https://example.com/', 'macOS launcher is open')
@@ -227,7 +264,7 @@ async function testWorkbuddyOAuth() {
   assert(launches[2].opts.windowsHide !== true, 'linux launcher is not window-hidden')
   const broken = openExternalUrl('https://example.com/', { platform: 'linux', spawnImpl: () => { throw new Error('no xdg-open') } })
   assert(broken.ok === false && /no xdg-open/.test(broken.error), 'a missing launcher is reported, not thrown')
-  ok('browser launcher: http(s)-only, rundll32 (not cmd) on win32, open / xdg-open elsewhere, no windowsHide, failures reported')
+  ok('browser launcher: http(s)-only, powershell.exe first on win32 (rundll32 / explorer fallbacks, never cmd), open / xdg-open elsewhere, no windowsHide, failures reported')
 }
 
 // ---------- 2. Trae local client decryption + sync ----------

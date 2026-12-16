@@ -2642,6 +2642,42 @@ html[data-theme="dark"] {
     return '<a href="' + esc(uri) + '" data-oauth-url="' + esc(uri) + '" target="_blank" rel="noopener noreferrer">' + esc(uri) + '</a>';
   }
 
+  async function copyTextWithFallback(text) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      try {
+        await navigator.clipboard.writeText(text);
+        return true;
+      } catch (err) {
+        // 非安全上下文或剪贴板权限受限时，继续使用隐藏文本框兜底。
+      }
+    }
+    var textarea = document.createElement('textarea');
+    textarea.value = text;
+    textarea.setAttribute('readonly', '');
+    textarea.style.position = 'fixed';
+    textarea.style.top = '-9999px';
+    textarea.style.left = '-9999px';
+    document.body.appendChild(textarea);
+    try {
+      textarea.select();
+      textarea.setSelectionRange(0, text.length);
+      return document.execCommand('copy');
+    } catch (err) {
+      return false;
+    } finally {
+      document.body.removeChild(textarea);
+    }
+  }
+
+  function workbuddyOAuthWaitingHtml(browserOpened, verificationUri, attempts) {
+    return (browserOpened ? '已打开浏览器，' : '') + '请在页面中完成扫码/授权登录…<br>若浏览器未自动弹出，请点击或复制此链接：' + oauthVerificationLink(verificationUri) +
+      '<div class="acct-actions" style="margin-top:8px">' +
+        '<button class="btn btn--sm" type="button" data-oauth-copy="' + esc(verificationUri) + '">📋 复制授权链接</button>' +
+        '<button class="btn btn--sm" type="button" data-oauth-reopen="' + esc(verificationUri) + '">🌐 重新打开</button>' +
+      '</div>' +
+      (typeof attempts === 'number' ? '<br><span class="hint">正在等待授权（' + attempts + ' / 180）…</span>' : '');
+  }
+
   function showWorkbuddyLogin(runId) {
     var box = $('loginGuideBox');
     box.innerHTML = '<div class="callout login-guide"><div class="login-guide-body">' +
@@ -2667,18 +2703,26 @@ html[data-theme="dark"] {
     });
     $('wbOAuthStatus').addEventListener('click', async function (event) {
       var link = event.target && event.target.closest ? event.target.closest('[data-oauth-url]') : null;
-      if (!link) return;
-      event.preventDefault();
-      var url = link.getAttribute('data-oauth-url');
-      var opened = await openExternalLink(url);
-      try {
-        await callAccountsTool('open_browser', 'accountsOpenBrowser', { url: url });
-      } catch (err) {
-        // 前端已尝试打开；后端兜底失败时保留可复制链接即可。
+      var copyBtn = event.target && event.target.closest ? event.target.closest('[data-oauth-copy]') : null;
+      var reopenBtn = event.target && event.target.closest ? event.target.closest('[data-oauth-reopen]') : null;
+      if (copyBtn) {
+        var copied = await copyTextWithFallback(copyBtn.getAttribute('data-oauth-copy'));
+        showToast(copied ? '已复制授权链接' : '复制失败，请手动选择并复制授权链接', copied ? 'ok' : 'warn');
+        return;
       }
-      if (!opened) showToast('浏览器可能未能自动打开，请复制授权链接到浏览器中继续。', 'warn');
+      if (reopenBtn) {
+        var reopenUrl = reopenBtn.getAttribute('data-oauth-reopen');
+        try { await openExternalLink(reopenUrl); } catch (err) {}
+        try { await callAccountsTool('open_browser', 'accountsOpenBrowser', { url: reopenUrl }); } catch (err) {}
+        return;
+      }
+      if (!link) return;
+      // 保留原生 <a target="_blank"> 导航，同时异步通知宿主，避免拦截 WebView 手势。
+      rpcRequest('ui/open-link', { url: link.getAttribute('data-oauth-url') }, 2000).catch(function () {});
     });
     $('wbOAuthStartBtn').addEventListener('click', async function () {
+      var placeholder = null;
+      try { placeholder = window.open('about:blank', '_blank'); } catch (e) {}
       var startBtn = $('wbOAuthStartBtn');
       var cancelBtn = $('wbOAuthCancelBtn');
       var status = $('wbOAuthStatus');
@@ -2697,7 +2741,10 @@ html[data-theme="dark"] {
         var verificationUri = sc.verificationUri || sc.verification_uri;
         if (!loginId || !verificationUri) throw new Error('OAuth 返回缺少 loginId 或 verificationUri');
         var browserOpened = sc.browserOpened === true;
-        if (!browserOpened) {
+        if (placeholder && !placeholder.closed) {
+          placeholder.location.href = verificationUri;
+          browserOpened = true;
+        } else if (!browserOpened) {
           browserOpened = await openExternalLink(verificationUri);
           if (!browserOpened) {
             try {
@@ -2708,7 +2755,7 @@ html[data-theme="dark"] {
           }
         }
         if (currentRun !== state.loginGuideRun || !document.body.contains(status)) return;
-        status.innerHTML = (browserOpened ? '已打开浏览器，' : '') + '请在页面中完成扫码/授权登录…<br>若浏览器未自动弹出，请点击或复制此链接：' + oauthVerificationLink(verificationUri);
+        status.innerHTML = workbuddyOAuthWaitingHtml(browserOpened, verificationUri);
         cancelBtn.hidden = false;
         var attempts = 0;
         var polling = false;
@@ -2738,8 +2785,7 @@ html[data-theme="dark"] {
               refreshQuota(true);
               return;
             }
-            status.innerHTML = (browserOpened ? '已打开浏览器，' : '') + '请在页面中完成扫码/授权登录…<br>若浏览器未自动弹出，请点击或复制此链接：' + oauthVerificationLink(verificationUri) +
-              '<br><span class="hint">正在等待授权（' + attempts + ' / 180）…</span>';
+            status.innerHTML = workbuddyOAuthWaitingHtml(browserOpened, verificationUri, attempts);
           } catch (err) {
             if (currentRun !== state.loginGuideRun || !document.body.contains(status)) return;
             clearLoginOAuthPolling();
@@ -2753,6 +2799,7 @@ html[data-theme="dark"] {
         state.oauthPollTimer = setInterval(poll, 2000);
         poll();
       } catch (err) {
+        try { if (placeholder && !placeholder.closed) placeholder.close(); } catch (e) {}
         if (currentRun !== state.loginGuideRun || !document.body.contains(status)) return;
         status.innerHTML = '<span style="color:var(--err)">OAuth 登录启动失败：' + esc(err.message) + '</span>';
         cancelBtn.hidden = true;
@@ -2806,13 +2853,39 @@ html[data-theme="dark"] {
     });
   }
 
+  function showConnectorBrowserLink(route, url, btn) {
+    if (!btn || !document.body.contains(btn) || !/^https?:\/\//i.test(url)) return;
+    var existing = document.querySelector('[data-connector-browser-link="' + esc(route) + '"]');
+    if (existing && document.body.contains(existing)) return;
+    var box = document.createElement('div');
+    box.className = 'hint';
+    box.setAttribute('data-connector-browser-link', esc(route));
+    box.style.marginTop = '8px';
+    box.innerHTML = '若浏览器未自动打开，<a href="' + esc(url) + '" data-oauth-url="' + esc(url) + '" target="_blank" rel="noopener noreferrer">点击打开授权链接</a>' +
+      ' <button class="btn btn--xs" type="button" data-connector-copy="' + esc(url) + '">📋 复制链接</button>';
+    box.querySelector('[data-oauth-url]').addEventListener('click', function (event) {
+      rpcRequest('ui/open-link', { url: url }, 2000).catch(function () {});
+    });
+    box.querySelector('[data-connector-copy]').addEventListener('click', async function () {
+      var copied = await copyTextWithFallback(url);
+      showToast(copied ? '已复制授权链接' : '复制失败，请手动选择并复制授权链接', copied ? 'ok' : 'warn');
+    });
+    btn.insertAdjacentElement('afterend', box);
+  }
+
   async function openConnectorBrowser(route, btn) {
+    var backendOpen = callAccountsTool('open_browser', 'accountsOpenBrowser', { route: route }).then(function (result) {
+      return result;
+    }, function () {
+      return null;
+    });
     if (btn) btn.disabled = true;
     try {
-      var sc = await callAccountsTool('open_browser', 'accountsOpenBrowser', { route: route });
+      var sc = await backendOpen;
       if (!sc || sc.ok === false || sc.error) throw new Error((sc && sc.error) || '宿主未返回结果');
       var browserOpened = sc.browserOpened === true;
       if (!browserOpened && sc.url) browserOpened = await openExternalLink(sc.url);
+      if (sc.url) showConnectorBrowserLink(route, sc.url, btn);
       showToast((route === 'doubao' ? '豆包' : '千问办公') +
         (browserOpened ? '网页已打开，请在页面中完成登录' : '未确认浏览器已打开，请检查系统浏览器后重试'),
         browserOpened ? 'ok' : 'warn');

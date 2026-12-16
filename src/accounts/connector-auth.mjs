@@ -173,17 +173,20 @@ function powershellLiteral(value) {
  * Windows MUST NOT go through `cmd /c start`: `cmd.exe` re-parses its command line, so the
  * `&` separators of an OAuth callback URL (`.../login?state=abc&platform=workbuddy`) split
  * it into two commands and the browser opens a truncated URL (or nothing at all).
- * `rundll32 url.dll,FileProtocolHandler` hands the argument straight to ShellExecute, so
- * the URL is never re-parsed by a shell.
+ *
+ * `powershell.exe Start-Process` is tried FIRST because it reaches ShellExecuteEx directly
+ * and is the most reliable path on Windows 10/11: `rundll32 url.dll,FileProtocolHandler`
+ * can exit immediately without opening anything when the default-browser association is
+ * unusual or the session is a restricted/remote desktop — a silent no-op the caller cannot
+ * detect, unlike a missing binary. rundll32 is kept as the second candidate (it needs no
+ * PowerShell runtime) and `explorer.exe <url>` as the last resort, since explorer may hand
+ * the URL to the shell even when both of the others are unavailable.
  */
 function launcherPlan(href, platform) {
   if (platform === 'win32') {
     return [
-      // ShellExecute directly: no cmd.exe, no quoting rules, `&` stays literal.
-      { command: 'rundll32.exe', args: ['url.dll,FileProtocolHandler', href] },
       {
-        // Fallback when rundll32 is unavailable. `Start-Process -FilePath <url>` goes through
-        // ShellExecute just like rundll32; the URL is embedded as a PowerShell *literal*
+        // ShellExecuteEx through PowerShell. The URL is embedded as a PowerShell *literal*
         // because `-Command` receives the remaining argv joined into one line and re-parses
         // it — passing the URL as a bare token makes PowerShell reject the `&`
         // ("The ampersand (&) character is not allowed") instead of opening the page.
@@ -197,6 +200,10 @@ function launcherPlan(href, platform) {
           `Start-Process -FilePath ${powershellLiteral(href)}`,
         ],
       },
+      // ShellExecute directly: no cmd.exe, no quoting rules, `&` stays literal.
+      { command: 'rundll32.exe', args: ['url.dll,FileProtocolHandler', href] },
+      // Last resort: explorer hands the URL to the registered protocol handler.
+      { command: 'explorer.exe', args: [href] },
     ]
   }
   if (platform === 'darwin') return [{ command: 'open', args: [href] }]
