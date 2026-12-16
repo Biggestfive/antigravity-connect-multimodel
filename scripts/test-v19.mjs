@@ -122,6 +122,12 @@ function staticChecks() {
   check(src.includes('loadPanelHtml({'), 'readResource 改用 loadPanelHtml 装配面板')
   check(src.includes('panelDir: PANEL_DIR') && src.includes("const PANEL_DIR = path.join(BASE_DIR, 'resources', 'panel')"), '面板目录指向 resources/panel')
 
+  // -- CI workflow (npm install hardening + timeout-resume suite) --
+  const ciPath = path.join(pluginRoot, '.github', 'workflows', 'ci.yml')
+  const ci = fs.readFileSync(ciPath, 'utf8')
+  check(/\s--force(?:\s|$)/m.test(ci), 'ci.yml 的 npm 安装命令带 --force')
+  check(ci.includes('npm run test:timeout-resume'), 'ci.yml 包含 npm run test:timeout-resume')
+
   // -- package.json --
   const pkg = JSON.parse(fs.readFileSync(packageJsonPath, 'utf8'))
   for (const name of ['test:watchdog', 'test:verifier', 'test:pipeline', 'test:panel', 'test:v19']) {

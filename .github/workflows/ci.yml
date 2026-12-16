@@ -52,11 +52,14 @@ jobs:
           # it does not exist and `npm ci` cannot be used. `yaml` is the only
           # runtime dependency the offline suites need (server.mjs loads it for
           # .credentials.yaml / route parsing); the optional dsh-connect-*
-          # connectors are platform-specific and skipped here.
+          # connectors are platform-specific and skipped here. npm 10 still
+          # validates the peer dependency graph of the optionalDependencies even
+          # with --omit=optional, so `--force` is required to avoid an ERESOLVE
+          # conflict from dsh-connect-trae aborting the install.
           if [ -f package-lock.json ]; then
-            npm ci --omit=optional --ignore-scripts --no-audit --no-fund
+            npm ci --omit=optional --ignore-scripts --no-audit --no-fund --force
           else
-            npm install --omit=optional --ignore-scripts --no-audit --no-fund --no-save
+            npm install --omit=optional --ignore-scripts --no-audit --no-fund --no-save --force
           fi
 
       - name: Syntax-check server.mjs and src/**/*.mjs

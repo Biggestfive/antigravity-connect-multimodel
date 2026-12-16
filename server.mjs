@@ -2232,6 +2232,15 @@ async function runWorker(input, opts = {}) {
     const existingWarnings = Array.isArray(report.warnings) ? report.warnings : []
     report.warnings = [...existingWarnings, ...contextWindowWarnings]
   }
+  // An interrupted / killed worker can return ok:false with an empty error (e.g. the SIGINT
+  // path hands back a partial report without one). Fill in a human-readable reason so a failed
+  // record persisted to jobs/*.json never lands with a blank error field.
+  if (report.ok === false && !report.error && (report.interrupted === true || report.killed === true || report.killReason)) {
+    const reason = report.killReason || 'worker timed out'
+    report.error = report.partialWorkRecovered
+      ? `${reason} (partial work recovered)`
+      : reason
+  }
   return report
 }
 
