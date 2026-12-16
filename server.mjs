@@ -36,10 +36,18 @@ import {
 // Native connector sign-in without the DSH desktop: WorkBuddy browser OAuth,
 // Trae local-client credential decryption, and opening login pages.
 import {
+  checkinDayBeijing,
   fetchWorkbuddyAccountCredits,
+  getCheckinStatus,
+  normalizeTraeAccount,
   normalizeWorkbuddyRegion,
   openExternalUrl,
   readWorkbuddyVaultAccounts,
+  rotatePoolAccount,
+  runDoubaoCheckin,
+  runTraeCheckin,
+  runWorkbuddyCheckin,
+  selectBestPoolAccount,
   traeSyncDesktop,
   workbuddyOAuthPoll,
   workbuddyOAuthStart,
@@ -2454,6 +2462,356 @@ function accountsOpenBrowser({ route, url } = {}) {
   return out
 }
 
+// ---------- same-channel account rotation (+ daily check-in) ----------
+//
+// Two capabilities that share one data source — what the connectors already keep on disk:
+//
+//   1. ROTATION. A WorkBuddy pool (`<DSH home>/.workbuddy-pool.cn.json`) or a Trae credential
+//      file (`<DSH home>/.trae-auth.cn.json`) may hold several accounts while a dispatch is
+//      served by exactly one: the account its `rotation` record names. "Switch account" is
+//      therefore a rewrite of that record — no re-login, no token exchange. It runs before a
+//      dispatch (a spent / expired account would be picked again and fail identically) and
+//      again after a 402 / 401 on the first attempt.
+//
+//   2. CHECK-IN. WorkBuddy, Trae and Doubao each grant a small daily reward which their own
+//      desktop plugin claims on a timer. Without the desktop there is no timer, so this
+//      server claims on the plugins' behalf (see connector-auth) and honours the panel's
+//      `prefs.autoCheckinEnabled` switch.
+const CHECKIN_ROUTES = ['workbuddy', 'trae', 'doubao']
+/** Wait for the MCP handshake / first panel poll before touching the network on startup. */
+const CHECKIN_START_DELAY_MS = 5000
+/** Cross-day sweep interval: long enough to be invisible, short enough to catch midnight. */
+const CHECKIN_SWEEP_INTERVAL_MS = 6 * 60 * 60 * 1000
+
+/** Env kill switch, so a test run never claims a real reward. */
+function autoCheckinDisabled() {
+  const raw = String(process.env.NEON_DSH_AUTO_CHECKIN || '').trim().toLowerCase()
+  return raw === '0' || raw === 'false' || raw === 'off' || raw === 'no'
+}
+
+/** Sanitise a `routes` argument: unknown / duplicate names are dropped, empty means all. */
+function checkinRouteList(value) {
+  if (!Array.isArray(value) || !value.length) return CHECKIN_ROUTES.slice()
+  const out = []
+  for (const raw of value) {
+    const key = String(raw || '').trim().toLowerCase()
+    if (CHECKIN_ROUTES.includes(key) && !out.includes(key)) out.push(key)
+  }
+  return out.length ? out : CHECKIN_ROUTES.slice()
+}
+
+/**
+ * The DSH home the check-in applies to.
+ *
+ * The workbuddy vault is the only per-account store that can live in EITHER home (desktop or
+ * the plugin-owned standalone fallback), so the home actually holding accounts wins; the
+ * effective home is both the tie-breaker and the fallback when nothing is signed in yet.
+ */
+function checkinHome() {
+  const fallback = effectiveDshHome()
+  let best = fallback
+  let bestCount = -1
+  for (const home of workbuddyHomeList()) {
+    let count = 0
+    try {
+      count = fs.readdirSync(path.join(home, 'workbuddy-vault', 'cn'))
+        .filter((name) => /^[0-9a-f]{24}\.json$/.test(name)).length
+    } catch {}
+    if (count > bestCount) {
+      bestCount = count
+      best = home
+    }
+  }
+  return best
+}
+
+/**
+ * Run the daily check-in for the requested channels.
+ *
+ * Channels run SEQUENTIALLY: each performs at most a couple of upstream calls, and a slow or
+ * hanging channel must not delay the ones behind a shared deadline. A channel that throws is
+ * reported as a failed row instead of failing the whole sweep.
+ *
+ * @param {{ routes?: string[], force?: boolean }} [options]
+ * @returns {Promise<{ ok: boolean, day: string, claimed: number, already: number,
+ *   failed: number, routes: object[], checkinStatus: object, checkedAtMs: number }>}
+ */
+async function runAllCheckins({ routes, force = false } = {}) {
+  const wanted = checkinRouteList(routes)
+  const dshHome = checkinHome()
+  const results = []
+  let claimed = 0
+  let already = 0
+  let failed = 0
+
+  for (const route of wanted) {
+    const startedAtMs = Date.now()
+    let res
+    try {
+      if (route === 'workbuddy') res = await runWorkbuddyCheckin({ dshHome, force: !!force })
+      else if (route === 'trae') res = await runTraeCheckin({ dshHome, force: !!force })
+      else res = await runDoubaoCheckin({ dshHome, doubaoLibDir: getDoubaoLibDir(), force: !!force })
+    } catch (err) {
+      res = {
+        ok: false,
+        route,
+        day: checkinDayBeijing(),
+        claimed: 0,
+        already: 0,
+        failed: 1,
+        rows: [],
+        error: String((err && err.message) || err),
+      }
+    }
+    claimed += Number(res.claimed) || 0
+    already += Number(res.already) || 0
+    failed += Number(res.failed) || 0
+    results.push({ ...res, durationMs: Date.now() - startedAtMs })
+  }
+
+  // A granted reward moves the account's balance: any cached quota is now a lie.
+  if (claimed > 0) QUOTA_CACHE = { at: 0, data: null }
+  const status = getCheckinStatus({ dshHome })
+  return {
+    ok: failed === 0,
+    day: status.day,
+    claimed,
+    already,
+    failed,
+    routes: results,
+    checkinStatus: status.routes,
+    checkedAtMs: status.checkedAtMs,
+  }
+}
+
+/** A candidate a dispatch may serve: it carries a token and has not expired. */
+function poolRowUsable(row, nowMs = Date.now()) {
+  if (!row || typeof row !== 'object') return false
+  if (typeof row.accessToken !== 'string' || row.accessToken.trim() === '') return false
+  const expiresAtMs = typeof row.expiresAtMs === 'number' ? row.expiresAtMs : 0
+  return !(expiresAtMs > 0 && expiresAtMs <= nowMs)
+}
+
+/** Measured credit totals by account id, from the last quota sweep (may be empty). */
+function measuredWorkbuddyTotals() {
+  const totals = new Map()
+  const cached = QUOTA_CACHE.data && QUOTA_CACHE.data.workbuddy
+  const rows = cached && Array.isArray(cached.allAccounts) ? cached.allAccounts : []
+  for (const row of rows) {
+    if (!row || typeof row.accountId !== 'string' || row.accountId === '') continue
+    if (typeof row.total === 'number') totals.set(row.accountId, row.total)
+  }
+  return totals
+}
+
+/**
+ * Every WorkBuddy account this machine can serve, with its token and last known credit.
+ *
+ * Three stores can describe the same account (pool file, full-record file, vault), so rows are
+ * de-duplicated by account id AND by token: two ids for one token is the same account, and
+ * "rotate to the other id" would be a rotation in name only.
+ */
+function workbuddyPoolCandidates() {
+  const poolFile = connectorCredentialFile('workbuddy')
+  const pool = readConnectorCredentialJson(poolFile) || {}
+  const credits = pool.credits && typeof pool.credits === 'object' && !Array.isArray(pool.credits) ? pool.credits : {}
+  const measured = measuredWorkbuddyTotals()
+  const rows = []
+  const seenIds = new Set()
+  const seenTokens = new Set()
+
+  const add = (row, idHint) => {
+    if (!row || typeof row !== 'object') return
+    const accountId = String(row.accountId || idHint || '').trim()
+    if (accountId === '' || seenIds.has(accountId)) return
+    const accessToken = String(row.accessToken || row.token || '').trim()
+    if (accessToken !== '' && seenTokens.has(accessToken)) return
+    const cachedCredit = credits[accountId] && typeof credits[accountId] === 'object' ? credits[accountId].credits : null
+    const cachedTotal = cachedCredit && typeof cachedCredit.total === 'number' ? cachedCredit.total : null
+    seenIds.add(accountId)
+    if (accessToken !== '') seenTokens.add(accessToken)
+    rows.push({
+      accountId,
+      accountName: row.accountName || row.nickname || row.uin || null,
+      accessToken,
+      expiresAtMs: firstNumber(row.expiresAtMs, row.accessTokenExpires) ?? 0,
+      total: measured.has(accountId) ? measured.get(accountId) : cachedTotal,
+    })
+  }
+
+  for (const [id, row] of Object.entries(workbuddyPoolAccountMap(pool))) add(row, id)
+
+  // A pool row may only carry an id; `.workbuddy-accounts.json` is where its token lives.
+  const records = readConnectorCredentialJson(workbuddyAccountsFile())
+  const recordRows = Array.isArray(records && records.accounts) ? records.accounts : []
+  const recordById = new Map()
+  for (const row of recordRows) {
+    const id = String((row && (row.accountId || row.uid)) || '').trim()
+    if (id !== '') recordById.set(id, row)
+  }
+  for (const row of rows) {
+    if (row.accessToken !== '') continue
+    const match = recordById.get(row.accountId)
+    if (!match) continue
+    row.accessToken = String(match.accessToken || '').trim()
+    if (!row.expiresAtMs) row.expiresAtMs = firstNumber(match.expiresAtMs) ?? 0
+    if (row.accessToken !== '') seenTokens.add(row.accessToken)
+  }
+  for (const row of recordRows) add(row, String((row && (row.accountId || row.uid)) || ''))
+
+  // The vault holds the freshest token of an account that was signed in natively.
+  for (const home of workbuddyHomeList()) {
+    const read = readWorkbuddyVaultAccounts({ dshHome: home })
+    for (const entry of read.accounts) add(entry, entry.accountId)
+  }
+  return { poolFile, rows }
+}
+
+/** Every Trae account in the credential file, with its token and expiry. */
+function traePoolCandidates() {
+  const poolFile = connectorCredentialFile('trae')
+  const document = readConnectorCredentialJson(poolFile) || {}
+  const rows = []
+  const seenIds = new Set()
+  const seenTokens = new Set()
+  for (const entry of traeCredentialList(document)) {
+    const edition = entry && typeof entry.edition === 'string' && entry.edition !== '' ? entry.edition : 'cn'
+    const account = normalizeTraeAccount(entry, { edition })
+    if (!account || seenIds.has(account.accountId)) continue
+    if (account.accessToken !== '' && seenTokens.has(account.accessToken)) continue
+    seenIds.add(account.accountId)
+    if (account.accessToken !== '') seenTokens.add(account.accessToken)
+    rows.push({
+      accountId: account.accountId,
+      accountName: account.accountName || `Trae ${rows.length + 1}`,
+      accessToken: account.accessToken,
+      expiresAtMs: typeof account.expiresAtMs === 'number' ? account.expiresAtMs : 0,
+      // No credit figure is cached for Trae (its usage endpoint needs a live call).
+      total: firstNumber(entry && entry.total, entry && entry.totalBalance),
+    })
+  }
+  return { poolFile, rows }
+}
+
+function poolCandidatesOf(route) {
+  const key = String(route || '').trim().toLowerCase()
+  if (key === 'workbuddy') return workbuddyPoolCandidates()
+  if (key === 'trae') return traePoolCandidates()
+  return { poolFile: null, rows: [] }
+}
+
+/** The account id a pool file's `rotation` record currently names ('' when it has none). */
+function readRotationAccountId(poolFile) {
+  const document = readConnectorCredentialJson(poolFile)
+  const rotation = document && document.rotation && typeof document.rotation === 'object' ? document.rotation : null
+  if (!rotation) return ''
+  return String(rotation.accountId || '').trim()
+}
+
+/**
+ * Make sure the pool's rotation names a USABLE account before a dispatch reads it.
+ *
+ * A rotated-away, expired or spent account is replaced; a healthy one is left alone (this runs
+ * on every attempt, so it must be a no-op in the common case). The "best account" selection
+ * decides whether a replacement even exists — with nothing usable there is nothing to switch
+ * to, and the dispatch is left to report the real upstream failure.
+ */
+function ensureHealthyPoolRotation(route) {
+  const { poolFile, rows } = poolCandidatesOf(route)
+  if (!poolFile || !rows.length) return { ok: true, rotated: false, reason: 'no-pool' }
+  const current = readRotationAccountId(poolFile)
+  if (current === '') return { ok: true, rotated: false, reason: 'no-rotation' }
+  const currentRow = rows.find((row) => row.accountId === current) || null
+  const currentHealthy = !!currentRow
+    && poolRowUsable(currentRow)
+    && !(typeof currentRow.total === 'number' && currentRow.total <= 0)
+  if (currentHealthy) return { ok: true, rotated: false, accountId: current }
+
+  const best = selectBestPoolAccount({ poolFile, accounts: rows })
+  if (!best.ok) return { ok: false, rotated: false, reason: 'no-usable-account', currentAccountId: current }
+  const rotated = rotatePoolAccount({ poolFile, excludeAccountIds: [current], accounts: rows })
+  if (!rotated.switched) {
+    return { ok: false, rotated: false, reason: rotated.reason || 'no-other-account', currentAccountId: current }
+  }
+  return { ok: true, rotated: true, accountId: rotated.accountId, previousAccountId: current }
+}
+
+/**
+ * Rotate one channel to its next account after a 402 / 401.
+ *
+ * The account that just failed (and every account already tried in this job) is excluded, so a
+ * retry lands somewhere new. Returns null when there is nowhere to go — the caller then falls
+ * back to the ordinary cross-channel path.
+ */
+function rotateSameRouteAccount(route, triedAccountIds) {
+  const { poolFile, rows } = poolCandidatesOf(route)
+  if (!poolFile || !rows.length) return null
+  const tried = triedAccountIds instanceof Set ? triedAccountIds : new Set()
+  const current = readRotationAccountId(poolFile)
+  if (current !== '') tried.add(current)
+  // An account already known to be out of credit is not a retry target: rotating onto it would
+  // reproduce the same 402 and burn the single same-channel attempt for nothing.
+  for (const row of rows) {
+    if (typeof row.total === 'number' && row.total <= 0) tried.add(row.accountId)
+  }
+  const rotated = rotatePoolAccount({ poolFile, excludeAccountIds: [...tried], accounts: rows })
+  if (!rotated.switched) return null
+  tried.add(rotated.accountId)
+  // The cached quota belongs to the account we just left.
+  QUOTA_CACHE = { at: 0, data: null }
+  return rotated
+}
+
+// ---------- automatic daily check-in ----------
+
+let AUTO_CHECKIN_RUNNING = false
+
+/**
+ * One scheduler tick: claim whatever is still outstanding today.
+ *
+ * Only channels that are not `done` are addressed, so the 6-hour heartbeat never re-claims (and
+ * never re-asks the upstream about) a finished day. Everything is wrapped: a background sweep
+ * must never be able to crash the server or reject an unhandled promise.
+ */
+async function autoCheckinTick() {
+  if (AUTO_CHECKIN_RUNNING || autoCheckinDisabled()) return null
+  let prefs = {}
+  try {
+    prefs = readPanelState().prefs || {}
+  } catch {}
+  if (prefs.autoCheckinEnabled === false) return null
+  let status
+  try {
+    status = getCheckinStatus({ dshHome: checkinHome() })
+  } catch {
+    return null
+  }
+  const pending = checkinRouteList(status.pendingRoutes)
+  if (!pending.length) return null
+  AUTO_CHECKIN_RUNNING = true
+  try {
+    return await runAllCheckins({ routes: pending })
+  } catch {
+    return null
+  } finally {
+    AUTO_CHECKIN_RUNNING = false
+  }
+}
+
+// The first attempt waits for the MCP handshake / first panel poll, and both timers are
+// unref'd: a background nicety must never keep the process alive.
+function scheduleAutoCheckin() {
+  if (autoCheckinDisabled()) return
+  try {
+    const firstAttempt = setTimeout(() => { autoCheckinTick().catch(() => {}) }, CHECKIN_START_DELAY_MS)
+    if (typeof firstAttempt.unref === 'function') firstAttempt.unref()
+    const heartbeat = setInterval(() => { autoCheckinTick().catch(() => {}) }, CHECKIN_SWEEP_INTERVAL_MS)
+    if (typeof heartbeat.unref === 'function') heartbeat.unref()
+  } catch {}
+}
+
+scheduleAutoCheckin()
+
 async function collectAccounts() {
   const out = { ok: true, fetchedAt: new Date().toISOString(), accounts: {} }
 
@@ -3917,8 +4275,9 @@ const MODEL_EQUIVALENCE_GROUPS = [
   ['hy4flash-free', 'flash'],
 ]
 
-function classifyFailoverError(report) {
-  if (!report || typeof report !== 'object') return null
+/** Every string an attempt's failure may hide in, joined; '' when it carries none. */
+function failureTextOf(report) {
+  if (!report || typeof report !== 'object') return ''
   const parts = []
   const push = (v) => {
     if (v === undefined || v === null) return
@@ -3931,11 +4290,34 @@ function classifyFailoverError(report) {
   push(report.errors)
   push(report.final)
   push(report.stderrTail)
-  const text = parts.join('\n')
+  return parts.join('\n')
+}
+
+function classifyFailoverError(report) {
+  const text = failureTextOf(report)
   if (!text) return null
   if (/(?:^|[^\d])402(?:[^\d]|$)|hard_credit|insufficient_credit|insufficient credit|quota_exceeded|insufficient_quota|余额不足|积分不足/i.test(text)) return 'credit_402'
   if (/(?:^|[^\d])429(?:[^\d]|$)|soft_rate|rate_limit|rate limit|too many requests|throttl/i.test(text)) return 'rate_limit_429'
   if (/(?:^|[^\d])503(?:[^\d]|$)|(?:^|[^\d])502(?:[^\d]|$)|service unavailable|overloaded/i.test(text)) return 'service_503'
+  return null
+}
+
+/**
+ * Whether a first attempt failed because of the ACCOUNT rather than the channel or the model.
+ *
+ * Those failures are worth retrying on another account of the SAME channel: a spent pool
+ * member (`402` / "credit exhausted") and a revoked / expired credential (`401`) say nothing
+ * about the channel's other accounts, and switching channel would give up the model and the
+ * session affinity for a problem one rotation fixes.
+ */
+function classifyAccountExhaustion(report) {
+  if (!report || typeof report !== 'object') return null
+  const channelClass = classifyFailoverError(report)
+  if (channelClass === 'credit_402') return channelClass
+  const text = failureTextOf(report)
+  if (!text) return null
+  if (/(?:^|[^\d])401(?:[^\d]|$)|unauthorized|invalid[_-]?token|token[ _-]?(?:expired|invalid|revoked)|access[ _-]?token[^\n]{0,24}(?:expired|invalid)|登录(?:状态)?(?:已)?(?:失效|过期)/i.test(text)) return 'auth_401'
+  if (/credit|quota|insufficient|余额|积分/i.test(text)) return 'credit_insufficient'
   return null
 }
 
@@ -4077,6 +4459,47 @@ async function runWorkerWithFallback(input, opts = {}) {
     return cls
   }
   let failReason = recordAttempt(report, currentInput)
+  // Same-channel account failover, step 2: a first attempt that died of 402 / 401 before any
+  // tool call may simply have used an account that ran dry or was revoked. Rotate to the next
+  // account of the SAME channel and retry ONCE there, before the request is handed to a
+  // different channel (which costs the model and the session affinity). No other usable
+  // account, or a second failure, falls through to the ordinary failover below.
+  if (failoverEligible(baseInput, report) && classifyAccountExhaustion(report)) {
+    const routeKey = String(currentInput.route || '').trim().toLowerCase()
+    if (routeKey === 'workbuddy' || routeKey === 'trae') {
+      const liveJob = ACTIVE_JOBS.get(jobId)
+      if (!(liveJob && (liveJob.cancelled || liveJob.status === 'cancelled'))) {
+        const accountReason = classifyAccountExhaustion(report)
+        let rotated = null
+        try {
+          rotated = rotateSameRouteAccount(routeKey, new Set())
+        } catch {}
+        if (rotated) {
+          const retryInput = { ...currentInput }
+          delete retryInput.sessionId
+          if (liveJob) {
+            liveJob.fallbackUsed = true
+            liveJob.lastEvent = `同通道账号轮换(${accountReason}) → ${rotated.accountName || rotated.accountId}`
+          }
+          didFallback = true
+          currentInput = retryInput
+          report = await runWorker(currentInput, {
+            jobId,
+            reuseJob: true,
+            keepActiveOnRetry: true,
+            kind: options.kind || 'single',
+          })
+          const nextReason = recordAttempt(report, currentInput)
+          failReason = failoverEligible(baseInput, report)
+            ? (nextReason || classifyAccountExhaustion(report))
+            : null
+        } else {
+          // Nothing else to rotate to on this channel: let the cross-channel path handle it.
+          failReason = accountReason || failReason
+        }
+      }
+    }
+  }
   if (candidates.length && failoverEligible(baseInput, report) && failReason) {
     for (const cand of candidates) {
       const liveJob = ACTIVE_JOBS.get(jobId)
@@ -4222,6 +4645,16 @@ async function runWorker(input, opts = {}) {
     task, taskFile, workDir, sessionId, route, model, thinkingEffort, contextWindow,
     dryRun, noContract, timeoutMs,
   } = input || {}
+  // Same-channel account failover, step 1: point the pool's rotation at a usable account
+  // BEFORE the worker reads it. A pool whose current account expired or ran dry would
+  // otherwise be selected again and fail exactly like the previous attempt. A healthy (or
+  // absent) rotation is left untouched, so this is a no-op in the common case.
+  if (!dryRun && (route === 'workbuddy' || route === 'trae')) {
+    try {
+      const rotation = ensureHealthyPoolRotation(route)
+      if (rotation && rotation.rotated) QUOTA_CACHE = { at: 0, data: null }
+    } catch {}
+  }
   const clampedTimeout = Math.min(7200000, Math.max(10000, Number(timeoutMs) || 600000))
   // WORKER_MODE === 'node' runs the bundled cross-platform dsh-worker.mjs on process.execPath,
   // which needs no PowerShell (Windows/macOS/Linux). An explicit NEON_DSH_WORKER=*.ps1 keeps
@@ -4886,11 +5319,11 @@ const TOOLS = [
   {
     name: 'deepseek_accounts',
     description:
-      'Show account status for every channel (WorkBuddy pool accounts, QwenWork cn/intl signed-in accounts, Trae credential accounts, Doubao browser session, official DeepSeek API key), or configure logins: add_apikey writes DEEPSEEK_API_KEY to the .env file, qwenwork_pat signs in to QwenWork with a Personal Access Token via the connector CLI, launch_login returns the login method/command/credential path for a route. Native sign-in without the DSH desktop: oauth_start / oauth_poll run the WorkBuddy browser OAuth (start opens the sign-in page and returns loginId, poll persists the account once the user confirms), sync_desktop decrypts and imports the local Trae client login state, open_browser opens a connector login page in the default browser.',
+      'Show account status for every channel (WorkBuddy pool accounts, QwenWork cn/intl signed-in accounts, Trae credential accounts, Doubao browser session, official DeepSeek API key), or configure logins: add_apikey writes DEEPSEEK_API_KEY to the .env file, qwenwork_pat signs in to QwenWork with a Personal Access Token via the connector CLI, launch_login returns the login method/command/credential path for a route. Native sign-in without the DSH desktop: oauth_start / oauth_poll run the WorkBuddy browser OAuth (start opens the sign-in page and returns loginId, poll persists the account once the user confirms), sync_desktop decrypts and imports the local Trae client login state, open_browser opens a connector login page in the default browser. Daily check-in: checkin_status reports today`s WorkBuddy / Trae / Doubao progress (Beijing day), checkin_run claims the daily rewards for the requested channels — both are idempotent per day, so an already claimed day is reported instead of claimed twice.',
     inputSchema: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['list', 'add_apikey', 'qwenwork_pat', 'launch_login', 'oauth_start', 'oauth_poll', 'sync_desktop', 'open_browser'], description: 'list: account status for all channels; add_apikey: store official API key; qwenwork_pat: PAT login; launch_login: login instructions/status for one route; oauth_start: start WorkBuddy browser OAuth; oauth_poll: poll it; sync_desktop: import the local Trae client login; open_browser: open a login page.' },
+        action: { type: 'string', enum: ['list', 'add_apikey', 'qwenwork_pat', 'launch_login', 'oauth_start', 'oauth_poll', 'sync_desktop', 'open_browser', 'checkin_status', 'checkin_run'], description: 'list: account status for all channels; add_apikey: store official API key; qwenwork_pat: PAT login; launch_login: login instructions/status for one route; oauth_start: start WorkBuddy browser OAuth; oauth_poll: poll it; sync_desktop: import the local Trae client login; open_browser: open a login page; checkin_status: today`s WorkBuddy/Trae/Doubao check-in progress; checkin_run: claim today`s daily rewards now.' },
         apiKey: { type: 'string', description: 'DeepSeek API key (action=add_apikey). Never echoed back in full.' },
         siteId: { type: 'string', enum: ['cn', 'intl'], description: 'QwenWork site for action=qwenwork_pat (default cn).' },
         pat: { type: 'string', description: 'QwenWork Personal Access Token (action=qwenwork_pat). Never echoed back in full.' },
@@ -4899,6 +5332,12 @@ const TOOLS = [
         loginId: { type: 'string', description: 'action=oauth_poll: the loginId returned by action=oauth_start.' },
         openBrowser: { type: 'boolean', description: 'action=oauth_start: open the sign-in page in the default browser (default true).' },
         url: { type: 'string', description: 'action=open_browser: explicit http(s) URL; omit to open the default login page of `route`.' },
+        routes: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'action=checkin_run: channels to check in (workbuddy / trae / doubao). Omit to run every installed channel.',
+        },
+        force: { type: 'boolean', description: 'action=checkin_run: re-check accounts already done today (default false).' },
       },
       required: ['action'],
       additionalProperties: false,
@@ -4940,7 +5379,7 @@ const TOOLS = [
   {
     name: 'neon_dsh_state',
     description:
-      'App-only tool to read/write panel preferences and dispatch history. Also acts as the app-visible fallback for model-catalog management (manageModelsList / manageModelsSet) when the host has not enabled the regular deepseek_manage_models tool, and for connector checks/updates and route sync (connectorsCheck / connectorsUpdate / syncRoutes) when the host has not enabled deepseek_connectors / deepseek_sync_routes. Third-party OpenAI/Anthropic/Gemini-compatible endpoints are managed here too: customProviderList / customProviderScan (auto-discover models from /models) / customProviderSave (persist channel + enabled models + context/effort, regenerate routes/<route>.yml) / customProviderDelete. The planner/executor/reviewer orchestration record is read/written here as well (getOrchestration / saveOrchestration) so the app-only panel can manage presets. Account/credential login has an app-only fallback here too: accountsList / accountsAddApiKey / accountsQwenworkPat / accountsLaunchLogin / accountsSaveCredential (manual import of a WorkBuddy pool or Trae auth credential), plus native sign-in that needs no DSH desktop: accountsOAuthStart / accountsOAuthPoll (WorkBuddy browser OAuth: start returns a sign-in URL and opens the browser, poll completes it and persists the account), accountsSyncDesktop (decrypt and import the local Trae client`s login state), accountsOpenBrowser (open a connector login page in the default browser). API keys are stored in <DSH_HOME>/.env and only ever returned masked.',
+      'App-only tool to read/write panel preferences and dispatch history. Also acts as the app-visible fallback for model-catalog management (manageModelsList / manageModelsSet) when the host has not enabled the regular deepseek_manage_models tool, and for connector checks/updates and route sync (connectorsCheck / connectorsUpdate / syncRoutes) when the host has not enabled deepseek_connectors / deepseek_sync_routes. Third-party OpenAI/Anthropic/Gemini-compatible endpoints are managed here too: customProviderList / customProviderScan (auto-discover models from /models) / customProviderSave (persist channel + enabled models + context/effort, regenerate routes/<route>.yml) / customProviderDelete. The planner/executor/reviewer orchestration record is read/written here as well (getOrchestration / saveOrchestration) so the app-only panel can manage presets. Account/credential login has an app-only fallback here too: accountsList / accountsAddApiKey / accountsQwenworkPat / accountsLaunchLogin / accountsSaveCredential (manual import of a WorkBuddy pool or Trae auth credential), plus native sign-in that needs no DSH desktop: accountsOAuthStart / accountsOAuthPoll (WorkBuddy browser OAuth: start returns a sign-in URL and opens the browser, poll completes it and persists the account), accountsSyncDesktop (decrypt and import the local Trae client`s login state), accountsOpenBrowser (open a connector login page in the default browser). Daily check-in lives here as well: checkinStatus reads today`s WorkBuddy / Trae / Doubao progress from disk (no network) and checkinRun claims the daily rewards for `routes` (default: every installed channel; `force` re-checks accounts already recorded done). API keys are stored in <DSH_HOME>/.env and only ever returned masked.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -4953,6 +5392,7 @@ const TOOLS = [
             'getOrchestration', 'saveOrchestration',
             'accountsList', 'accountsAddApiKey', 'accountsQwenworkPat', 'accountsLaunchLogin', 'accountsSaveCredential',
             'accountsOAuthStart', 'accountsOAuthPoll', 'accountsSyncDesktop', 'accountsOpenBrowser',
+            'checkinStatus', 'checkinRun',
           ],
         },
         prefs: { type: 'object' },
@@ -5037,6 +5477,15 @@ const TOOLS = [
         url: {
           type: 'string',
           description: 'accountsOpenBrowser: explicit http(s) URL to open. Omit to open the default login page of `route` (doubao / qwenwork / workbuddy / trae).',
+        },
+        routes: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'checkinRun: channels to check in (workbuddy / trae / doubao). Omit to run every channel that is installed.',
+        },
+        force: {
+          type: 'boolean',
+          description: 'checkinRun: re-check accounts already recorded done today (default false — an already claimed day is not claimed again).',
         },
       },
       required: ['action'],
@@ -5368,6 +5817,23 @@ async function callTool(name, args) {
         return { content: [{ type: 'text', text: String(err && err.message || err) }], isError: true }
       }
     }
+    // Daily check-in: read today's progress (disk only) or claim it now.
+    if (action === 'checkinStatus') {
+      try {
+        const res = { ok: true, action, dshHome: checkinHome(), ...getCheckinStatus({ dshHome: checkinHome() }) }
+        return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }], structuredContent: res, isError: false }
+      } catch (err) {
+        return { content: [{ type: 'text', text: String(err && err.message || err) }], isError: true }
+      }
+    }
+    if (action === 'checkinRun') {
+      try {
+        const res = { action, ...(await runAllCheckins({ routes: args.routes, force: !!args.force })) }
+        return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }], structuredContent: res, isError: !res.ok }
+      } catch (err) {
+        return { content: [{ type: 'text', text: String(err && err.message || err) }], isError: true }
+      }
+    }
     const saved = readPanelState()
     const withUsage = {
       ...saved,
@@ -5604,6 +6070,14 @@ async function callTool(name, args) {
       }
       if (action === 'open_browser') {
         const res = accountsOpenBrowser({ route: args.route, url: args.url })
+        return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }], structuredContent: res, isError: !res.ok }
+      }
+      if (action === 'checkin_status') {
+        const res = { ok: true, action: 'checkinStatus', dshHome: checkinHome(), ...getCheckinStatus({ dshHome: checkinHome() }) }
+        return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }], structuredContent: res, isError: false }
+      }
+      if (action === 'checkin_run') {
+        const res = { action: 'checkinRun', ...(await runAllCheckins({ routes: args.routes, force: !!args.force })) }
         return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }], structuredContent: res, isError: !res.ok }
       }
       if (action === 'list') {

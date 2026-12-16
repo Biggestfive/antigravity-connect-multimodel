@@ -1414,6 +1414,11 @@ html[data-theme="dark"] {
     quota: null,
     accounts: null,
     accountsError: '',
+    checkinStatus: null,
+    checkinStatusError: '',
+    checkinStatusLoading: false,
+    checkinRunning: false,
+    checkinPrefSaving: false,
     oauthPollTimer: null,
     loginGuideRun: 0,
     activeJobs: [],
@@ -1629,6 +1634,7 @@ html[data-theme="dark"] {
         model: model,
         timeout: Math.max(1, Math.min(120, Number($('timeout').value) || 10)),
         modelOverrides: overrides,
+        autoCheckinEnabled: state.prefs.autoCheckinEnabled !== false,
         orchAttach: !!state.orchAttach,
         orchAttachTouched: !!state.orchAttachTouched,
       };
@@ -1641,6 +1647,7 @@ html[data-theme="dark"] {
     if (!saved) return;
     if (saved.prefs && typeof saved.prefs === 'object') {
       state.prefs = saved.prefs;
+      updateCheckinControls();
       if (saved.prefs.workDir && !$('workdir').value && !state.prefill.workDir) $('workdir').value = saved.prefs.workDir;
       if (saved.prefs.timeout && $('timeout').value === '10') $('timeout').value = String(saved.prefs.timeout);
       if (typeof saved.prefs.orchAttach === 'boolean') {
@@ -2129,7 +2136,7 @@ html[data-theme="dark"] {
     if (wb.ok) {
       var pool = (wb.live && wb.live.length) ? wb.live : (wb.accounts || []);
       var total = typeof wb.totalCredits === 'number' ? wb.totalCredits : pool.reduce(function (s, a) { return s + (typeof a.total === 'number' ? a.total : 0); }, 0);
-      var srcLabel = wb.liveSource === 'desktop' ? '桌面' : (wb.liveSource === 'cli' ? '直连' : '本地');
+      var srcLabel = wb.liveSource === 'desktop' ? '桌面' : (wb.liveSource === 'cli' ? '直连' : (wb.liveSource === 'vault' ? '账号池直连' : '本地'));
       var acctHtml = pool.length ? '<ul class="pool-accts">' + pool.map(function (a, i) {
         return '<li class="' + (a.selected ? 'is-selected' : '') + '"><span class="acct-name">' + esc(a.accountName || ('账号' + (i + 1))) + '</span><span class="num">' + fmt(a.total) + '</span></li>';
       }).join('') + '</ul>' : '';
@@ -2291,6 +2298,7 @@ html[data-theme="dark"] {
     }
     renderMgrRoutePills();
     Promise.all([loadAccounts(), loadCustomProviders()]).then(renderAccountSection);
+    loadCheckinStatus();
     loadManagedModels(state.mgrRoute);
   }
 
@@ -2330,6 +2338,8 @@ html[data-theme="dark"] {
       oauth_poll: 'accountsOAuthPoll',
       sync_desktop: 'accountsSyncDesktop',
       open_browser: 'accountsOpenBrowser',
+      checkin_status: 'checkinStatus',
+      checkin_run: 'checkinRun',
     };
     var p;
     if (dsAction && typeof dsAction === 'object') {
@@ -2384,6 +2394,138 @@ html[data-theme="dark"] {
     }
   }
 
+  function checkinRouteEntry(status, route) {
+    if (!status || typeof status !== 'object') return null;
+    var root = status.statuses || status.checkins || status.daily || status.items || status;
+    if (Array.isArray(root)) {
+      for (var i = 0; i < root.length; i++) {
+        var item = root[i];
+        if (item && (item.route === route || item.provider === route || item.platform === route)) return item;
+      }
+      return null;
+    }
+    return root[route] || null;
+  }
+
+  function checkinBadge(status, route, label) {
+    var entry = checkinRouteEntry(status, route);
+    if (typeof entry === 'string') entry = { status: entry };
+    var text = '⏳ 待签';
+    var cls = 'tag';
+    if (entry && entry.error) {
+      text = '⚠️ 失败';
+      cls = 'tag tag--err';
+    } else if (entry === true || (entry && (entry.checkedIn === true || entry.checked === true || entry.success === true || entry.done === true || entry.claimed === true ||
+        ['done', 'checked', 'checked_in', 'checked-in', 'success', 'claimed', 'new', 'newly_claimed', 'already', 'already_checked', 'already_signed'].indexOf(String(entry.status || '').toLowerCase()) !== -1))) {
+      text = '✅ 已签';
+      cls = 'tag tag--ok';
+    } else if (entry && (entry.failed === true || entry.ok === false || ['failed', 'failure', 'error'].indexOf(String(entry.status || '').toLowerCase()) !== -1)) {
+      text = '⚠️ 失败';
+      cls = 'tag tag--err';
+    }
+    return '<span class="' + cls + '">' + esc(label) + ' ' + text + '</span>';
+  }
+
+  function updateCheckinControls() {
+    var toggle = $('autoCheckinEnabled');
+    if (toggle) {
+      toggle.checked = state.prefs.autoCheckinEnabled !== false;
+      toggle.disabled = state.checkinPrefSaving;
+    }
+    var runBtn = $('checkinRunBtn');
+    if (runBtn) {
+      runBtn.disabled = state.checkinRunning;
+      runBtn.textContent = state.checkinRunning ? '签到中…' : '🎁 一键全部签到';
+    }
+    var statusBox = $('checkinStatusList');
+    if (!statusBox) return;
+    if (state.checkinStatusError) {
+      statusBox.innerHTML = '<span class="status-line is-err">' + esc(state.checkinStatusError) + '</span>';
+      return;
+    }
+    statusBox.innerHTML =
+      checkinBadge(state.checkinStatus, 'workbuddy', 'WorkBuddy') +
+      checkinBadge(state.checkinStatus, 'trae', 'Trae') +
+      checkinBadge(state.checkinStatus, 'doubao', '豆包');
+  }
+
+  async function loadCheckinStatus() {
+    if (state.checkinStatusLoading) return;
+    state.checkinStatusLoading = true;
+    state.checkinStatusError = '';
+    updateCheckinControls();
+    try {
+      var sc = await callAccountsTool('checkin_status', 'checkinStatus', {});
+      state.checkinStatus = sc.status || sc.statuses || sc.checkins || sc;
+    } catch (err) {
+      state.checkinStatus = null;
+      state.checkinStatusError = '签到状态读取失败：' + ((err && err.message) || String(err));
+    } finally {
+      state.checkinStatusLoading = false;
+      updateCheckinControls();
+    }
+  }
+
+  async function saveAutoCheckinEnabled(enabled) {
+    if (state.checkinPrefSaving) return;
+    state.checkinPrefSaving = true;
+    updateCheckinControls();
+    try {
+      var sc = await callServerTool('neon_dsh_state', { action: 'savePrefs', prefs: { autoCheckinEnabled: enabled } }, 10000);
+      var res = normalizeManageResult(sc);
+      if (!res.ok) throw new Error(res.error || '保存失败');
+      state.prefs = Object.assign({}, state.prefs, { autoCheckinEnabled: enabled });
+      showToast(enabled ? '每日自动签到已开启' : '每日自动签到已关闭', 'ok');
+    } catch (err) {
+      showToast('自动签到设置保存失败：' + ((err && err.message) || String(err)), 'err');
+    } finally {
+      state.checkinPrefSaving = false;
+      updateCheckinControls();
+    }
+  }
+
+  function checkinSummary(sc) {
+    sc = sc || {};
+    var summary = (sc && (sc.summary || sc.stats)) || sc || {};
+    var results = (sc && (sc.results || sc.statuses || sc.checkins)) || null;
+    var newClaims = [summary.newClaims, summary.newlyClaimed, summary.newlyCheckedIn, summary.claimed, summary.claimedCount, sc.newClaims, sc.newlyClaimed, sc.claimed].find(function (v) { return typeof v === 'number'; });
+    var already = [summary.alreadyCheckedIn, summary.alreadyChecked, summary.already, summary.alreadyCount, sc.alreadyCheckedIn, sc.alreadyChecked, sc.already].find(function (v) { return typeof v === 'number'; });
+    if (typeof newClaims !== 'number' || typeof already !== 'number') {
+      var entries = results ? (Array.isArray(results) ? results : Object.keys(results).map(function (k) { return results[k]; })) : [];
+      entries.forEach(function (entry) {
+        if (!entry || typeof entry !== 'object') return;
+        var status = String(entry.status || '').toLowerCase();
+        if (['done', 'checked', 'checked_in', 'checked-in', 'success', 'claimed', 'new', 'newly_claimed', 'already', 'already_checked', 'already_signed'].indexOf(status) !== -1 || entry.checkedIn === true || entry.checked === true || entry.success === true) {
+          if (['claimed', 'new', 'newly_claimed'].indexOf(status) !== -1 || entry.claimed === true) newClaims = (newClaims || 0) + 1;
+          else already = (already || 0) + 1;
+        }
+      });
+    }
+    if (typeof newClaims === 'number' && typeof already === 'number') return '签到完成：新领取 ' + newClaims + ' 个，已签 ' + already + ' 个';
+    if (typeof newClaims === 'number') return '签到完成：新领取 ' + newClaims + ' 个';
+    if (typeof already === 'number') return '签到完成：已签 ' + already + ' 个';
+    return '签到完成';
+  }
+
+  async function runAllCheckins() {
+    if (state.checkinRunning) return;
+    state.checkinRunning = true;
+    updateCheckinControls();
+    try {
+      var sc = await callAccountsTool('checkin_run', 'checkinRun', {});
+      await loadCheckinStatus();
+      await loadAccounts();
+      renderAccountSection();
+      await refreshQuota(true);
+      showToast(checkinSummary(sc), 'ok');
+    } catch (err) {
+      showToast('签到失败：' + ((err && err.message) || String(err)), 'err');
+    } finally {
+      state.checkinRunning = false;
+      updateCheckinControls();
+    }
+  }
+
   function renderAccountSection() {
     clearLoginOAuthPolling();
     var card = $('accountSection');
@@ -2394,6 +2536,13 @@ html[data-theme="dark"] {
     var title = (info && info.displayName) || (cr && cr.displayName) || route || '账号';
     var bd = '<div class="card-hd"><h2 class="card-title">账号 · ' + esc(title) + '</h2><span class="sp"></span>' +
       '<button class="btn btn--ghost btn--xs" type="button" id="acctRefreshBtn">刷新</button></div><div class="card-bd">';
+    bd += '<div class="acct-guide" id="checkinBar">' +
+      '<div class="acct-actions"><span class="section-title">每日签到与账号池</span><span class="sp"></span>' +
+        '<label class="check"><input type="checkbox" id="autoCheckinEnabled"' + (state.prefs.autoCheckinEnabled !== false ? ' checked' : '') + '>自动签到</label>' +
+        '<button class="btn btn--primary btn--sm" type="button" id="checkinRunBtn">🎁 一键全部签到</button></div>' +
+      '<div class="acct-actions" id="checkinStatusList" aria-live="polite"></div>' +
+      ((route === 'workbuddy' || route === 'trae') ? '<p class="hint">支持多账号池与额度不足自动切号</p>' : '') +
+      '</div>';
     if (state.accountsError) {
       bd += '<div class="callout callout--err login-guide"><span>账号状态读取失败：' + esc(state.accountsError) + '。可点「刷新」重试。</span></div>';
     }
@@ -2470,11 +2619,16 @@ html[data-theme="dark"] {
     }
     bd += '</div>';
     card.innerHTML = bd;
+    updateCheckinControls();
 
     var refBtn = $('acctRefreshBtn');
     if (refBtn) refBtn.addEventListener('click', function () {
-      Promise.all([loadAccounts(), isCustom ? loadCustomProviders(true) : null]).then(function () { renderAccountSection(); showToast('账号状态已刷新', 'ok'); });
+      Promise.all([loadAccounts(), isCustom ? loadCustomProviders(true) : null, loadCheckinStatus()]).then(function () { renderAccountSection(); showToast('账号状态已刷新', 'ok'); });
     });
+    var autoCheckinToggle = $('autoCheckinEnabled');
+    if (autoCheckinToggle) autoCheckinToggle.addEventListener('change', function () { saveAutoCheckinEnabled(autoCheckinToggle.checked); });
+    var checkinRunBtn = $('checkinRunBtn');
+    if (checkinRunBtn) checkinRunBtn.addEventListener('click', runAllCheckins);
     var cpEditBtn = $('cpEditBtn');
     if (cpEditBtn) cpEditBtn.addEventListener('click', function () { openCustomForm(route); });
     var cpDeleteBtn = $('cpDeleteBtn');

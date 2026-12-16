@@ -15,11 +15,17 @@ import { fileURLToPath } from 'node:url'
 import vm from 'node:vm'
 
 import {
+  checkinDayBeijing,
   decryptTraeStorageValue,
   fetchWorkbuddyAccountCredits,
+  getCheckinStatus,
   openExternalUrl,
   readLocalTraeDesktopLogins,
   readWorkbuddyVaultAccounts,
+  rotatePoolAccount,
+  runTraeCheckin,
+  runWorkbuddyCheckin,
+  selectBestPoolAccount,
   traeSyncDesktop,
   workbuddyOAuthPoll,
   workbuddyOAuthStart,
@@ -417,6 +423,8 @@ async function runServerSession({ fixtures, requests, timeoutMs = 60000 }) {
       windowsHide: true,
       env: {
         ...process.env,
+        // The daily check-in sweep must never claim a REAL reward while a test runs.
+        NEON_DSH_AUTO_CHECKIN: '0',
         NEON_DSH_ROUTES: fixtures.routesDir,
         NEON_DSH_DATA_DIR: fixtures.dataDir,
         NEON_DSH_DESKTOP_HOME: fixtures.dshHome,
@@ -1084,6 +1092,346 @@ async function testWorkbuddyVault() {
   }
 }
 
+// ---------- 6. multi-account rotation + daily check-in ----------
+
+async function testPoolRotationAndCheckin() {
+  step('6. pool account selection/rotation + WorkBuddy/Trae daily check-in (mock fetch)')
+
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'acm-checkin-'))
+  try {
+    // -- a) selectBestPoolAccount: expired / tokenless / spent accounts are never chosen --
+    const now = Date.now()
+    const accounts = [
+      { accountId: 'expired', accountName: '已过期', accessToken: 'at-expired', expiresAtMs: now - 1000, total: 900 },
+      { accountId: 'zero', accountName: '零余额', accessToken: 'at-zero', expiresAtMs: now + 3600e3, total: 0 },
+      { accountId: 'tiny', accountName: '少量', accessToken: 'at-tiny', expiresAtMs: now + 3600e3, total: 12 },
+      { accountId: 'big', accountName: '充足', accessToken: 'at-big', expiresAtMs: 0, total: 480 },
+      { accountId: 'tokenless', accountName: '无token', accessToken: '', total: 5000 },
+    ]
+    const best = selectBestPoolAccount({ accounts })
+    assert(best.ok === true, 'a pool with a funded account selects one')
+    assert(best.accountId === 'big', 'the account with the most credit wins, not the first row')
+    assert(best.total === 480, 'the chosen credit is reported')
+    assert(best.candidateCount === 5 && best.usableCount === 3, 'expired and token-less rows are not usable: ' + JSON.stringify(best))
+    assert(!['expired', 'zero', 'tokenless'].includes(best.accountId), 'an expired / spent / token-less account is never preferred')
+
+    const preferred = selectBestPoolAccount({ accounts, preferredId: 'tiny' })
+    assert(preferred.accountId === 'tiny', 'a healthy preferredId wins over the ranking')
+    const preferredSpent = selectBestPoolAccount({ accounts, preferredId: 'zero' })
+    assert(preferredSpent.accountId === 'big', 'a SPENT preferredId is ignored (it cannot drag a dead account back in)')
+    const preferredExpired = selectBestPoolAccount({ accounts, preferredId: 'expired' })
+    assert(preferredExpired.accountId === 'big', 'an EXPIRED preferredId is ignored too')
+    const noCredit = selectBestPoolAccount({ accounts: [accounts[0], accounts[1], accounts[3]] })
+    assert(noCredit.accountId === 'big', 'credit-unknown / unspent accounts still qualify')
+    const allZero = selectBestPoolAccount({
+      accounts: [
+        { accountId: 'dead', accessToken: 'at-dead', expiresAtMs: now - 1, total: 50 },
+        { accountId: 'alive-zero', accessToken: 'at-alive', expiresAtMs: now + 3600e3, total: 0 },
+      ],
+    })
+    assert(allZero.accountId === 'alive-zero', 'with no funded account the first live one is returned')
+    const noneUsable = selectBestPoolAccount({ accounts: [{ accountId: 'dead', accessToken: 'at-dead', expiresAtMs: now - 1 }] })
+    assert(noneUsable.ok === false && noneUsable.accountId === null, 'an all-expired pool selects nothing')
+    ok('selectBestPoolAccount ranks by credit and skips expired / token-less / spent accounts')
+
+    // -- b) the same choice from a pool FILE (the `credits` cache is the ranking input) --
+    const poolDir = path.join(root, 'pool')
+    fs.mkdirSync(poolDir, { recursive: true })
+    const poolFile = path.join(poolDir, '.workbuddy-pool.cn.json')
+    fs.writeFileSync(poolFile, JSON.stringify({
+      version: 1,
+      accounts: {
+        a1: { accountId: 'a1', accountName: '池账号一', accessToken: 'at-pool-1', expiresAtMs: now + 3600e3 },
+        a2: { accountId: 'a2', accountName: '池账号二', accessToken: 'at-pool-2', expiresAtMs: now + 3600e3 },
+        a3: { accountId: 'a3', accountName: '池账号三', accessToken: 'at-pool-3', expiresAtMs: now - 1000 },
+      },
+      credits: {
+        a1: { atMs: now, credits: { total: 0 } },
+        a2: { atMs: now, credits: { total: 77 } },
+        a3: { atMs: now, credits: { total: 500 } },
+      },
+    }, null, 2), 'utf8')
+    const fromFile = selectBestPoolAccount({ poolFile })
+    assert(fromFile.ok === true && fromFile.accountId === 'a2', 'the pool file credit cache ranks the accounts: ' + JSON.stringify(fromFile))
+
+    // -- c) rotatePoolAccount skips the current / excluded / dead accounts and writes rotation --
+    const first = rotatePoolAccount({ poolFile })
+    assert(first.switched === true && first.accountId === 'a2', 'rotation moves to the funded account')
+    assert(first.previousAccountId === null, 'a pool without a rotation record reports no previous account')
+    assert(first.rotationWritten === true && typeof first.atMs === 'number', 'the rotation write is reported')
+    const rotatedDoc = JSON.parse(fs.readFileSync(poolFile, 'utf8'))
+    assert(rotatedDoc.rotation && rotatedDoc.rotation.accountId === 'a2', 'rotation.accountId is persisted in the pool file')
+    assert(typeof rotatedDoc.rotation.atMs === 'number' && rotatedDoc.rotation.atMs > 0, 'rotation.atMs is a timestamp')
+    assert(rotatedDoc.version === 1 && rotatedDoc.accounts.a1 && rotatedDoc.credits.a2, 'every other pool key survives the rewrite')
+
+    const second = rotatePoolAccount({ poolFile })
+    assert(second.switched === true && second.accountId === 'a1', 'the next rotation skips the account it just left')
+    assert(second.previousAccountId === 'a2', 'the previous rotation is reported')
+    const third = rotatePoolAccount({ poolFile, excludeAccountIds: ['a1', 'a2'] })
+    assert(third.switched === false && third.accountId === null, 'nothing is rotated to when every usable account is excluded')
+    assert(typeof third.reason === 'string' && third.reason !== '', 'the refusal carries a reason: ' + third.reason)
+    const afterRefusal = JSON.parse(fs.readFileSync(poolFile, 'utf8'))
+    assert(afterRefusal.rotation.accountId === 'a1', 'a refused rotation does not rewrite the pool file')
+    ok('rotatePoolAccount skips excluded / expired accounts and persists rotation { accountId, atMs }')
+
+    // -- d) WorkBuddy check-in: one claim, one already-done account, then idempotent re-runs --
+    const home = path.join(root, 'dsh-home')
+    fs.mkdirSync(home, { recursive: true })
+    const tokenA = 'at-checkin-a-0123456789'
+    const tokenB = 'at-checkin-b-0123456789'
+    const accountA = { accessToken: tokenA, uid: 'uid-checkin-a', nickname: '签到甲', uin: '500001', region: 'cn' }
+    const accountB = { accessToken: tokenB, uid: 'uid-checkin-b', nickname: '签到乙', uin: '500002', region: 'cn' }
+    writeWorkbuddyVaultEntry({ dshHome: home, region: 'cn', account: accountA })
+    writeWorkbuddyVaultEntry({ dshHome: home, region: 'cn', account: accountB })
+
+    const wbCalls = []
+    const claimedTokens = new Set()
+    const wbFetch = async (url, init = {}) => {
+      wbCalls.push({ url, init })
+      const auth = String((init.headers && init.headers.Authorization) || '')
+      const token = auth.replace(/^Bearer /, '')
+      assert(init.method === 'POST', 'check-in calls are POST')
+      assert(init.body === '{}', 'check-in calls send an empty JSON body')
+      if (url === 'https://www.codebuddy.cn/v2/billing/meter/checkin-activity-status') {
+        if (token === tokenB) {
+          return jsonResponse({ code: 0, data: { active: true, today_checked_in: true, streak_days: 4, daily_credit: 5, today_credit: 5 } })
+        }
+        const done = claimedTokens.has(token)
+        return jsonResponse({ code: 0, data: { active: true, today_checked_in: done, streak_days: 2, daily_credit: 5, today_credit: done ? 5 : 0 } })
+      }
+      if (url === 'https://www.codebuddy.cn/v2/billing/meter/daily-checkin') {
+        claimedTokens.add(token)
+        return jsonResponse({ code: 0, data: { credit: 5, streak_days: 3, is_streak_day: false } })
+      }
+      throw new Error('unexpected workbuddy fetch: ' + url)
+    }
+
+    const wbRun = await runWorkbuddyCheckin({ dshHome: home, fetchImpl: wbFetch })
+    assert(wbRun.ok === true, 'the WorkBuddy sweep succeeded: ' + JSON.stringify(wbRun))
+    assert(wbRun.route === 'workbuddy' && wbRun.day === checkinDayBeijing(), 'the sweep names its route and the Beijing day')
+    assert(wbRun.claimed === 1, 'exactly one account claimed: ' + wbRun.claimed)
+    assert(wbRun.already === 1, 'the account that had already checked in is reported as already')
+    assert(wbRun.failed === 0, 'no account failed')
+    assert(wbRun.rows.length === 2, 'one row per account')
+    const claimedRow = wbRun.rows.find((row) => row.status === 'claimed')
+    assert(claimedRow && claimedRow.credit === 5 && claimedRow.streakDays === 3, 'the claim reports the granted credit + streak')
+    const alreadyRow = wbRun.rows.find((row) => row.status === 'already')
+    assert(alreadyRow && alreadyRow.source !== 'local-state', 'an upstream "already checked in" is a real answer, not a local skip')
+    assert(wbCalls.length === 3, 'two status reads + one claim = 3 requests, got ' + wbCalls.length)
+
+    const wbStateFile = path.join(home, '.workbuddy-auto-checkin.cn.json')
+    assert(fs.existsSync(wbStateFile), 'the WorkBuddy progress file is written')
+    const wbState = JSON.parse(fs.readFileSync(wbStateFile, 'utf8'))
+    assert(wbState.day === checkinDayBeijing(), 'the state records the Beijing day')
+    assert(Array.isArray(wbState.doneAccountIds) && wbState.doneAccountIds.length === 2, 'both account ids are recorded done')
+    assert(wbState.scopeSize === 2, 'the scope size is recorded')
+    assert(wbState.failures === 0, 'a progressing sweep resets the failure counter')
+    assert(typeof wbState.lastAttemptAtMs === 'number' && wbState.lastAttemptAtMs > 0, 'the attempt timestamp is recorded')
+    assert(wbState.version === 1, 'the document carries the version the connector expects')
+    assert(wbState.regions && wbState.regions.cn && wbState.regions.cn.day === wbState.day,
+      'the flat keys AND the connector`s regions.cn block are written (dsh-connect-workbuddy reads the latter)')
+
+    // A second sweep must not spend another claim: everything is already recorded done today.
+    const wbAgain = await runWorkbuddyCheckin({ dshHome: home, fetchImpl: wbFetch })
+    assert(wbAgain.claimed === 0 && wbAgain.already === 2, 'a repeated sweep claims nothing: ' + JSON.stringify({ c: wbAgain.claimed, a: wbAgain.already }))
+    assert(wbAgain.rows.every((row) => row.source === 'local-state'), 'the repeat is answered from the local day record')
+    assert(wbCalls.length === 3, 'the repeat sends no request at all')
+
+    // force re-asks the upstream; the mock now reports both accounts checked in.
+    const wbForced = await runWorkbuddyCheckin({ dshHome: home, fetchImpl: wbFetch, force: true })
+    assert(wbForced.claimed === 0 && wbForced.already === 2, 'force re-checks and finds both already done')
+    assert(wbCalls.length === 5, 'force really re-reads the upstream status of both accounts, got ' + wbCalls.length)
+    ok('runWorkbuddyCheckin claims what is claimable, records the day, and stays idempotent (force re-checks)')
+
+    // -- e) Trae check-in: x-device-id, claim, and the upstream-compatible progress file --
+    const traeTokenA = 'trae-checkin-token-a'
+    const traeTokenB = 'trae-checkin-token-b'
+    fs.writeFileSync(path.join(home, '.trae-auth.cn.json'), JSON.stringify({
+      updatedAt: new Date().toISOString(),
+      credentials: [
+        { accessToken: traeTokenA, accountName: 'trae-甲', userId: 't-1', host: 'https://api.trae.cn', edition: 'cn', expiredAt: now + 86400e3 },
+        { accessToken: traeTokenB, accountName: 'trae-乙', userId: 't-2', host: 'https://api.trae.cn', edition: 'cn', expiredAt: now + 86400e3 },
+      ],
+    }, null, 2), 'utf8')
+
+    const traeCalls = []
+    const traeFetch = async (url, init = {}) => {
+      traeCalls.push({ url, init })
+      const auth = String((init.headers && init.headers.Authorization) || '')
+      const token = auth.replace(/^Cloud-IDE-JWT /, '')
+      assert(init.method === 'POST', 'Trae check-in calls are POST')
+      if (url === 'https://api.trae.cn/trae/api/v2/ug/checkin_credits/status') {
+        if (token === traeTokenB) return jsonResponse({ code: 0, checked_in: true, credits: 5, enable: true })
+        return jsonResponse({ code: 0, checked_in: false, credits: 10, enable: true })
+      }
+      if (url === 'https://api.trae.cn/trae/api/v2/ug/checkin_credits/claim') {
+        return jsonResponse({ code: 0, message: 'ok' })
+      }
+      throw new Error('unexpected trae fetch: ' + url)
+    }
+
+    const traeRun = await runTraeCheckin({ dshHome: home, fetchImpl: traeFetch })
+    assert(traeRun.ok === true, 'the Trae sweep succeeded: ' + JSON.stringify(traeRun))
+    assert(traeRun.route === 'trae' && traeRun.day === checkinDayBeijing(), 'the Trae sweep names its route and day')
+    assert(traeRun.claimed === 1 && traeRun.already === 1 && traeRun.failed === 0,
+      'one claim + one already: ' + JSON.stringify({ c: traeRun.claimed, a: traeRun.already, f: traeRun.failed }))
+    const traeClaimCall = traeCalls.find((call) => call.url.endsWith('/checkin_credits/claim'))
+    assert(traeClaimCall, 'the claim endpoint was called')
+    assert(/^Cloud-IDE-JWT trae-checkin-token-a$/.test(traeClaimCall.init.headers.Authorization), 'the claim carries the account JWT')
+    assert(/^\d{16}$/.test(String(traeClaimCall.init.headers['x-device-id'] || '')),
+      'the claim carries a 16-digit x-device-id (Trae refuses it with 9004 otherwise)')
+    assert(traeClaimCall.init.headers['Content-Type'] === 'application/json', 'Trae calls are JSON')
+    assert(traeClaimCall.init.headers.Origin === 'https://www.trae.cn', 'Trae calls present the CN origin')
+
+    const traeStateFile = path.join(home, '.trae-auto-checkin.cn.json')
+    assert(fs.existsSync(traeStateFile), 'the Trae progress file is written')
+    const traeState = JSON.parse(fs.readFileSync(traeStateFile, 'utf8'))
+    assert(traeState.day === checkinDayBeijing(), 'the Trae state records the Beijing day')
+    assert(Array.isArray(traeState.doneAccountIds) && traeState.doneAccountIds.length === 2, 'both Trae accounts are recorded done')
+    assert(JSON.stringify(traeState.done) === JSON.stringify(traeState.doneAccountIds),
+      'the upstream `done` array is written alongside (dsh-connect-trae validates it)')
+    assert(traeState.deviceBlocked === false && typeof traeState.retryAt === 'number', 'the upstream fields deviceBlocked / retryAt are present')
+    assert(traeState.scopeSize === 2 && traeState.failures === 0, 'scope size and failures are recorded')
+    ok('runTraeCheckin claims with x-device-id and writes an upstream-compatible progress file')
+
+    // -- f) getCheckinStatus summarises both channels for the same Beijing day --
+    const status = getCheckinStatus({ dshHome: home })
+    assert(status.ok === true && status.day === checkinDayBeijing(), 'the status is for today (Beijing)')
+    assert(status.routes && status.routes.workbuddy && status.routes.trae && status.routes.doubao, 'all three channels are reported')
+    const wbStatus = status.routes.workbuddy
+    assert(wbStatus.doneCount === 2 && wbStatus.totalCount === 2 && wbStatus.done === true,
+      'WorkBuddy reports 2/2 done: ' + JSON.stringify(wbStatus))
+    assert(typeof wbStatus.lastAttemptAtMs === 'number', 'the last attempt timestamp is surfaced')
+    assert(wbStatus.lastError === null, 'a healthy channel has no lastError')
+    const traeStatus = status.routes.trae
+    assert(traeStatus.doneCount === 2 && traeStatus.totalCount === 2 && traeStatus.done === true, 'Trae reports 2/2 done')
+    // Doubao depends on this machine having a session (which the test cannot control), so the
+    // assertion follows whatever the summary reports instead of assuming "not installed".
+    const doubao = status.routes.doubao
+    assert(doubao.available === true || doubao.available === false, 'the Doubao row declares availability')
+    assert(doubao.totalCount === (doubao.available ? 1 : 0), 'the Doubao denominator follows availability')
+    if (doubao.available === false) assert(doubao.done === true, 'an unavailable channel is never pending')
+    assert(status.doneCount === 4 + doubao.doneCount, 'the totals add up: ' + JSON.stringify({ d: status.doneCount, t: status.totalCount }))
+    assert(status.totalCount === 4 + doubao.totalCount, 'the denominators add up')
+    assert(Array.isArray(status.pendingRoutes), 'pendingRoutes is a list')
+    assert(status.allDone === (status.pendingRoutes.length === 0), 'allDone matches the pending list')
+    assert(!status.pendingRoutes.includes('workbuddy') && !status.pendingRoutes.includes('trae'),
+      'the two channels signed in above are no longer pending')
+    ok('getCheckinStatus reads the three state files and reports per-channel doneCount / totalCount / done')
+
+    // -- g) a failing account is a ROW, not a thrown error, and it is remembered --
+    const failHome = path.join(root, 'fail-home')
+    fs.mkdirSync(failHome, { recursive: true })
+    writeWorkbuddyVaultEntry({
+      dshHome: failHome,
+      region: 'cn',
+      account: { accessToken: 'at-failing-0123456789', uid: 'uid-failing', nickname: '坏账号', uin: '509999', region: 'cn' },
+    })
+    const failingRun = await runWorkbuddyCheckin({
+      dshHome: failHome,
+      fetchImpl: async () => jsonResponse({ code: 12151, msg: 'not choose login account', data: {} }),
+    })
+    assert(failingRun.route === 'workbuddy', 'the failing sweep still returns a report')
+    assert(failingRun.ok === false, 'a refused account makes the sweep not-ok')
+    assert(failingRun.failed === 1 && failingRun.claimed === 0 && failingRun.already === 0, 'the refusal is counted as a failure')
+    assert(/12151/.test(String(failingRun.rows[0].error)), 'the upstream code reaches the row: ' + failingRun.rows[0].error)
+    const failState = JSON.parse(fs.readFileSync(path.join(failHome, '.workbuddy-auto-checkin.cn.json'), 'utf8'))
+    assert(failState.failures === 1, 'a failed sweep increments the consecutive-failure counter')
+    assert(/12151/.test(String(failState.lastError)), 'the failure sentence is stored: ' + failState.lastError)
+    const failStatus = getCheckinStatus({ dshHome: failHome })
+    assert(failStatus.routes.workbuddy.done === false, 'the failed channel is not done')
+    assert(/12151/.test(String(failStatus.routes.workbuddy.lastError)), 'getCheckinStatus surfaces the stored error')
+    assert(failStatus.pendingRoutes.includes('workbuddy'), 'the failed channel is pending for the next sweep')
+    ok('a per-account upstream refusal becomes a failed row and is remembered for the next sweep')
+
+    // -- h) stdio: neon_dsh_state checkinStatus / checkinRun are real, network-free actions --
+    const serverRoot = path.join(root, 'server')
+    const routesDir = path.join(serverRoot, 'routes')
+    const dataDir = path.join(serverRoot, 'data')
+    const serverHome = path.join(serverRoot, 'dsh-home')
+    const userHome = path.join(serverRoot, 'user-home')
+    for (const dir of [routesDir, dataDir, serverHome, userHome]) fs.mkdirSync(dir, { recursive: true })
+    for (const file of ['channels.json', 'apikey.yml', 'account.yml']) {
+      fs.copyFileSync(path.join(pluginRoot, 'routes', file), path.join(routesDir, file))
+    }
+    const session = await runServerSession({
+      fixtures: {
+        root: serverRoot,
+        routesDir,
+        dataDir,
+        dshHome: serverHome,
+        home: userHome,
+        appData: path.join(serverRoot, 'AppData'),
+      },
+      requests: [
+        {
+          id: 1,
+          method: 'initialize',
+          params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'checkin-test', version: '1.0' } },
+        },
+        { id: 2, method: 'tools/list', params: {} },
+        { id: 3, method: 'tools/call', params: { name: 'neon_dsh_state', arguments: { action: 'checkinStatus' } } },
+        // trae only: no credential file in this home, so the sweep is a no-network no-op.
+        { id: 4, method: 'tools/call', params: { name: 'neon_dsh_state', arguments: { action: 'checkinRun', routes: ['trae'] } } },
+        { id: 5, method: 'tools/call', params: { name: 'deepseek_accounts', arguments: { action: 'checkin_status' } } },
+      ],
+    })
+    try {
+      assert(session.exit && session.exit.code === 0, 'server.mjs exited cleanly: ' + JSON.stringify(session.exit) + '\n' + session.stderr.slice(-2000))
+      resultOf(session, 1)
+      const tools = (resultOf(session, 2).tools || [])
+      const stateTool = tools.find((tool) => tool.name === 'neon_dsh_state')
+      const accountsTool = tools.find((tool) => tool.name === 'deepseek_accounts')
+      assert(stateTool && accountsTool, 'both account tools are listed')
+      const stateActions = stateTool.inputSchema.properties.action.enum
+      assert(stateActions.includes('checkinStatus') && stateActions.includes('checkinRun'),
+        'neon_dsh_state advertises checkinStatus / checkinRun')
+      assert(stateTool.inputSchema.properties.routes && stateTool.inputSchema.properties.force,
+        'neon_dsh_state declares the routes / force arguments')
+      const accountActions = accountsTool.inputSchema.properties.action.enum
+      assert(accountActions.includes('checkin_status') && accountActions.includes('checkin_run'),
+        'deepseek_accounts advertises the checkin_status / checkin_run aliases')
+
+      const statusRes = resultOf(session, 3)
+      assert(statusRes.isError === false, 'neon_dsh_state checkinStatus did not error: ' + textOf(statusRes))
+      const structured = statusRes.structuredContent || {}
+      assert(structured.action === 'checkinStatus', 'the action is echoed')
+      assert(structured.day === checkinDayBeijing(), 'the reported day is today (Beijing)')
+      assert(structured.routes && structured.routes.workbuddy && structured.routes.trae && structured.routes.doubao,
+        'all three channels are present in the tool answer')
+      for (const key of ['day', 'doneCount', 'totalCount', 'done', 'lastAttemptAtMs', 'lastError']) {
+        assert(key in structured.routes.workbuddy, 'the per-channel summary declares ' + key)
+      }
+      assert(structured.routes.workbuddy.totalCount === 0, 'an empty home reports nothing to sign in')
+      ok('neon_dsh_state checkinStatus answers over stdio with the per-channel summary')
+
+      const runRes = resultOf(session, 4)
+      assert(runRes.isError === false, 'neon_dsh_state checkinRun did not error: ' + textOf(runRes))
+      const runStructured = runRes.structuredContent || {}
+      assert(runStructured.action === 'checkinRun', 'the action is echoed')
+      assert(runStructured.claimed === 0 && runStructured.failed === 0, 'an empty Trae pool claims nothing and fails nothing')
+      assert(Array.isArray(runStructured.routes) && runStructured.routes.length === 1, 'only the requested channel ran')
+      assert(runStructured.routes[0].route === 'trae', 'the requested channel is the one reported')
+      assert(fs.existsSync(path.join(serverHome, '.trae-auto-checkin.cn.json')),
+        'the sweep recorded the day in the effective DSH home')
+      const runState = JSON.parse(fs.readFileSync(path.join(serverHome, '.trae-auto-checkin.cn.json'), 'utf8'))
+      assert(runState.day === checkinDayBeijing() && Array.isArray(runState.doneAccountIds) && runState.doneAccountIds.length === 0,
+        'the day is recorded even when there was nothing to claim')
+      ok('neon_dsh_state checkinRun runs the requested channel and records the day')
+
+      const aliasRes = resultOf(session, 5)
+      assert(aliasRes.isError === false, 'deepseek_accounts checkin_status did not error: ' + textOf(aliasRes))
+      assert((aliasRes.structuredContent || {}).action === 'checkinStatus', 'checkin_status maps to checkinStatus')
+      assert(aliasRes.structuredContent.routes && aliasRes.structuredContent.routes.trae, 'the alias returns the same summary')
+      ok('deepseek_accounts checkin_status is a working alias')
+    } finally {
+      cleanup(serverRoot)
+    }
+  } finally {
+    cleanup(root)
+  }
+}
+
 // ---------- runner ----------
 
 async function main() {
@@ -1094,6 +1442,7 @@ async function main() {
     ['server.mjs stdio integration', testServerStdio],
     ['panel / server contract', testPanelAndServerContract],
     ['WorkBuddy vault + live credits', testWorkbuddyVault],
+    ['pool rotation + daily check-in', testPoolRotationAndCheckin],
   ]
   for (const [name, fn] of cases) {
     try {

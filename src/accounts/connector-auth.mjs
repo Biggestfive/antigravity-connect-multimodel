@@ -13,6 +13,7 @@ import { createDecipheriv, createHash, randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { pathToFileURL } from 'node:url'
 
 /** CN billing base; matches the upstream `CN_BILLING_BASE`. */
 export const CN_BILLING_BASE = 'https://www.codebuddy.cn'
@@ -1360,5 +1361,1005 @@ export async function traeSyncDesktop({ onImport, platform = process.platform, h
     failures,
     error,
     warnings,
+  }
+}
+
+// ---------- multi-account selection & rotation ----------
+//
+// Both the WorkBuddy pool file (`<DSH home>/.workbuddy-pool.cn.json`: an `accounts` map plus a
+// `credits` cache) and the Trae credential file (`<DSH home>/.trae-auth.cn.json`: a
+// `credentials` array) can hold several accounts, while one dispatch is served by exactly ONE
+// of them: the account named by the file's `rotation` record. Switching accounts is therefore
+// a rewrite of that record — no re-login, no token exchange, nothing to invalidate.
+
+/** Read a JSON document from disk; null for a missing / unreadable / non-object file. */
+function readJsonDocumentFile(file) {
+  const target = String(file || '').trim()
+  if (!target) return null
+  try {
+    const parsed = JSON.parse(fs.readFileSync(target, 'utf8').replace(/^\uFEFF/, ''))
+    return isPlainObject(parsed) ? parsed : null
+  } catch {
+    return null
+  }
+}
+
+/** Write a JSON document atomically (tmp + rename), owner-only, creating its directory. */
+function writeJsonDocumentFile(file, document, mode = 0o600) {
+  const target = String(file || '').trim()
+  if (!target) throw new Error('writeJsonDocumentFile: file is required')
+  fs.mkdirSync(path.dirname(target), { recursive: true, mode: 0o700 })
+  const tmp = `${target}.${process.pid}-${Date.now()}.tmp`
+  fs.writeFileSync(tmp, `${JSON.stringify(document, null, 2)}\n`, { encoding: 'utf8', mode })
+  try { fs.chmodSync(tmp, mode) } catch {}
+  fs.renameSync(tmp, target)
+  return target
+}
+
+/** The rotation record a pool / credential file carries, or null when it has none. */
+function readPoolRotation(poolFile) {
+  const document = readJsonDocumentFile(poolFile)
+  const rotation = document ? document.rotation : undefined
+  if (!isPlainObject(rotation)) return null
+  const accountId = vaultString(rotation.accountId)
+  if (accountId === undefined) return null
+  return {
+    accountId,
+    atMs: typeof rotation.atMs === 'number' && Number.isFinite(rotation.atMs) ? rotation.atMs : null,
+  }
+}
+
+/** One rotation candidate in the shape a choice needs; `total` stays null when unknown. */
+function normalizePoolCandidate(row, idHint) {
+  if (!isPlainObject(row)) return null
+  const accessToken = vaultString(row.accessToken) ?? vaultString(row.token) ?? ''
+  const accountId = vaultString(row.accountId)
+    ?? vaultString(idHint)
+    // A row without any id is still nameable: its token is unique per account.
+    ?? (accessToken === '' ? undefined : 'acc_' + createHash('sha256').update(accessToken).digest('hex').slice(0, 24))
+  if (accountId === undefined) return null
+  const expiresAtMs = timeToMs(row.expiresAtMs)
+    ?? timeToMs(row.accessTokenExpires)
+    ?? timeToMs(row.expiredAt)
+    ?? timeToMs(row.expiresAt)
+    ?? 0
+  const rawTotal = row.total ?? row.totalCredits
+  const total = typeof rawTotal === 'number' && Number.isFinite(rawTotal) ? rawTotal : null
+  return {
+    accountId,
+    accountName: vaultString(row.accountName) ?? vaultString(row.nickname) ?? vaultString(row.uin) ?? null,
+    accessToken,
+    expiresAtMs,
+    total,
+  }
+}
+
+/** A candidate a dispatch may actually use: it has a token and has not expired. */
+function poolCandidateUsable(row, nowMs = Date.now()) {
+  if (!isPlainObject(row)) return false
+  if (typeof row.accessToken !== 'string' || row.accessToken.trim() === '') return false
+  if (typeof row.expiresAtMs === 'number' && row.expiresAtMs > 0 && row.expiresAtMs <= nowMs) return false
+  return true
+}
+
+/** Candidates read straight from a pool / credential file (used when the caller has none). */
+function poolCandidatesFromFile(poolFile) {
+  const document = readJsonDocumentFile(poolFile)
+  if (!document) return []
+  const credits = isPlainObject(document.credits) ? document.credits : {}
+  const rows = []
+  const push = (row, idHint) => {
+    const candidate = normalizePoolCandidate(row, idHint)
+    if (candidate) rows.push(candidate)
+  }
+  if (Array.isArray(document.accounts)) {
+    for (const row of document.accounts) push(row, isPlainObject(row) ? row.accountId : undefined)
+  } else if (isPlainObject(document.accounts)) {
+    for (const [id, row] of Object.entries(document.accounts)) push(row, id)
+  }
+  if (Array.isArray(document.credentials)) {
+    for (const row of document.credentials) push(row, isPlainObject(row) ? row.accountId : undefined)
+  }
+  for (const row of rows) {
+    if (row.total !== null) continue
+    const entry = credits[row.accountId]
+    const cached = isPlainObject(entry) && isPlainObject(entry.credits) ? entry.credits : undefined
+    if (cached && typeof cached.total === 'number') row.total = cached.total
+  }
+  return rows
+}
+
+/** The candidate list a caller brought, else the one its pool file holds. */
+function poolCandidateList({ poolFile, accounts }) {
+  if (Array.isArray(accounts) && accounts.length) {
+    const rows = []
+    for (const [index, row] of accounts.entries()) {
+      const candidate = normalizePoolCandidate(row, `index-${index}`)
+      if (candidate) rows.push(candidate)
+    }
+    return rows
+  }
+  return poolCandidatesFromFile(poolFile)
+}
+
+/** Rewrite one pool file's `rotation` record, keeping every other key untouched. */
+function writePoolRotation(poolFile, accountId, atMs = Date.now()) {
+  const target = String(poolFile || '').trim()
+  if (!target) return null
+  const document = readJsonDocumentFile(target) || {}
+  document.rotation = { accountId, atMs }
+  writeJsonDocumentFile(target, document)
+  return { accountId, atMs }
+}
+
+/**
+ * Choose the account a dispatch should serve from one pool.
+ *
+ * Preference order: a live token (`accessToken` present, not expired) with credit left
+ * (`total > 0`), highest `total` first; then, when no account has credit, the first live one.
+ * `preferredId` wins over the ranking as long as it satisfies the same "healthy" test — the
+ * caller's own pick must never drag a spent / expired account back in.
+ *
+ * @param {{ poolFile?: string, accounts?: object[], preferredId?: string }} [options]
+ * @returns {{ ok: boolean, accountId: string|null, accountName: string|null,
+ *   total: number|null, expiresAtMs: number|null, candidateCount: number,
+ *   usableCount: number, error?: string }}
+ */
+export function selectBestPoolAccount({ poolFile, accounts, preferredId } = {}) {
+  const rows = poolCandidateList({ poolFile, accounts })
+  const now = Date.now()
+  const usable = rows.filter((row) => poolCandidateUsable(row, now))
+  const byTotalDesc = (left, right) => (right.total ?? -1) - (left.total ?? -1)
+  const withCredit = usable.filter((row) => typeof row.total === 'number' && row.total > 0).sort(byTotalDesc)
+  const preferred = String(preferredId || '').trim()
+  const preferredRow = preferred === '' ? null : usable.find((row) => row.accountId === preferred) || null
+
+  let chosen = null
+  if (preferredRow && typeof preferredRow.total === 'number' && preferredRow.total > 0) chosen = preferredRow
+  else if (withCredit.length) chosen = withCredit[0]
+  else if (usable.length) chosen = usable[0]
+
+  const result = {
+    ok: chosen !== null,
+    accountId: chosen ? chosen.accountId : null,
+    accountName: chosen ? chosen.accountName : null,
+    total: chosen ? chosen.total : null,
+    expiresAtMs: chosen ? chosen.expiresAtMs : null,
+    candidateCount: rows.length,
+    usableCount: usable.length,
+  }
+  if (!chosen) result.error = rows.length ? '没有可用的账号（均已过期或缺少 accessToken）' : '没有可供选择的账号'
+  return result
+}
+
+/**
+ * Move one pool to its next usable account and persist that decision.
+ *
+ * `excludeAccountIds` (plus whatever the file's `rotation` currently names) is skipped, which
+ * is what makes "retry after a 402" land on a DIFFERENT account rather than the one that just
+ * ran out. A pool with no other usable account answers `{ switched: false, reason }` and is
+ * left untouched: writing a rotation nothing can serve would only hide the real failure.
+ *
+ * @param {{ poolFile?: string, excludeAccountIds?: string[], accounts?: object[] }} [options]
+ * @returns {{ ok: boolean, switched: boolean, accountId: string|null, accountName: string|null,
+ *   previousAccountId: string|null, total: number|null, atMs: number|null,
+ *   rotationWritten: boolean, candidateCount: number, excludedCount: number, reason?: string }}
+ */
+export function rotatePoolAccount({ poolFile, excludeAccountIds = [], accounts } = {}) {
+  const rows = poolCandidateList({ poolFile, accounts })
+  const now = Date.now()
+  const previous = readPoolRotation(poolFile)
+  const excluded = new Set()
+  for (const raw of Array.isArray(excludeAccountIds) ? excludeAccountIds : []) {
+    const id = vaultString(raw)
+    if (id !== undefined) excluded.add(id)
+  }
+  if (previous) excluded.add(previous.accountId)
+
+  const available = rows.filter((row) => poolCandidateUsable(row, now) && !excluded.has(row.accountId))
+  const withCredit = available.filter((row) => typeof row.total === 'number' && row.total > 0)
+  const ranked = (withCredit.length ? withCredit : available).sort((left, right) => (right.total ?? -1) - (left.total ?? -1))
+  const chosen = ranked.length ? ranked[0] : null
+
+  if (!chosen) {
+    return {
+      ok: false,
+      switched: false,
+      accountId: null,
+      accountName: null,
+      previousAccountId: previous ? previous.accountId : null,
+      total: null,
+      atMs: null,
+      rotationWritten: false,
+      candidateCount: rows.length,
+      excludedCount: excluded.size,
+      reason: rows.length ? 'no-other-usable-account' : 'no-accounts',
+    }
+  }
+
+  let rotation = null
+  let writeError
+  try {
+    rotation = writePoolRotation(poolFile, chosen.accountId)
+  } catch (error) {
+    writeError = messageOf(error)
+  }
+  return {
+    ok: true,
+    switched: true,
+    accountId: chosen.accountId,
+    accountName: chosen.accountName,
+    previousAccountId: previous ? previous.accountId : null,
+    total: chosen.total,
+    atMs: rotation ? rotation.atMs : null,
+    rotationWritten: rotation !== null,
+    candidateCount: rows.length,
+    excludedCount: excluded.size,
+    ...writeError === undefined ? {} : { writeError },
+  }
+}
+
+// ---------- daily check-in (WorkBuddy / Trae / Doubao) ----------
+//
+// Ported from the connectors' own schedulers and request shapes:
+//   - dsh-connect-workbuddy `src/auto-checkin.ts` + `fetchCheckinStatus` / `claimDailyCheckin`
+//     (`POST /v2/billing/meter/checkin-activity-status`, `/v2/billing/meter/daily-checkin`);
+//   - dsh-connect-trae `src/auto-checkin.ts` + `TraeClient.checkinStatus` / `claimCheckin`
+//     (`POST /trae/api/v2/ug/checkin_credits/status`, `.../claim`, `x-device-id` required);
+//   - dsh-connect-doubao `src/doubao-auto-checkin.ts` + `doubaoSignin`.
+// The desktop plugins run those themselves; with no desktop app there is no scheduler, so this
+// server claims on their behalf and records the day in the same files/shapes the plugins read,
+// so the panel and this server never disagree about "today".
+
+/** Per-region progress file of the WorkBuddy auto check-in (upstream name). */
+export const WORKBUDDY_CHECKIN_STATE_FILE = '.workbuddy-auto-checkin.cn.json'
+/** Progress file of the Trae auto check-in (upstream name). */
+export const TRAE_CHECKIN_STATE_FILE = '.trae-auto-checkin.cn.json'
+/** Progress file of the Doubao auto check-in. */
+export const DOUBAO_CHECKIN_STATE_FILE = '.doubao-auto-checkin.json'
+/** The channels `getCheckinStatus` reports, in display order. */
+export const CHECKIN_ROUTES = ['workbuddy', 'trae', 'doubao']
+
+const CHECKIN_TIMEOUT_MS = 15000
+/** Beijing is UTC+8 all year (no DST), so the day key is a plain offset. */
+const BEIJING_OFFSET_MS = 8 * 3600e3
+const WORKBUDDY_CHECKIN_STATUS_PATH = '/v2/billing/meter/checkin-activity-status'
+const WORKBUDDY_CHECKIN_CLAIM_PATH = '/v2/billing/meter/daily-checkin'
+const TRAE_CHECKIN_DEFAULT_BASE = 'https://api.trae.cn'
+const TRAE_CHECKIN_STATUS_PATH = '/trae/api/v2/ug/checkin_credits/status'
+const TRAE_CHECKIN_CLAIM_PATH = '/trae/api/v2/ug/checkin_credits/claim'
+/** The claim answers this code when THIS DEVICE already took today's reward. */
+const TRAE_CHECKIN_DEVICE_ALREADY = 9095
+/** The claim answers this code when the upstream is momentarily too busy (retry later). */
+const TRAE_CHECKIN_BUSY = 9074
+/** Sealed Doubao browser session (written by dsh-connect-doubao, read with DPAPI on Windows). */
+const DOUBAO_CREDENTIAL_FILE = path.join(os.homedir(), '.dsh', 'doubao-credentials-browser.dpapi')
+
+/** Today's date in Beijing (UTC+8) as `YYYY-MM-DD` — the day the rewards count. */
+export function checkinDayBeijing(nowMs) {
+  const ms = typeof nowMs === 'number' && Number.isFinite(nowMs) ? nowMs : Date.now()
+  return new Date(ms + BEIJING_OFFSET_MS).toISOString().slice(0, 10)
+}
+
+function numberOrZero(value) {
+  return typeof value === 'number' && Number.isFinite(value) ? value : 0
+}
+
+/** A stored id list, de-duplicated and trimmed; anything non-string is dropped. */
+function normalizeIdList(value) {
+  if (!Array.isArray(value)) return []
+  const out = []
+  for (const raw of value) {
+    const id = vaultString(raw)
+    if (id !== undefined && !out.includes(id)) out.push(id)
+  }
+  return out
+}
+
+/**
+ * Read a WorkBuddy / Trae check-in progress file.
+ *
+ * Two layouts are accepted because two writers exist: the connectors write
+ * `{ version, regions: { cn: state } }` (WorkBuddy) or the flat upstream Trae state
+ * (`{ day, done, deviceBlocked, failures, retryAt }`), and this module writes both shapes at
+ * once. Anything unreadable means "nothing done today" — never a thrown error.
+ */
+function readCheckinState(file) {
+  const document = readJsonDocumentFile(file)
+  if (!document) return null
+  const regions = isPlainObject(document.regions) ? document.regions : null
+  const scoped = regions && isPlainObject(regions.cn) ? regions.cn : document
+  const day = vaultString(scoped.day)
+  if (day === undefined) return null
+  return {
+    day,
+    doneAccountIds: normalizeIdList(scoped.doneAccountIds ?? scoped.done),
+    scopeSize: typeof scoped.scopeSize === 'number' && scoped.scopeSize >= 0 ? Math.trunc(scoped.scopeSize) : 0,
+    failures: typeof scoped.failures === 'number' && Number.isFinite(scoped.failures) ? scoped.failures : 0,
+    lastAttemptAtMs: typeof scoped.lastAttemptAtMs === 'number' ? scoped.lastAttemptAtMs : null,
+    ...typeof scoped.lastError === 'string' && scoped.lastError !== '' ? { lastError: scoped.lastError } : {},
+  }
+}
+
+/**
+ * Persist one day's WorkBuddy progress.
+ *
+ * The flat keys are the documented "compatible" shape; `regions.cn` is what the desktop
+ * connector's `readAutoCheckinState` actually parses (it rejects a document without it), so
+ * both are written. No token and no account name is stored — only ids and a failure sentence.
+ */
+function writeWorkbuddyCheckinState(file, state) {
+  const scoped = {
+    day: state.day,
+    doneAccountIds: state.doneAccountIds,
+    scopeSize: state.scopeSize,
+    failures: state.failures,
+    ...state.lastAttemptAtMs === undefined || state.lastAttemptAtMs === null ? {} : { lastAttemptAtMs: state.lastAttemptAtMs },
+    ...state.lastError === undefined ? {} : { lastError: state.lastError },
+  }
+  writeJsonDocumentFile(file, {
+    version: 1,
+    ...scoped,
+    regions: { cn: scoped },
+  })
+}
+
+/**
+ * Persist one day's Trae progress.
+ *
+ * `done` / `deviceBlocked` / `retryAt` are the upstream Trae fields (its `readAutoCheckin`
+ * validates exactly those, and silently forgets the day when they are missing), so they are
+ * written alongside this module's own `doneAccountIds` / `scopeSize` / `lastAttemptAtMs`.
+ */
+function writeTraeCheckinState(file, state) {
+  const now = state.lastAttemptAtMs ?? Date.now()
+  const retryDelayMs = state.failures > 0 ? 30 * 60e3 : 6 * 3600e3
+  writeJsonDocumentFile(file, {
+    day: state.day,
+    doneAccountIds: state.doneAccountIds,
+    done: state.doneAccountIds,
+    scopeSize: state.scopeSize,
+    failures: state.failures,
+    deviceBlocked: state.deviceBlocked === true,
+    retryAt: now + retryDelayMs,
+    lastAttemptAtMs: now,
+    ...state.lastError === undefined ? {} : { lastError: state.lastError },
+  })
+}
+
+/** One WorkBuddy billing call (`{}` body, `code: 0` envelope) reduced to `{ ok, data }`. */
+async function workbuddyCheckinRequest(account, requestPath, doFetch) {
+  const { base } = billingBaseOf(account)
+  const headers = {
+    Authorization: `Bearer ${account.accessToken}`,
+    'Content-Type': 'application/json',
+    Accept: 'application/json',
+  }
+  const uid = vaultString(account.uid)
+  if (uid !== undefined) headers['X-User-Id'] = uid
+  const enterpriseId = vaultString(account.enterpriseId)
+  if (enterpriseId !== undefined) {
+    headers['X-Enterprise-Id'] = enterpriseId
+    headers['X-Tenant-Id'] = enterpriseId
+  }
+  const domain = vaultString(account.domain)
+  if (domain !== undefined) headers['X-Domain'] = domain
+
+  const url = `${base}${requestPath}`
+  let response
+  try {
+    response = await doFetch(url, { method: 'POST', headers, body: '{}', signal: timeoutSignal(CHECKIN_TIMEOUT_MS) })
+  } catch (error) {
+    return { ok: false, error: `无法连接 ${base}（${messageOf(error)}）` }
+  }
+  const document = await readJson(response)
+  if (document === undefined) {
+    return { ok: false, httpStatus: response.status, error: `签到服务返回了非 JSON 响应（http ${response.status}）` }
+  }
+  const code = typeof document.code === 'number' ? document.code : 0
+  if (!response.ok || code !== 0) {
+    const reason = firstString(document, ['msg', 'message', 'Message', 'error'])
+    return {
+      ok: false,
+      httpStatus: response.status,
+      code,
+      error: `签到请求失败（http ${response.status}${code === 0 ? '' : `, code ${code}`}${reason === '' ? '' : `, ${reason}`}）`,
+    }
+  }
+  return { ok: true, data: envelopeData(document) }
+}
+
+/**
+ * The WorkBuddy accounts a check-in may address.
+ *
+ * The shared vault is the primary source (it is what the connector itself scans); the pool
+ * file and `.workbuddy-accounts.json` are the fallback for an installation that has not been
+ * backfilled into the vault yet.
+ */
+function workbuddyCheckinAccounts(home) {
+  const vault = readWorkbuddyVaultAccounts({ dshHome: home, regions: ['cn'] })
+  const accounts = []
+  const seenTokens = new Set()
+  const push = (row) => {
+    if (!isPlainObject(row)) return
+    const accessToken = vaultString(row.accessToken) ?? vaultString(row.token)
+    if (accessToken === undefined || seenTokens.has(accessToken)) return
+    seenTokens.add(accessToken)
+    const accountId = vaultString(row.accountId)
+      ?? 'wb_' + createHash('sha256').update(accessToken).digest('hex').slice(0, 24)
+    const account = {
+      accountId,
+      accountName: vaultString(row.accountName) ?? vaultString(row.nickname) ?? null,
+      accessToken,
+      region: 'cn',
+    }
+    for (const key of ['uid', 'uin', 'enterpriseId', 'domain']) {
+      const value = vaultString(row[key])
+      if (value !== undefined) account[key] = value
+    }
+    accounts.push(account)
+  }
+  for (const row of vault.accounts) push(row)
+  if (accounts.length) return { accounts, errors: vault.errors || [] }
+
+  const poolDocument = readJsonDocumentFile(path.join(home, '.workbuddy-pool.cn.json'))
+  if (poolDocument) {
+    if (Array.isArray(poolDocument.accounts)) {
+      for (const row of poolDocument.accounts) push(row)
+    } else if (isPlainObject(poolDocument.accounts)) {
+      for (const [id, row] of Object.entries(poolDocument.accounts)) {
+        push({ ...(isPlainObject(row) ? row : {}), accountId: id })
+      }
+    }
+  }
+  const recordDocument = readJsonDocumentFile(path.join(home, '.workbuddy-accounts.json'))
+  const recordRows = recordDocument && Array.isArray(recordDocument.accounts) ? recordDocument.accounts : []
+  for (const row of recordRows) push(row)
+  return { accounts, errors: vault.errors || [] }
+}
+
+/**
+ * Claim today's WorkBuddy check-in for every account in `<dshHome>/workbuddy-vault/cn`.
+ *
+ * One account's failure is a ROW, never an exception: the batch is worth running for the
+ * accounts that can answer. Accounts already recorded done today are skipped unless `force`,
+ * which is what makes the periodic sweep (and a restart) idempotent.
+ *
+ * @param {{ dshHome?: string, fetchImpl?: Function, force?: boolean }} [options]
+ * @returns {Promise<{ ok: boolean, route: 'workbuddy', day: string, claimed: number,
+ *   already: number, failed: number, rows: object[], accountCount: number,
+ *   stateFile: string|null, error?: string, lastError?: string }>}
+ */
+export async function runWorkbuddyCheckin({ dshHome, fetchImpl, force = false } = {}) {
+  const home = String(dshHome || '').trim()
+  const day = checkinDayBeijing()
+  if (!home) {
+    return { ok: false, route: 'workbuddy', day, claimed: 0, already: 0, failed: 0, rows: [], accountCount: 0, stateFile: null, error: 'dshHome is required' }
+  }
+  const stateFile = path.join(home, WORKBUDDY_CHECKIN_STATE_FILE)
+  const previous = readCheckinState(stateFile)
+  const base = previous && previous.day === day
+    ? previous
+    : { day, doneAccountIds: [], scopeSize: 0, failures: 0, lastAttemptAtMs: null }
+  const { accounts } = workbuddyCheckinAccounts(home)
+  const doFetch = resolveFetch(fetchImpl)
+
+  const rows = []
+  const doneIds = new Set(base.doneAccountIds)
+  const errors = []
+  let claimed = 0
+  let already = 0
+  let failed = 0
+
+  for (const account of accounts) {
+    const rowBase = { accountId: account.accountId, accountName: account.accountName }
+    if (!force && doneIds.has(account.accountId)) {
+      // Recorded done earlier today: re-asking the upstream would only prove it again.
+      rows.push({ ...rowBase, status: 'already', source: 'local-state' })
+      already += 1
+      continue
+    }
+    if (!doFetch) {
+      rows.push({ ...rowBase, status: 'failed', error: 'this Node runtime has no global fetch(); pass fetchImpl' })
+      failed += 1
+      errors.push('this Node runtime has no global fetch()')
+      continue
+    }
+
+    const status = await workbuddyCheckinRequest(account, WORKBUDDY_CHECKIN_STATUS_PATH, doFetch)
+    if (!status.ok) {
+      rows.push({ ...rowBase, status: 'failed', error: status.error })
+      failed += 1
+      errors.push(status.error)
+      continue
+    }
+    const data = isPlainObject(status.data) ? status.data : {}
+    if (data.today_checked_in === true) {
+      rows.push({ ...rowBase, status: 'already', credit: numberOrZero(data.today_credit), streakDays: numberOrZero(data.streak_days) })
+      doneIds.add(account.accountId)
+      already += 1
+      continue
+    }
+    if (data.active === false) {
+      // No campaign for this account right now: nothing to claim, nothing broken.
+      rows.push({ ...rowBase, status: 'disabled', error: '该账号当前没有可参与的签到活动' })
+      continue
+    }
+
+    const claim = await workbuddyCheckinRequest(account, WORKBUDDY_CHECKIN_CLAIM_PATH, doFetch)
+    if (!claim.ok) {
+      rows.push({ ...rowBase, status: 'failed', error: claim.error })
+      failed += 1
+      errors.push(claim.error)
+      continue
+    }
+    const claimedData = isPlainObject(claim.data) ? claim.data : {}
+    rows.push({
+      ...rowBase,
+      status: 'claimed',
+      credit: numberOrZero(claimedData.credit),
+      streakDays: numberOrZero(claimedData.streak_days),
+      isStreakDay: claimedData.is_streak_day === true,
+    })
+    doneIds.add(account.accountId)
+    claimed += 1
+  }
+
+  const progressed = claimed + already > 0
+  const failures = progressed ? 0 : base.failures + (failed > 0 ? 1 : 0)
+  const state = {
+    day,
+    doneAccountIds: [...doneIds],
+    scopeSize: accounts.length,
+    failures,
+    lastAttemptAtMs: Date.now(),
+    ...errors.length ? { lastError: String(errors[0]) } : {},
+  }
+  let writeError
+  try {
+    writeWorkbuddyCheckinState(stateFile, state)
+  } catch (error) {
+    writeError = messageOf(error)
+  }
+
+  return {
+    ok: failed === 0 && writeError === undefined,
+    route: 'workbuddy',
+    day,
+    claimed,
+    already,
+    failed,
+    rows,
+    accountCount: accounts.length,
+    stateFile,
+    failures,
+    ...state.lastError === undefined ? {} : { lastError: state.lastError },
+    ...writeError === undefined ? {} : { error: writeError },
+  }
+}
+
+/** A stable 16-digit numeric device id, derived per account (Trae keys check-ins on it). */
+function traeCheckinDeviceId(accountId) {
+  const digest = createHash('sha256').update(`trae-checkin\0${os.hostname()}\0${accountId}`).digest()
+  let digits = ''
+  for (const byte of digest) {
+    digits += String(byte % 10)
+    if (digits.length >= 16) break
+  }
+  return digits.slice(0, 16)
+}
+
+/** The credential file Trae accounts are imported into. */
+const TRAE_CREDENTIAL_FILENAME = '.trae-auth.cn.json'
+
+/** One Trae check-in call; `{ ok, payload }`, with a non-zero business `code` treated as failure. */
+async function traeCheckinRequest(account, requestPath, deviceId, doFetch) {
+  const base = String(account.host || TRAE_CHECKIN_DEFAULT_BASE).replace(/\/+$/, '')
+  const url = `${base}${requestPath}`
+  const headers = {
+    Authorization: `Cloud-IDE-JWT ${account.accessToken}`,
+    'Content-Type': 'application/json',
+    Accept: 'application/json',
+    'User-Agent': 'Mozilla/5.0',
+    Origin: 'https://www.trae.cn',
+    Referer: 'https://www.trae.cn/',
+  }
+  if (deviceId) headers['x-device-id'] = deviceId
+  let response
+  try {
+    response = await doFetch(url, { method: 'POST', headers, body: '{}', signal: timeoutSignal(CHECKIN_TIMEOUT_MS) })
+  } catch (error) {
+    return { ok: false, error: `无法连接 ${base}（${messageOf(error)}）` }
+  }
+  const payload = await readJson(response)
+  if (payload === undefined) {
+    return { ok: false, httpStatus: response.status, error: `签到服务返回了非 JSON 响应（http ${response.status}）` }
+  }
+  if (!response.ok) {
+    return { ok: false, httpStatus: response.status, error: `签到请求失败（http ${response.status}）`, payload }
+  }
+  return { ok: true, payload }
+}
+
+/**
+ * Claim today's Trae check-in for every credential in `<dshHome>/.trae-auth.cn.json`.
+ *
+ * `x-device-id` is sent on BOTH calls: Trae keys the daily slot on it, so without it the read
+ * cannot tell "this device already claimed" from "never claimed" and the claim is refused
+ * (`9004`). The id is derived from the machine + account, so it is stable across restarts and
+ * distinct per account (upstream's opt-in "per-account device" behaviour).
+ *
+ * @param {{ dshHome?: string, fetchImpl?: Function, force?: boolean }} [options]
+ * @returns {Promise<{ ok: boolean, route: 'trae', day: string, claimed: number,
+ *   already: number, failed: number, rows: object[], accountCount: number,
+ *   stateFile: string|null, error?: string, lastError?: string }>}
+ */
+export async function runTraeCheckin({ dshHome, fetchImpl, force = false } = {}) {
+  const home = String(dshHome || '').trim()
+  const day = checkinDayBeijing()
+  if (!home) {
+    return { ok: false, route: 'trae', day, claimed: 0, already: 0, failed: 0, rows: [], accountCount: 0, stateFile: null, error: 'dshHome is required' }
+  }
+  const stateFile = path.join(home, TRAE_CHECKIN_STATE_FILE)
+  const previous = readCheckinState(stateFile)
+  const base = previous && previous.day === day
+    ? previous
+    : { day, doneAccountIds: [], scopeSize: 0, failures: 0, lastAttemptAtMs: null }
+  const document = readJsonDocumentFile(path.join(home, TRAE_CREDENTIAL_FILENAME))
+  const stored = document && Array.isArray(document.credentials) ? document.credentials : []
+  const accounts = []
+  const seen = new Set()
+  for (const entry of stored) {
+    const edition = isPlainObject(entry) && typeof entry.edition === 'string' && entry.edition !== '' ? entry.edition : 'cn'
+    const account = normalizeTraeAccount(entry, { edition })
+    if (!account || seen.has(account.accountId)) continue
+    seen.add(account.accountId)
+    accounts.push(account)
+  }
+  const doFetch = resolveFetch(fetchImpl)
+
+  const rows = []
+  const doneIds = new Set(base.doneAccountIds)
+  const errors = []
+  let claimed = 0
+  let already = 0
+  let failed = 0
+  let deviceBlocked = false
+
+  for (const account of accounts) {
+    const rowBase = { accountId: account.accountId, accountName: account.accountName || null }
+    if (!force && doneIds.has(account.accountId)) {
+      rows.push({ ...rowBase, status: 'already', source: 'local-state' })
+      already += 1
+      continue
+    }
+    if (!doFetch) {
+      rows.push({ ...rowBase, status: 'failed', error: 'this Node runtime has no global fetch(); pass fetchImpl' })
+      failed += 1
+      errors.push('this Node runtime has no global fetch()')
+      continue
+    }
+    const deviceId = traeCheckinDeviceId(account.accountId)
+
+    const status = await traeCheckinRequest(account, TRAE_CHECKIN_STATUS_PATH, deviceId, doFetch)
+    if (!status.ok) {
+      rows.push({ ...rowBase, status: 'failed', error: status.error })
+      failed += 1
+      errors.push(status.error)
+      continue
+    }
+    const payload = isPlainObject(status.payload) ? status.payload : {}
+    const businessCode = typeof payload.code === 'number' ? payload.code : 0
+    if (businessCode !== 0) {
+      const message = typeof payload.message === 'string' ? payload.message.slice(0, 160) : ''
+      rows.push({ ...rowBase, status: 'failed', code: businessCode, error: message || `code ${businessCode}` })
+      failed += 1
+      errors.push(message || `code ${businessCode}`)
+      continue
+    }
+    const credits = numberOrZero(payload.credits)
+    if (payload.checked_in === true) {
+      rows.push({ ...rowBase, status: 'already', credit: credits })
+      doneIds.add(account.accountId)
+      already += 1
+      continue
+    }
+    if (payload.enable === false) {
+      rows.push({ ...rowBase, status: 'disabled', error: '该账号未开启签到' })
+      continue
+    }
+
+    const claim = await traeCheckinRequest(account, TRAE_CHECKIN_CLAIM_PATH, deviceId, doFetch)
+    if (!claim.ok) {
+      rows.push({ ...rowBase, status: 'failed', error: claim.error })
+      failed += 1
+      errors.push(claim.error)
+      continue
+    }
+    const claimPayload = isPlainObject(claim.payload) ? claim.payload : {}
+    const claimCode = typeof claimPayload.code === 'number' ? claimPayload.code : 0
+    const claimMessage = typeof claimPayload.message === 'string' ? claimPayload.message.slice(0, 160) : ''
+    if (claimCode === 0) {
+      rows.push({ ...rowBase, status: 'claimed', credit: credits })
+      doneIds.add(account.accountId)
+      claimed += 1
+      continue
+    }
+    if (claimCode === TRAE_CHECKIN_DEVICE_ALREADY) {
+      // This device already took today's reward (another account): nothing left for the day.
+      rows.push({ ...rowBase, status: 'already', code: claimCode, error: claimMessage || '本机今天已领取过签到奖励' })
+      doneIds.add(account.accountId)
+      deviceBlocked = true
+      already += 1
+      continue
+    }
+    rows.push({
+      ...rowBase,
+      status: 'failed',
+      code: claimCode,
+      busy: claimCode === TRAE_CHECKIN_BUSY,
+      error: claimMessage || `code ${claimCode}`,
+    })
+    failed += 1
+    errors.push(claimMessage || `code ${claimCode}`)
+  }
+
+  const progressed = claimed + already > 0
+  const failures = progressed ? 0 : base.failures + (failed > 0 ? 1 : 0)
+  const state = {
+    day,
+    doneAccountIds: [...doneIds],
+    scopeSize: accounts.length,
+    failures,
+    deviceBlocked,
+    lastAttemptAtMs: Date.now(),
+    ...errors.length ? { lastError: String(errors[0]) } : {},
+  }
+  let writeError
+  try {
+    writeTraeCheckinState(stateFile, state)
+  } catch (error) {
+    writeError = messageOf(error)
+  }
+
+  return {
+    ok: failed === 0 && writeError === undefined,
+    route: 'trae',
+    day,
+    claimed,
+    already,
+    failed,
+    rows,
+    accountCount: accounts.length,
+    stateFile,
+    failures,
+    deviceBlocked,
+    ...state.lastError === undefined ? {} : { lastError: state.lastError },
+    ...writeError === undefined ? {} : { error: writeError },
+  }
+}
+
+/**
+ * Resolve the Doubao connector's own `doubaoSignin()`.
+ *
+ * The bundled module is minified, so exports cannot be addressed by name from the outside —
+ * but a function declaration keeps its name, which makes `function.name` the reliable handle.
+ * Reusing the connector's own sign-in (instead of re-implementing the campaign request here)
+ * is deliberate: the campaign code, the `aid` query shape and the cookie header are the
+ * upstream's business, and they change when Doubao rotates the promotion.
+ */
+async function resolveDoubaoSignin(doubaoLibDir) {
+  const dir = String(doubaoLibDir || '').trim()
+  if (!dir) return { error: 'doubaoLibDir is required' }
+  let names
+  try {
+    names = fs.readdirSync(dir)
+  } catch (error) {
+    return { error: `读取豆包连接器目录失败（${messageOf(error)}）` }
+  }
+  for (const name of names) {
+    if (!name.endsWith('.js') || name.startsWith('cli-') || name === 'bin.js') continue
+    const file = path.join(dir, name)
+    let text
+    try {
+      text = fs.readFileSync(file, 'utf8')
+    } catch {
+      continue
+    }
+    if (!/function\s+doubaoSignin\s*\(/.test(text)) continue
+    try {
+      const module = await import(pathToFileURL(file).href)
+      for (const value of Object.values(module)) {
+        if (typeof value === 'function' && value.name === 'doubaoSignin') return { fn: value, file }
+      }
+    } catch (error) {
+      return { error: `加载豆包签到模块失败（${messageOf(error)}）` }
+    }
+  }
+  return { error: '未加载豆包 Cookie 会话（未找到 dsh-connect-doubao 的签到模块）' }
+}
+
+/**
+ * Sign in to the Doubao daily campaign, when this machine has a Doubao session at all.
+ *
+ * The connector's own scheduler stops for the day once the reward is taken, and stops on a
+ * failure the clock cannot fix (expired session, risk challenge). The same rule is applied
+ * here: a day already recorded `signed` / `already` is not asked again unless `force`.
+ *
+ * @param {{ dshHome?: string, doubaoLibDir?: string, fetchImpl?: Function, force?: boolean }} [options]
+ * @returns {Promise<object>}
+ */
+export async function runDoubaoCheckin({ dshHome, doubaoLibDir, fetchImpl, force = false } = {}) {
+  const home = String(dshHome || '').trim()
+  const day = checkinDayBeijing()
+  if (!home) {
+    return { ok: false, route: 'doubao', day, done: false, status: 'unavailable', stateFile: null, error: 'dshHome is required' }
+  }
+  const stateFile = path.join(home, DOUBAO_CHECKIN_STATE_FILE)
+  const previous = readJsonDocumentFile(stateFile)
+  const sameDay = !!previous && previous.day === day
+  if (!force && sameDay && (previous.status === 'signed' || previous.status === 'already')) {
+    return {
+      ok: true,
+      route: 'doubao',
+      day,
+      done: true,
+      status: previous.status,
+      already: true,
+      stateFile,
+      lastAttemptAtMs: typeof previous.lastAttemptAtMs === 'number' ? previous.lastAttemptAtMs : null,
+    }
+  }
+
+  let outcome = { ok: false, status: 'unavailable', error: '' }
+  const resolved = await resolveDoubaoSignin(doubaoLibDir)
+  if (typeof resolved.fn !== 'function') {
+    outcome = { ok: false, status: 'unavailable', error: resolved.error || '未加载豆包 Cookie 会话' }
+  } else {
+    try {
+      const result = await resolved.fn()
+      if (result && result.ok === true) {
+        outcome = {
+          ok: true,
+          status: result.alreadySigned === true ? 'already' : 'signed',
+          rewardAmount: numberOrZero(result.rewardAmount),
+          day: typeof result.date === 'string' && result.date !== '' ? result.date : day,
+        }
+      } else {
+        const reason = String((result && result.reason) || '豆包签到失败')
+        outcome = {
+          ok: false,
+          status: 'failed',
+          error: reason,
+          ...typeof result?.detail === 'string' && result.detail !== '' ? { detail: result.detail } : {},
+        }
+      }
+    } catch (error) {
+      outcome = { ok: false, status: 'failed', error: messageOf(error) }
+    }
+  }
+
+  const atMs = Date.now()
+  const state = {
+    day,
+    status: outcome.status,
+    lastAttemptAtMs: atMs,
+    ...outcome.error ? { lastError: outcome.error } : {},
+  }
+  let writeError
+  try {
+    writeJsonDocumentFile(stateFile, state)
+  } catch (error) {
+    writeError = messageOf(error)
+  }
+  return {
+    ok: outcome.ok,
+    route: 'doubao',
+    day,
+    done: outcome.status === 'signed' || outcome.status === 'already',
+    status: outcome.status,
+    stateFile,
+    lastAttemptAtMs: atMs,
+    ...outcome.rewardAmount === undefined ? {} : { rewardAmount: outcome.rewardAmount },
+    ...outcome.error ? { error: outcome.error } : {},
+    ...writeError === undefined ? {} : { writeError },
+  }
+}
+
+/** How many WorkBuddy accounts a vault home holds for cn (cheap directory count). */
+function countWorkbuddyVaultAccounts(home) {
+  try {
+    return fs.readdirSync(path.join(home, WORKBUDDY_VAULT_DIRNAME, 'cn'))
+      .filter((name) => /^[0-9a-f]{24}\.json$/.test(name)).length
+  } catch {
+    return 0
+  }
+}
+
+/** How many usable Trae accounts a credential file holds. */
+function countTraeCredentialAccounts(home) {
+  const document = readJsonDocumentFile(path.join(home, TRAE_CREDENTIAL_FILENAME))
+  const rows = document && Array.isArray(document.credentials) ? document.credentials : []
+  return rows.filter((row) => isPlainObject(row) && (vaultString(row.accessToken) ?? vaultString(row.token)) !== undefined).length
+}
+
+/** One channel's day summary from its stored state plus the accounts it currently holds. */
+function summarizeCheckinRoute({ state, day, totalCount }) {
+  const liveTotal = Number.isFinite(totalCount) && totalCount > 0 ? Math.trunc(totalCount) : 0
+  const sameDay = !!state && state.day === day
+  const doneIds = sameDay ? state.doneAccountIds : []
+  const scope = Math.max(sameDay && state.scopeSize > 0 ? state.scopeSize : 0, liveTotal)
+  const doneCount = Math.min(doneIds.length, scope)
+  return {
+    day,
+    doneCount,
+    totalCount: scope,
+    done: scope > 0 && doneCount >= scope,
+    lastAttemptAtMs: sameDay ? state.lastAttemptAtMs ?? null : null,
+    lastError: sameDay && state.lastError ? state.lastError : null,
+  }
+}
+
+/**
+ * Today's check-in state for all three channels, read from disk only (no network).
+ *
+ * `done` per channel means "every account this channel currently holds is done for the day".
+ * A channel with nothing to sign in answers `done: true` with `available: false` — the panel
+ * should not show a Doubao row as pending on a machine that never signed in to Doubao.
+ *
+ * @param {{ dshHome?: string }} [options]
+ * @returns {{ ok: boolean, day: string, checkedAtMs: number,
+ *   routes: Record<string, object>, doneCount: number, totalCount: number,
+ *   allDone: boolean, pendingRoutes: string[], error?: string }}
+ */
+export function getCheckinStatus({ dshHome } = {}) {
+  const home = String(dshHome || '').trim()
+  const day = checkinDayBeijing()
+  const checkedAtMs = Date.now()
+  if (!home) {
+    return { ok: false, day, checkedAtMs, routes: {}, doneCount: 0, totalCount: 0, allDone: false, pendingRoutes: [], error: 'dshHome is required' }
+  }
+
+  const workbuddy = summarizeCheckinRoute({
+    state: readCheckinState(path.join(home, WORKBUDDY_CHECKIN_STATE_FILE)),
+    day,
+    totalCount: countWorkbuddyVaultAccounts(home),
+  })
+  const trae = summarizeCheckinRoute({
+    state: readCheckinState(path.join(home, TRAE_CHECKIN_STATE_FILE)),
+    day,
+    totalCount: countTraeCredentialAccounts(home),
+  })
+
+  const doubaoState = readJsonDocumentFile(path.join(home, DOUBAO_CHECKIN_STATE_FILE))
+  const doubaoAvailable = fs.existsSync(DOUBAO_CREDENTIAL_FILE)
+  const doubaoSameDay = !!doubaoState && doubaoState.day === day
+  const doubaoStatus = doubaoSameDay && typeof doubaoState.status === 'string' ? doubaoState.status : null
+  const doubaoDone = doubaoStatus === 'signed' || doubaoStatus === 'already'
+  const doubao = {
+    day,
+    doneCount: doubaoDone ? 1 : 0,
+    totalCount: doubaoAvailable ? 1 : 0,
+    // Nothing to sign in for is not "pending": it is out of scope for the day.
+    done: doubaoAvailable ? doubaoDone : true,
+    available: doubaoAvailable,
+    status: doubaoStatus,
+    lastAttemptAtMs: doubaoSameDay && typeof doubaoState.lastAttemptAtMs === 'number' ? doubaoState.lastAttemptAtMs : null,
+    lastError: doubaoSameDay && typeof doubaoState.lastError === 'string' ? doubaoState.lastError : null,
+  }
+
+  const routes = { workbuddy, trae, doubao }
+  const pendingRoutes = CHECKIN_ROUTES.filter((route) => !routes[route].done)
+  const doneCount = CHECKIN_ROUTES.reduce((sum, route) => sum + routes[route].doneCount, 0)
+  const totalCount = CHECKIN_ROUTES.reduce((sum, route) => sum + routes[route].totalCount, 0)
+  return {
+    ok: true,
+    day,
+    checkedAtMs,
+    routes,
+    doneCount,
+    totalCount,
+    allDone: pendingRoutes.length === 0,
+    pendingRoutes,
   }
 }
