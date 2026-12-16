@@ -181,7 +181,8 @@ function New-DefaultTailBlock {
     $lines = New-Object System.Collections.Generic.List[string]
     $lines.Add('- id: agent-default-model')
     $lines.Add('  config:')
-    $lines.Add("    provider: $([string]$Channel.provider)")
+    $providerYaml = ([string]$Channel.provider).Replace("'", "''")
+    $lines.Add("    provider: '$providerYaml'")
     $modelId = ''
     if ($Channel.defaultModels) {
         $firstModel = @($Channel.defaultModels)[0]
@@ -190,7 +191,10 @@ function New-DefaultTailBlock {
             elseif ($firstModel.id) { $modelId = [string]$firstModel.id }
         }
     }
-    if ($modelId) { $lines.Add("    model: $modelId") }
+    if ($modelId) {
+        $modelIdYaml = $modelId.Replace("'", "''")
+        $lines.Add("    model: '$modelIdYaml'")
+    }
     return @($lines)
 }
 

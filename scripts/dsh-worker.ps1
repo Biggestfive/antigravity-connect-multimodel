@@ -219,8 +219,13 @@ $provider = if ($selectedChannel.provider) { [string]$selectedChannel.provider }
 $modelOverlay = $null
 if ($Model) {
     $modelOverlay = Join-Path $env:TEMP ("dsh-worker-model-$PID-" + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.yml')
-    $modelYaml = "- id: agent-default-model`n  config:`n    provider: $provider`n    model: $Model`n"
-    if ($ThinkingEffort) { $modelYaml += "    reasoningEffort: $ThinkingEffort`n" }
+    $providerYaml = "'" + $provider.Replace("'", "''") + "'"
+    $modelYamlValue = "'" + $Model.Replace("'", "''") + "'"
+    $modelYaml = "- id: agent-default-model`n  config:`n    provider: $providerYaml`n    model: $modelYamlValue`n"
+    if ($ThinkingEffort) {
+        $effortYaml = "'" + $ThinkingEffort.Replace("'", "''") + "'"
+        $modelYaml += "    reasoningEffort: $effortYaml`n"
+    }
     [IO.File]::WriteAllText($modelOverlay, $modelYaml, $utf8)
     $patches += $modelOverlay
 } elseif ($ThinkingEffort) {
@@ -236,6 +241,7 @@ $contract = @"
 3. 可以运行任务单允许的测试或构建命令来自检。
 4. 完成后用中文简要汇报：改了哪些文件、各做了什么、自检结果、仍存在的问题。
 5. 若修改或新建 Windows PowerShell 脚本（.ps1，尤其包含中文等非 ASCII 字符），必须使用 UTF-8 with BOM 编码保存，避免 Windows PowerShell 5.1 按 GBK 误解析报语法错。
+6. 优先使用并行工具调用批量读取文件与独立检索，减少串行往返轮次。
 ----------------------------------------
 "@
 $fullTask = if ($NoContract -or $SessionId) { $Task } else { "$contract`n$Task" }

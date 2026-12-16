@@ -146,6 +146,11 @@ function toFileUrl(absPath) {
   return 'file://' + (normalized.startsWith('/') ? normalized : '/' + normalized)
 }
 
+// Quote a scalar for YAML so numeric-looking model ids (`5`) stay strings.
+function yamlSingleQuote(value) {
+  return "'" + String(value).replace(/'/g, "''") + "'"
+}
+
 // Absolute path for a `file:///...` value, or null when it is not a file URL.
 function fileUrlToPath(value) {
   const text = String(value || '').trim()
@@ -297,6 +302,7 @@ const WORKER_CONTRACT = [
   '3. 可以运行任务单允许的测试或构建命令来自检。',
   '4. 完成后用中文简要汇报：改了哪些文件、各做了什么、自检结果、仍存在的问题。',
   '5. 若修改或新建 Windows PowerShell 脚本（.ps1，尤其包含中文等非 ASCII 字符），必须使用 UTF-8 with BOM 编码保存，避免 Windows PowerShell 5.1 按 GBK 误解析报语法错。',
+  '6. 优先使用并行工具调用批量读取文件与独立检索，减少串行往返轮次。',
   '----------------------------------------',
   '',
 ].join('\n')
@@ -785,8 +791,9 @@ async function main() {
       os.tmpdir(),
       'dsh-worker-model-' + process.pid + '-' + crypto.randomBytes(4).toString('hex') + '.yml',
     )
-    let modelYaml = '- id: agent-default-model\n  config:\n    provider: ' + provider + '\n    model: ' + model + '\n'
-    if (thinkingEffort) modelYaml += '    reasoningEffort: ' + thinkingEffort + '\n'
+    let modelYaml = '- id: agent-default-model\n  config:\n    provider: ' + yamlSingleQuote(provider)
+      + '\n    model: ' + yamlSingleQuote(model) + '\n'
+    if (thinkingEffort) modelYaml += '    reasoningEffort: ' + yamlSingleQuote(thinkingEffort) + '\n'
     fs.writeFileSync(modelOverlay, modelYaml, 'utf8')
     CLEANUP_FILES.push(modelOverlay)
     patches.push(modelOverlay)

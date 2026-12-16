@@ -129,6 +129,11 @@ function toFileUrl(absPath) {
   return 'file://' + (normalized.startsWith('/') ? normalized : '/' + normalized)
 }
 
+// Quote a scalar for YAML so numeric-looking model ids (`5`) stay strings.
+function yamlSingleQuote(value) {
+  return "'" + String(value).replace(/'/g, "''") + "'"
+}
+
 function fileUrlToPath(value) {
   const text = String(value || '').trim()
   if (!/^file:\/\//i.test(text)) return null
@@ -373,7 +378,7 @@ function blockWithName(blockLines, nameValue) {
 // pointing at this connector's provider (plus its first default model when
 // channels.json declares one).
 function newDefaultTailBlock(channel) {
-  const lines = ['- id: agent-default-model', '  config:', '    provider: ' + String(channel.provider || '')]
+  const lines = ['- id: agent-default-model', '  config:', '    provider: ' + yamlSingleQuote(channel.provider || '')]
   const models = Array.isArray(channel.defaultModels) ? channel.defaultModels : []
   let modelId = ''
   if (models.length > 0) {
@@ -381,7 +386,7 @@ function newDefaultTailBlock(channel) {
     if (typeof first === 'string') modelId = first
     else if (first && first.id) modelId = String(first.id)
   }
-  if (modelId) lines.push('    model: ' + modelId)
+  if (modelId) lines.push('    model: ' + yamlSingleQuote(modelId))
   return lines
 }
 
