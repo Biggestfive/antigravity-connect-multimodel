@@ -193,7 +193,11 @@ PanelModules.define('checkin-feedback', ['state-bridge'], function (ctx) {
       counters = (doneCount || 0) + ' / ' + (totalCount || 0) + ' 已签';
     }
     var duration = num(entry.durationMs);
-    var err = entry.error || entry.lastError || '';
+    var rows = rowList(entry);
+    // Per-account rows already render their own `row.error`. Repeating the same sentence in
+    // the channel header would show it twice, so the header error is a FALLBACK for channels
+    // with no rows at all (e.g. an unavailable connector).
+    var err = rows.length ? '' : (entry.error || entry.lastError || '');
     return '<div class="ckfb-route">' +
       '<div class="ckfb-route-hd">' +
         '<span class="ckfb-route-name">' + esc(routeLabel(entry.route)) + '</span>' +

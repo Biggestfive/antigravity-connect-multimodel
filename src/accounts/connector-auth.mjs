@@ -3102,6 +3102,44 @@ async function resolveDoubaoSignin(doubaoLibDir) {
   return { error: '未加载豆包 Cookie 会话（未找到 dsh-connect-doubao 的签到模块）' }
 }
 
+/** Readable Chinese explanations for the connector's machine-readable failure reasons. */
+const DOUBAO_REASON_TEXT = Object.freeze({
+  login_expired: '登录已过期，请重新登录豆包',
+  campaign_changed: '活动已换期，请更新豆包连接器',
+  network_error: '网络不可达',
+  upstream_error: '上游返回异常',
+})
+
+/**
+ * One human-readable Doubao failure sentence. The raw `reason` / `detail` are kept on the
+ * result beside it, so a panel can explain the failure without losing the wire diagnosis.
+ */
+function doubaoFailureError(reason, detail) {
+  const base = DOUBAO_REASON_TEXT[reason] || (reason || '豆包签到失败')
+  return detail ? `${base}：${detail}` : base
+}
+
+/** The single browser-session row the panel renders for Doubao. */
+function doubaoRow(outcome) {
+  const row = {
+    route: 'doubao',
+    accountId: 'doubao',
+    accountName: '豆包（浏览器会话）',
+    status: outcome.status,
+  }
+  return outcome.ok
+    ? { ...row, credit: outcome.rewardAmount }
+    : { ...row, error: outcome.error }
+}
+
+/** Numeric counters EVERY check-in route must expose so `runAllCheckins` can sum them. */
+function doubaoCounters(outcome) {
+  if (!outcome.ok) return { claimed: 0, already: 0, failed: 1 }
+  return outcome.status === 'already'
+    ? { claimed: 0, already: 1, failed: 0 }
+    : { claimed: 1, already: 0, failed: 0 }
+}
+
 /**
  * Sign in to the Doubao daily campaign, when this machine has a Doubao session at all.
  *
@@ -3116,21 +3154,41 @@ export async function runDoubaoCheckin({ dshHome, doubaoLibDir, fetchImpl, force
   const home = String(dshHome || '').trim()
   const day = checkinDayBeijing()
   if (!home) {
-    return { ok: false, route: 'doubao', day, done: false, status: 'unavailable', stateFile: null, error: 'dshHome is required' }
+    const outcome = { ok: false, status: 'unavailable', error: 'dshHome is required' }
+    return {
+      ok: false,
+      route: 'doubao',
+      day,
+      done: false,
+      status: outcome.status,
+      stateFile: null,
+      ...doubaoCounters(outcome),
+      rows: [doubaoRow(outcome)],
+      error: outcome.error,
+    }
   }
   const stateFile = path.join(home, DOUBAO_CHECKIN_STATE_FILE)
   const previous = readJsonDocumentFile(stateFile)
   const sameDay = !!previous && previous.day === day
   if (!force && sameDay && (previous.status === 'signed' || previous.status === 'already')) {
+    const cached = {
+      ok: true,
+      status: previous.status,
+      // Nothing was claimed during THIS run: a cached day is an "already" for the sweep.
+      counters: { claimed: 0, already: 1, failed: 0 },
+      rewardAmount: typeof previous.rewardAmount === 'number' ? previous.rewardAmount : undefined,
+    }
     return {
       ok: true,
       route: 'doubao',
       day,
       done: true,
       status: previous.status,
-      already: true,
       stateFile,
       lastAttemptAtMs: typeof previous.lastAttemptAtMs === 'number' ? previous.lastAttemptAtMs : null,
+      ...cached.counters,
+      rows: [doubaoRow(cached)],
+      ...cached.rewardAmount === undefined ? {} : { rewardAmount: cached.rewardAmount },
     }
   }
 
@@ -3149,12 +3207,14 @@ export async function runDoubaoCheckin({ dshHome, doubaoLibDir, fetchImpl, force
           day: typeof result.date === 'string' && result.date !== '' ? result.date : day,
         }
       } else {
-        const reason = String((result && result.reason) || '豆包签到失败')
+        const reason = String((result && result.reason) || '')
+        const detail = typeof result?.detail === 'string' && result.detail !== '' ? result.detail : undefined
         outcome = {
           ok: false,
           status: 'failed',
-          error: reason,
-          ...typeof result?.detail === 'string' && result.detail !== '' ? { detail: result.detail } : {},
+          error: doubaoFailureError(reason, detail),
+          ...reason === '' ? {} : { reason },
+          ...detail === undefined ? {} : { detail },
         }
       }
     } catch (error) {
@@ -3167,6 +3227,7 @@ export async function runDoubaoCheckin({ dshHome, doubaoLibDir, fetchImpl, force
     day,
     status: outcome.status,
     lastAttemptAtMs: atMs,
+    ...outcome.rewardAmount === undefined ? {} : { rewardAmount: outcome.rewardAmount },
     ...outcome.error ? { lastError: outcome.error } : {},
   }
   let writeError
@@ -3183,7 +3244,11 @@ export async function runDoubaoCheckin({ dshHome, doubaoLibDir, fetchImpl, force
     status: outcome.status,
     stateFile,
     lastAttemptAtMs: atMs,
+    ...doubaoCounters(outcome),
+    rows: [doubaoRow(outcome)],
     ...outcome.rewardAmount === undefined ? {} : { rewardAmount: outcome.rewardAmount },
+    ...outcome.reason === undefined ? {} : { reason: outcome.reason },
+    ...outcome.detail === undefined ? {} : { detail: outcome.detail },
     ...outcome.error ? { error: outcome.error } : {},
     ...writeError === undefined ? {} : { writeError },
   }

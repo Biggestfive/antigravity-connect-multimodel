@@ -38,6 +38,7 @@ import {
   readWorkbuddyVaultAccounts,
   rotatePoolAccount,
   rotateQwenworkPoolAccount,
+  runDoubaoCheckin,
   runTraeCheckin,
   runWorkbuddyCheckin,
   selectBestQwenworkAccount,
@@ -69,6 +70,10 @@ function ok(msg) {
 }
 function cleanup(dir) {
   try { fs.rmSync(dir, { recursive: true, force: true }) } catch {}
+}
+function writeJson(file, document) {
+  fs.mkdirSync(path.dirname(file), { recursive: true })
+  fs.writeFileSync(file, JSON.stringify(document, null, 2) + '\n', 'utf8')
 }
 
 // ---------- shared fixtures ----------
@@ -1865,6 +1870,101 @@ function qwenworkSaveProbe(serverSource, home, yamlMod) {
   })
 }
 
+// ---------- 6b. Doubao check-in counters + readable failures ----------
+
+// `doubaoSignin()` lives inside the connector's minified bundle and cannot be imported by name,
+// so a tiny fixture module with a `function doubaoSignin(...)` declaration stands in for it —
+// `resolveDoubaoSignin` discovers the export by function.name, exactly as it does in production.
+// The SAME file is rewritten between cases: a second matching file would be skipped because
+// Node caches ESM modules, so keeping one file makes every case observe the new body.
+function writeDoubaoConnectorFixture(dir, body) {
+  fs.mkdirSync(dir, { recursive: true })
+  fs.writeFileSync(path.join(dir, 'doubao-fixture.js'),
+    `import fs from 'node:fs';\n` +
+    `import path from 'node:path';\n` +
+    `export function doubaoSignin() { return JSON.parse(fs.readFileSync(path.join(${JSON.stringify(dir)}, 'state.json'), 'utf8')) }\n`,
+    'utf8')
+}
+
+async function testDoubaoCheckinResult() {
+  step('6b. Doubao check-in: numeric counters, per-account rows and readable error detail')
+
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'acm-doubao-checkin-'))
+  try {
+    const home = path.join(root, 'dsh-home')
+    const libDir = path.join(root, 'doubao-lib')
+    fs.mkdirSync(home, { recursive: true })
+    writeJson(path.join(libDir, 'state.json'), { ok: false, reason: 'upstream_error', detail: 'HTTP 500 @ claim' })
+    writeDoubaoConnectorFixture(libDir)
+
+    const failed = await runDoubaoCheckin({ dshHome: home, doubaoLibDir: libDir })
+    assert(failed.route === 'doubao' && failed.ok === false, 'the Doubao result names its route and is not ok')
+    // The bug: a failed Doubao sweep used to carry NO failed counter, so the panel's totals
+    // silently dropped it. Now every branch declares all three numeric counters.
+    assert(failed.failed === 1 && failed.claimed === 0 && failed.already === 0,
+      'a failed Doubao run reports failed=1, claimed=0, already=0: ' + JSON.stringify(failed))
+    assert(/上游返回异常/.test(String(failed.error)) && /HTTP 500 @ claim/.test(String(failed.error)),
+      'the upstream_error reason becomes readable Chinese carrying the detail: ' + failed.error
+    )
+    assert(failed.reason === 'upstream_error' && failed.detail === 'HTTP 500 @ claim',
+      'the raw reason / detail are kept for diagnosis: ' + JSON.stringify(failed))
+    assert(Array.isArray(failed.rows) && failed.rows.length === 1, 'the failed run carries one detail row')
+    assert(failed.rows[0].accountId === 'doubao' && failed.rows[0].accountName === '豆包（浏览器会话）',
+      'the row names the browser session')
+    assert(failed.rows[0].status === 'failed' && /HTTP 500/.test(String(failed.rows[0].error)),
+      'the row repeats no more than its own readable error: ' + JSON.stringify(failed.rows[0]))
+
+    const stateFile = path.join(home, '.doubao-auto-checkin.json')
+    const state = JSON.parse(fs.readFileSync(stateFile, 'utf8'))
+    assert(/上游返回异常/.test(String(state.lastError)) && /HTTP 500/.test(String(state.lastError)),
+      'the readable sentence (detail included) is stored for getCheckinStatus')
+    ok('runDoubaoCheckin failure: failed=1, human-readable Chinese error with detail, one failure row')
+
+    // Every documented reason must have a readable sentence; an unknown reason still survives.
+    const cases = [
+      ['login_expired', '登录已过期，请重新登录豆包'],
+      ['campaign_changed', '活动已换期，请更新豆包连接器'],
+      ['network_error', '网络不可达'],
+      ['upstream_error', '上游返回异常'],
+      ['something_new', 'something_new'],
+    ]
+    for (const [reason, text] of cases) {
+      writeJson(stateFile, { day: checkinDayBeijing(), status: 'pending' })
+      // Keep the failure body parameterised by a mutable variable so the cached ESM module
+      // observes the new case without re-importing the file.
+      writeJson(path.join(libDir, 'state.json'), { reason, detail: 'DIAG-' + reason })
+      const run = await runDoubaoCheckin({ dshHome: home, doubaoLibDir: libDir, force: true })
+      assert(run.failed === 1 && run.claimed === 0 && run.already === 0, reason + ' is counted as one failure')
+      assert(run.error.indexOf(text) === 0, reason + ' maps to a readable sentence: ' + run.error)
+      assert(run.error.endsWith('：DIAG-' + reason), reason + ' appends its detail: ' + run.error)
+      assert(run.reason === reason && run.detail === 'DIAG-' + reason, reason + ' keeps the raw diagnosis')
+    }
+    ok('all Doubao reasons are human-readable, append their detail and keep reason / detail')
+
+    // -- a cache hit is "already" and carries all three counters too --
+    writeJson(stateFile, { day: checkinDayBeijing(), status: 'signed', rewardAmount: 5 })
+    const cached = await runDoubaoCheckin({ dshHome: home, doubaoLibDir: libDir })
+    assert(cached.ok === true && cached.already === 1 && cached.claimed === 0 && cached.failed === 0,
+      'a cached day is an already for this sweep: ' + JSON.stringify(cached))
+    assert(Array.isArray(cached.rows) && cached.rows.length === 1 && cached.rows[0].status === 'signed',
+      'the cached row still describes the browser session')
+    ok('a cached Doubao day reports already=1 and a browser-session row')
+
+    // -- a fresh claim is claimed=1 and the row carries the reward --
+    writeJson(stateFile, { day: '1999-01-01', status: 'failed' })
+    writeJson(path.join(libDir, 'state.json'), { ok: true, rewardAmount: 7 })
+    const claimed = await runDoubaoCheckin({ dshHome: home, doubaoLibDir: libDir, force: true })
+    assert(claimed.ok === true && claimed.claimed === 1 && claimed.already === 0 && claimed.failed === 0,
+      'a fresh reward is one claim: ' + JSON.stringify(claimed))
+    assert(claimed.rows[0].credit === 7, 'the successful row carries the reward amount')
+    const reload = JSON.parse(fs.readFileSync(stateFile, 'utf8'))
+    assert(reload.rewardAmount === 7, 'the cached day remembers the reward for the next report')
+    ok('a fresh Doubao claim reports claimed=1 and a credited row')
+  } finally {
+    cleanup(root)
+  }
+}
+
 // ---------- 7. QwenWork native PKCE device flow ----------
 
 async function testQwenworkDeviceFlow() {
@@ -2501,6 +2601,7 @@ async function main() {
     ['panel / server contract', testPanelAndServerContract],
     ['WorkBuddy vault + live credits', testWorkbuddyVault],
     ['pool rotation + daily check-in', testPoolRotationAndCheckin],
+    ['Doubao check-in result', testDoubaoCheckinResult],
     ['QwenWork device flow', testQwenworkDeviceFlow],
     ['QwenWork account pool', testQwenworkPool],
   ]

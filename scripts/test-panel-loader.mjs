@@ -260,6 +260,23 @@ check('checkin-feedback parses the backend check-in fields', () => {
   }
 })
 
+check('checkin-feedback does not repeat a channel error next to per-account rows', () => {
+  const file = listing.modules.find((m) => m.name === '03b-checkin-feedback.js')
+  assert(file, 'missing js module 03b-checkin-feedback.js')
+  const code = fs.readFileSync(path.join(JS_DIR, file.name), 'utf8')
+  // The header error must be gated on "no rows": rowList(entry) renders each row.error, so
+  // printing entry.error / entry.lastError again in the header would duplicate the sentence.
+  const header = /var\s+err\s*=\s*([^;]+);/.exec(code)
+  assert(header, 'routeHtml has no header `err` assignment')
+  assert(/rows\.length/.test(header[1]),
+    'the header error is not gated on rows.length: ' + header[1])
+  assert(/^\s*rows\.length\s*\?\s*''\s*:\s*\(entry\.error\s*\|\|\s*entry\.lastError/.test(header[1]),
+    'the header error is not the rows-gated fallback: ' + header[1])
+  // Static guard: the row renderer is the ONLY place that prints row.error.
+  assert(/row\.error\s*\?/.test(code), 'rowsHtml does not render row.error')
+  assert(/ckfb-err/.test(code), 'no error element is rendered at all')
+})
+
 check('manage-tools gives the check-in sweep and the live probe a 60s timeout', () => {
   const file = listing.modules.find((m) => m.name === '04-manage-tools.js')
   assert(file, 'missing js module 04-manage-tools.js')
