@@ -351,7 +351,7 @@ function testConnectorUpdater() {
     return { spawnImpl, calls }
   }
 
-  const makeUpdater = (spawnImpl) => createConnectorUpdater({
+  const makeUpdater = (spawnImpl, overrides = {}) => createConnectorUpdater({
     DESKTOP_HOME: '/tmp/dsh',
     DESKTOP_PROFILE_DIR: '/tmp/dsh/profile',
     EFFECTIVE_DSH_HOME: '/tmp/dsh',
@@ -370,6 +370,7 @@ function testConnectorUpdater() {
     // Return a fake registry response directly so checkConnectors never calls global fetch.
     withTimeout: async () => ({ version: '9.9.9' }),
     spawnImpl,
+    ...overrides,
   })
 
   return (async () => {
@@ -399,7 +400,36 @@ function testConnectorUpdater() {
       assert(String(r.error).includes('DSH'), 'locked-file hint is preserved')
     }
 
-    console.log('[OK] 5. Connector updater ERESOLVE -> --force retry & EBUSY no-retry verified')
+    // 3) A file lock (EBUSY) on the desktop profile dir must transparently fall back to the
+    //    plugin's own node_modules and still report success (zero downtime, DSH stays open).
+    {
+      const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), 'acm-fallback-'))
+      const pkgDir = path.join(profileDir, 'node_modules', 'pkg-conn')
+      fs.mkdirSync(pkgDir, { recursive: true })
+      fs.writeFileSync(path.join(pkgDir, 'package.json'), JSON.stringify({ version: '1.0.0' }), 'utf8')
+      const { spawnImpl, calls } = makeMockSpawn([
+        { code: 1, stderr: 'EBUSY resource locked by another process' },
+        { code: 0, stderr: '' },
+      ])
+      const r = await makeUpdater(spawnImpl, {
+        DESKTOP_PROFILE_DIR: profileDir,
+        resolveConnectorPkgDir: () => pkgDir,
+      }).updateConnectors({ packages: ['wb'] })
+      assert(r.ok === true, 'EBUSY on desktop profile dir returns ok:true after plugin fallback')
+      assert(r.pluginFallbackUsed === true, 'top-level pluginFallbackUsed marker is set')
+      assert(typeof r.note === 'string' && r.note.includes('无需关闭'), 'note explains zero-downtime fallback')
+      assert(calls.length === 2, 'npm invoked twice (desktop attempt + plugin fallback)')
+      assert(calls[0].cmd === 'npm' && calls[1].cmd === 'npm', 'both invocations use npm')
+      assert(calls[0].cwd === profileDir, 'first install targeted the desktop profile dir')
+      assert(calls[1].cwd === '/plugin', 'fallback install targeted the plugin dir __dirname')
+      const last = r.logs[r.logs.length - 1]
+      assert(last.usedPluginFallback === true, 'last log records usedPluginFallback === true')
+      assert(last.fallbackWorkDir === '/plugin', 'last log records fallbackWorkDir === __dirname')
+      assert(last.initialWorkDir === profileDir, 'last log records initialWorkDir === desktop profile dir')
+      fs.rmSync(profileDir, { recursive: true, force: true })
+    }
+
+    console.log('[OK] 5. Connector updater ERESOLVE retry, EBUSY no-retry & plugin fallback verified')
   })()
 }
 

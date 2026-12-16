@@ -227,6 +227,46 @@ export function createConnectorUpdater(deps = {}) {
     })
   }
 
+  // Classify a failed install. Both checks look at the captured stdout/stderr (plus the spawn
+  // error) so they work with real npm/pnpm output as well as injected test doubles.
+  function installOutput(res) {
+    return `${(res && res.stderrTail) || ''}\n${(res && res.stdoutTail) || ''}\n${(res && res.error) || ''}`
+  }
+
+  function isFileLockError(res) {
+    return /EBUSY|EPERM|ELIFECYCLE|locked|os error 32|另一个程序正在使用此文件|being used by another process/i.test(installOutput(res))
+  }
+
+  function isEresolveError(res) {
+    return !!(res && !res.ok)
+      && /ERESOLVE|could not resolve dependency|conflicting peer dependency/i.test(installOutput(res))
+  }
+
+  // Initial install + one npm ERESOLVE -> --force retry, shared by the desktop-profile install
+  // and the plugin-dir fallback. pnpm has no ERESOLVE, so only the npm path gets the fallback.
+  // Never use --legacy-peer-deps: that would silently skip the peers required by
+  // @deepseek-ai/dsh-app-boot.
+  async function installIntoDir({ workDir, specs, usePnpm, timeoutMs }) {
+    const pkgMgr = usePnpm ? 'pnpm' : 'npm'
+    const baseArgs = usePnpm
+      ? ['add', '--reporter=append-only', ...specs]
+      : ['install', '--no-audit', '--no-fund', ...specs]
+    const runInstall = (pkgArgs) => runPkgCommand({ pkgMgr, pkgArgs, workDir, timeoutMs })
+    const cmdLineFor = (args) => `${pkgMgr} ${args.join(' ')}`
+
+    let res = await runInstall(baseArgs)
+    const initialExitCode = res.exitCode
+    if (!usePnpm && isEresolveError(res)) {
+      const forcedArgs = [...baseArgs, '--force']
+      res = await runInstall(forcedArgs)
+      res.usedForceFallback = true
+      res.initialExitCode = initialExitCode
+      res.originalCommand = cmdLineFor(baseArgs)
+      res.fallbackReason = 'initial npm install hit an ERESOLVE peer dependency conflict'
+    }
+    return res
+  }
+
   async function updateConnectors({ packages } = {}) {
     const status = await checkConnectors()
     let targets = Array.isArray(packages) && packages.length
@@ -253,43 +293,40 @@ export function createConnectorUpdater(deps = {}) {
     }
 
     const logs = []
+    let pluginFallbackUsed = false
     for (const [workDir, items] of byDir.entries()) {
       const usePnpm = workDir === DESKTOP_PROFILE_DIR && fs.existsSync(path.join(workDir, 'pnpm-lock.yaml'))
       // 有精确最新版本时直接钉版本号，绕开 pnpm minimumReleaseAge 对 @latest 的静默拦截
       const specs = items.map((item) => item.latestVersion ? `${item.packageName}@${item.latestVersion}` : `${item.packageName}@latest`)
-      const pkgMgr = usePnpm ? 'pnpm' : 'npm'
-      const baseArgs = usePnpm
-        ? ['add', '--reporter=append-only', ...specs]
-        : ['install', '--no-audit', '--no-fund', ...specs]
       const timeoutMs = usePnpm ? 180000 : 120000
       // Run npm/pnpm directly inside the target dir — no powershell.exe wrapper — so this works
       // on Windows/macOS/Linux. `shell` is only needed on Windows to resolve the npm.cmd shim.
-      const runInstall = (pkgArgs) => runPkgCommand({ pkgMgr, pkgArgs, workDir, timeoutMs })
-      const cmdLineFor = (args) => `${pkgMgr} ${args.join(' ')}`
+      let res = await installIntoDir({ workDir, specs, usePnpm, timeoutMs })
 
-      let res = await runInstall(baseArgs)
-      const initialExitCode = res.exitCode
-      // An upstream connector may pull in a peer that conflicts with the bundled dsh packages;
-      // npm then aborts with ERESOLVE. Retry once with --force so peer dependencies are still
-      // installed. Never use --legacy-peer-deps: that would silently skip the peers required by
-      // @deepseek-ai/dsh-app-boot. pnpm has no ERESOLVE, so only the npm path gets this fallback.
-      const peerConflict = !usePnpm && !res.ok
-        && /ERESOLVE|could not resolve dependency|conflicting peer dependency/i.test(`${res.stderrTail || ''}\n${res.stdoutTail || ''}`)
-      if (peerConflict) {
-        const forcedArgs = [...baseArgs, '--force']
-        res = await runInstall(forcedArgs)
-        res.usedForceFallback = true
-        res.initialExitCode = initialExitCode
-        res.originalCommand = cmdLineFor(baseArgs)
-        res.fallbackReason = 'initial npm install hit an ERESOLVE peer dependency conflict'
+      // A running DSH desktop client may hold locks on its own profile directory. In that case
+      // install the very same specs into the plugin's node_modules instead: server.mjs and
+      // dsh-worker.mjs resolve __dirname/node_modules first, so the update takes effect without
+      // ever closing the desktop app.
+      if (!res.ok && workDir !== __dirname && isFileLockError(res)) {
+        const fallback = await installIntoDir({ workDir: __dirname, specs, usePnpm: false, timeoutMs: 120000 })
+        if (fallback.ok) {
+          fallback.usedPluginFallback = true
+          fallback.fallbackWorkDir = __dirname
+          fallback.initialWorkDir = workDir
+          logs.push(fallback)
+          pluginFallbackUsed = true
+          continue
+        }
+        res = fallback
       }
+
       logs.push(res)
       if (!res.ok) {
         const detail = res.stderrTail || res.error || 'exit ' + res.exitCode
-        const lockedHint = /EBUSY|EPERM|ELIFECYCLE|locked|os error 32|另一个程序正在使用此文件|being used by another process/i.test(`${res.stderrTail || ''}\n${res.stdoutTail || ''}`)
+        const lockedHint = isFileLockError(res)
           ? '（可能被正在运行的 DSH 桌面端占用文件，请先关闭 DSH 桌面端后重试）'
           : ''
-        return { ok: false, error: `更新失败 (${res.command || cmdLineFor(baseArgs)}): ${detail}${lockedHint}`, logs }
+        return { ok: false, error: `更新失败 (${res.command || `${usePnpm ? 'pnpm' : 'npm'} install`}): ${detail}${lockedHint}`, logs }
       }
     }
 
@@ -302,6 +339,10 @@ export function createConnectorUpdater(deps = {}) {
       syncOk: !!(sync && sync.ok),
       routes: listRoutes(),
       status: nextStatus,
+      ...(pluginFallbackUsed ? {
+        pluginFallbackUsed: true,
+        note: '桌面端目录被占用，已自动更新到插件独立目录并优先加载，无需关闭 DSH 桌面端',
+      } : {}),
     }
   }
 
