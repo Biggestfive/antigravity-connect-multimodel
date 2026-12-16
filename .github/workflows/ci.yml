@@ -1,0 +1,119 @@
+# Cross-platform CI for antigravity-connect-multimodel.
+#
+# Every suite below is offline: it runs against temp fixtures, fake connector
+# packages and stub dsh CLIs, so no real model quota is consumed.
+# test:v17 is Windows-only because it shells out to powershell.exe to validate
+# the .ps1 AST (plus the UTF-8 BOM contract); on Linux that step is skipped.
+#
+# The matrix stays lean on purpose (2 jobs x Node 22). To widen coverage, add
+# `20` to matrix.node-version and switch the setup-node input to
+# `node-version: ${{ matrix.node-version }}`.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+# Read-only checkout is all this workflow needs.
+permissions:
+  contents: read
+
+# A newer push to the same branch/PR cancels the superseded run.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          # package-lock.json is gitignored in this repo, so in a fresh checkout
+          # it does not exist and `npm ci` cannot be used. `yaml` is the only
+          # runtime dependency the offline suites need (server.mjs loads it for
+          # .credentials.yaml / route parsing); the optional dsh-connect-*
+          # connectors are platform-specific and skipped here.
+          if [ -f package-lock.json ]; then
+            npm ci --omit=optional --ignore-scripts --no-audit --no-fund
+          else
+            npm install --omit=optional --ignore-scripts --no-audit --no-fund --no-save
+          fi
+
+      - name: Syntax-check server.mjs and src/**/*.mjs
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --check server.mjs
+          shopt -s globstar nullglob
+          files=(src/**/*.mjs)
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "::error::no src/**/*.mjs files found"
+            exit 1
+          fi
+          for file in "${files[@]}"; do
+            echo "node --check ${file}"
+            node --check "${file}"
+          done
+
+      # Each suite below is offline and safe to run without credentials.
+      - name: Test parallel scope guard
+        run: npm run test:parallel
+
+      - name: Test quota service
+        run: npm run test:quota
+
+      - name: Test accounts / auth
+        run: npm run test:accounts
+
+      - name: Test architecture
+        run: npm run test:arch
+
+      - name: Test custom API
+        run: npm run test:custom-api
+
+      - name: Test standalone mode
+        run: npm run test:standalone
+
+      - name: Test worker watchdog
+        run: npm run test:watchdog
+
+      - name: Test host verifier
+        run: npm run test:verifier
+
+      - name: Test multi-stage pipeline
+        run: npm run test:pipeline
+
+      - name: Test worker timeout auto-resume
+        run: npm run test:timeout-resume
+
+      - name: Test modular panel loader
+        run: npm run test:panel
+
+      - name: Test v1.9 MCP end-to-end wiring
+        run: npm run test:v19
+
+      # Windows-only: exercises powershell.exe AST validation of the .ps1
+      # scripts (sync-routes.ps1 / dsh-worker.ps1) and their BOM contract.
+      - name: Test v1.7 PowerShell contract
+        if: runner.os == 'Windows'
+        run: npm run test:v17
