@@ -33,6 +33,14 @@ import {
   parseScannedModelsPayload,
   scanCustomProviderModels,
 } from './src/custom-api/scanner.mjs'
+// Native connector sign-in without the DSH desktop: WorkBuddy browser OAuth,
+// Trae local-client credential decryption, and opening login pages.
+import {
+  openExternalUrl,
+  traeSyncDesktop,
+  workbuddyOAuthPoll,
+  workbuddyOAuthStart,
+} from './src/accounts/connector-auth.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 function resolveEnvPath(val, fallback) {
@@ -1693,6 +1701,15 @@ async function launchLogin({ route } = {}) {
 // ever echoed back — only counts / paths are returned.
 const CONNECTOR_CREDENTIAL_FILES = { workbuddy: '.workbuddy-pool.cn.json', trae: '.trae-auth.cn.json' }
 
+// Full WorkBuddy account records captured by the native browser OAuth login (and any manual
+// import of a complete account object). Kept beside the pool file so the pool / quota
+// lookups stay untouched, and so refreshToken / uid / nickname / expiresAtMs survive.
+const WORKBUDDY_ACCOUNTS_FILE = '.workbuddy-accounts.json'
+const WORKBUDDY_ACCOUNT_FIELDS = [
+  'refreshToken', 'uid', 'nickname', 'uin', 'expiresAtMs', 'refreshExpiresAtMs',
+  'domain', 'enterpriseId', 'region', 'source', 'createdAt',
+]
+
 // Resolve the credential file for a route: an existing copy in the desktop home wins,
 // then the plugin-owned standalone home, else the default path under the effective home.
 function connectorCredentialFile(route) {
@@ -1770,6 +1787,35 @@ function mergeWorkbuddyAccount(existing, entry) {
   return { pool, accountCount: list.length, accountId: entry.accountId || null }
 }
 
+// Resolve `.workbuddy-accounts.json` the same way the pool file is resolved: an existing
+// copy in the desktop home wins, then the plugin-owned standalone home, else the default
+// path under the effective home.
+function workbuddyAccountsFile() {
+  for (const home of [DESKTOP_HOME, STANDALONE_DSH_HOME]) {
+    const candidate = path.join(home, WORKBUDDY_ACCOUNTS_FILE)
+    try { if (fs.existsSync(candidate)) return candidate } catch {}
+  }
+  return path.join(effectiveDshHome(), WORKBUDDY_ACCOUNTS_FILE)
+}
+
+// Merge one COMPLETE WorkBuddy account record (accessToken / refreshToken / uid / nickname /
+// expiresAtMs / …) into `.workbuddy-accounts.json`, keyed by accountId (uid as fallback) so
+// re-logging in the same account updates it instead of duplicating it.
+function mergeWorkbuddyAccountRecord(entry) {
+  const file = workbuddyAccountsFile()
+  const existing = readConnectorCredentialJson(file)
+  const list = Array.isArray(existing && existing.accounts) ? existing.accounts.slice() : []
+  const keyOf = (row) => (row && typeof row === 'object' ? String(row.accountId || row.uid || '') : '')
+  const identity = String(entry.accountId || entry.uid || '')
+  const idx = list.findIndex((row) => (identity !== '' && keyOf(row) === identity)
+    || (entry.accessToken && row && String(row.accessToken || '') === entry.accessToken))
+  if (idx >= 0) list[idx] = { ...(list[idx] && typeof list[idx] === 'object' ? list[idx] : {}), ...entry }
+  else list.push({ ...entry })
+  const payload = { version: 1, updatedAt: new Date().toISOString(), accounts: list }
+  const backupFile = writeConnectorCredentialJson(file, payload)
+  return { file, accountCount: list.length, backupFile }
+}
+
 function traeCredentialList(value) {
   if (!value || typeof value !== 'object') return []
   if (Array.isArray(value.credentials)) return value.credentials.filter((c) => c && typeof c === 'object')
@@ -1815,6 +1861,9 @@ function saveConnectorCredential({ route, credential } = {}) {
   const existing = readConnectorCredentialJson(target)
   let payload = null
   let accountCount = 0
+  // Set only for a WorkBuddy account object: the supplementary full-record file.
+  let accountsFile = null
+  let accountsFileCount = null
 
   if (key === 'workbuddy') {
     let parsed = null
@@ -1835,13 +1884,30 @@ function saveConnectorCredential({ route, credential } = {}) {
       const token = String(parsed.accessToken || parsed.token || '').trim()
       if (!token) throw new Error('workbuddy credential 缺少 accessToken')
       const entry = { accessToken: token }
-      if (parsed.accountId || parsed.id) entry.accountId = String(parsed.accountId || parsed.id)
+      if (parsed.accountId || parsed.id || parsed.uid) {
+        entry.accountId = String(parsed.accountId || parsed.id || parsed.uid)
+      }
       if (parsed.accountName || parsed.nickname) entry.accountName = String(parsed.accountName || parsed.nickname)
       if (parsed.host) entry.host = String(parsed.host)
       if (parsed.accessTokenExpires) entry.accessTokenExpires = parsed.accessTokenExpires
+      // A native OAuth login (or a full account hand-off) carries more than a token: keep
+      // every field so a refresh / re-login does not have to start over, and so the panel
+      // can show which account it is without re-decoding the JWT.
+      for (const field of WORKBUDDY_ACCOUNT_FIELDS) {
+        const value = parsed[field]
+        if (value === undefined || value === null || value === '') continue
+        if (entry[field] === undefined) entry[field] = value
+      }
+      if (!entry.accessTokenExpires && typeof entry.expiresAtMs === 'number') {
+        entry.accessTokenExpires = entry.expiresAtMs
+      }
       const merged = mergeWorkbuddyAccount(existing, entry)
       payload = merged.pool
       accountCount = merged.accountCount
+      // Supplementary full-record file (.workbuddy-accounts.json), independent of the pool.
+      const mirror = mergeWorkbuddyAccountRecord(entry)
+      accountsFile = mirror.file
+      accountsFileCount = mirror.accountCount
     }
   } else {
     let parsed = null
@@ -1878,8 +1944,131 @@ function saveConnectorCredential({ route, credential } = {}) {
     credentialFile: target,
     accountCount,
     backupFile,
+    ...accountsFile === null ? {} : { accountsFile, accountsFileCount },
     updatedAt: payload.updatedAt || null,
   }
+}
+
+// ---------- native connector sign-in (no DSH desktop required) ----------
+// Default browser login page per connector route, used by accountsOpenBrowser when the
+// caller does not pass an explicit url.
+const ACCOUNTS_LOGIN_URLS = {
+  doubao: 'https://www.doubao.com/',
+  qwenwork: 'https://qianwen.aliyun.com/',
+  workbuddy: 'https://www.codebuddy.cn/',
+  trae: 'https://www.trae.cn/',
+}
+
+function requireConnectorRoute(route, allowed, fallback) {
+  const key = String(route || fallback).trim().toLowerCase()
+  if (key !== allowed) {
+    throw new Error(`route 必须是 '${allowed}'（收到 '${route || ''}'）`)
+  }
+  return key
+}
+
+// WorkBuddy browser OAuth step 1: obtain a sign-in URL (and optionally open it). The
+// session lives in-process for 10 minutes; a poll completes it.
+async function accountsOAuthStart({ route, region, openBrowser } = {}) {
+  const key = requireConnectorRoute(route, 'workbuddy', 'workbuddy')
+  const res = await workbuddyOAuthStart({
+    region: region || 'cn',
+    openBrowser: openBrowser !== false,
+  })
+  const out = { action: 'accountsOAuthStart', route: key, ...res }
+  if (res.ok) {
+    out.next = { tool: 'neon_dsh_state', action: 'accountsOAuthPoll', loginId: res.loginId }
+    out.hint = '在浏览器里完成登录后，用 accountsOAuthPoll 轮询结果；登录成功会立刻写入 WorkBuddy 凭据文件。'
+  }
+  return out
+}
+
+// WorkBuddy browser OAuth step 2: poll once. A completed login is persisted through the
+// same code path as a manual import, so the pool / account files and QUOTA_CACHE agree.
+async function accountsOAuthPoll({ route, loginId, region } = {}) {
+  const key = requireConnectorRoute(route, 'workbuddy', 'workbuddy')
+  const id = String(loginId || '').trim()
+  if (!id) {
+    return { action: 'accountsOAuthPoll', route: key, ok: false, done: true, error: 'loginId is required（先调用 accountsOAuthStart 拿到 loginId）' }
+  }
+  let saved = null
+  const res = await workbuddyOAuthPoll({
+    loginId: id,
+    region,
+    onAccount: (account) => {
+      saved = saveConnectorCredential({ route: 'workbuddy', credential: JSON.stringify(account) })
+      QUOTA_CACHE = { at: 0, data: null }
+    },
+  })
+  const out = { action: 'accountsOAuthPoll', route: key, ...res }
+  if (saved) {
+    out.credentialFile = saved.credentialFile
+    out.accountCount = saved.accountCount
+    if (saved.accountsFile) out.accountsFile = saved.accountsFile
+    if (saved.accountsFileCount !== undefined) out.accountsFileCount = saved.accountsFileCount
+  }
+  return out
+}
+
+// Trae local-client sync: decrypt <app>/User/globalStorage/storage.json for every installed
+// edition and import whatever accounts the client is signed in to.
+async function accountsSyncDesktop({ route } = {}) {
+  const key = requireConnectorRoute(route, 'trae', 'trae')
+  let lastSaved = null
+  const res = await traeSyncDesktop({
+    onImport: (account) => {
+      const entry = {
+        accessToken: account.accessToken,
+        accountName: account.accountName,
+        userId: account.userId,
+        host: account.host,
+        edition: account.edition,
+        source: account.source || 'desktop',
+        accountId: account.accountId,
+        expiresAtMs: account.expiresAtMs,
+      }
+      if (account.refreshToken) entry.refreshToken = account.refreshToken
+      if (account.refreshExpiresAtMs !== undefined) entry.refreshExpiresAtMs = account.refreshExpiresAtMs
+      if (account.userRegion) entry.userRegion = account.userRegion
+      if (account.tenantId) entry.tenantId = account.tenantId
+      const saved = saveConnectorCredential({ route: 'trae', credential: JSON.stringify({ credentials: [entry] }) })
+      QUOTA_CACHE = { at: 0, data: null }
+      lastSaved = saved
+      return { credentialFile: saved.credentialFile, accountCount: saved.accountCount }
+    },
+  })
+  const out = {
+    action: 'accountsSyncDesktop',
+    route: key,
+    ...res,
+    credentialFile: lastSaved ? lastSaved.credentialFile : null,
+    accountCount: lastSaved ? lastSaved.accountCount : null,
+  }
+  if (!res.importedCount) {
+    out.hint = '未在本机 Trae 客户端中找到登录态：先打开 Trae 桌面端完成登录，或用 accountsSaveCredential 手工导入 JWT。'
+  }
+  return out
+}
+
+// Open a login page in the default browser. `url` wins; otherwise the route's own page.
+function accountsOpenBrowser({ route, url } = {}) {
+  const key = String(route || '').trim().toLowerCase()
+  const explicit = typeof url === 'string' ? url.trim() : ''
+  const target = explicit || ACCOUNTS_LOGIN_URLS[key]
+  if (!target) {
+    throw new Error(`accountsOpenBrowser 需要 url，或 route 为 ${Object.keys(ACCOUNTS_LOGIN_URLS).join(' / ')} 之一`)
+  }
+  const opened = openExternalUrl(target)
+  const out = {
+    action: 'accountsOpenBrowser',
+    ok: !!opened.ok,
+    route: key || null,
+    url: opened.url,
+    launcher: opened.launcher,
+    loginUrl: ACCOUNTS_LOGIN_URLS[key] || null,
+  }
+  if (!opened.ok) out.error = opened.error || '无法打开浏览器'
+  return out
 }
 
 async function collectAccounts() {
@@ -4314,15 +4503,19 @@ const TOOLS = [
   {
     name: 'deepseek_accounts',
     description:
-      'Show account status for every channel (WorkBuddy pool accounts, QwenWork cn/intl signed-in accounts, Trae credential accounts, Doubao browser session, official DeepSeek API key), or configure logins: add_apikey writes DEEPSEEK_API_KEY to the .env file, qwenwork_pat signs in to QwenWork with a Personal Access Token via the connector CLI, launch_login returns the login method/command/credential path for a route.',
+      'Show account status for every channel (WorkBuddy pool accounts, QwenWork cn/intl signed-in accounts, Trae credential accounts, Doubao browser session, official DeepSeek API key), or configure logins: add_apikey writes DEEPSEEK_API_KEY to the .env file, qwenwork_pat signs in to QwenWork with a Personal Access Token via the connector CLI, launch_login returns the login method/command/credential path for a route. Native sign-in without the DSH desktop: oauth_start / oauth_poll run the WorkBuddy browser OAuth (start opens the sign-in page and returns loginId, poll persists the account once the user confirms), sync_desktop decrypts and imports the local Trae client login state, open_browser opens a connector login page in the default browser.',
     inputSchema: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['list', 'add_apikey', 'qwenwork_pat', 'launch_login'], description: 'list: account status for all channels; add_apikey: store official API key; qwenwork_pat: PAT login; launch_login: login instructions/status for one route.' },
+        action: { type: 'string', enum: ['list', 'add_apikey', 'qwenwork_pat', 'launch_login', 'oauth_start', 'oauth_poll', 'sync_desktop', 'open_browser'], description: 'list: account status for all channels; add_apikey: store official API key; qwenwork_pat: PAT login; launch_login: login instructions/status for one route; oauth_start: start WorkBuddy browser OAuth; oauth_poll: poll it; sync_desktop: import the local Trae client login; open_browser: open a login page.' },
         apiKey: { type: 'string', description: 'DeepSeek API key (action=add_apikey). Never echoed back in full.' },
         siteId: { type: 'string', enum: ['cn', 'intl'], description: 'QwenWork site for action=qwenwork_pat (default cn).' },
         pat: { type: 'string', description: 'QwenWork Personal Access Token (action=qwenwork_pat). Never echoed back in full.' },
-        route: { type: 'string', enum: ['qwenwork', 'doubao', 'workbuddy', 'trae'], description: 'Target route for action=launch_login.' },
+        route: { type: 'string', enum: ['qwenwork', 'doubao', 'workbuddy', 'trae'], description: 'Target route for action=launch_login / oauth_start / oauth_poll (workbuddy) / sync_desktop (trae) / open_browser.' },
+        region: { type: 'string', enum: ['cn', 'global'], description: 'WorkBuddy sign-in region for action=oauth_start / oauth_poll (default cn).' },
+        loginId: { type: 'string', description: 'action=oauth_poll: the loginId returned by action=oauth_start.' },
+        openBrowser: { type: 'boolean', description: 'action=oauth_start: open the sign-in page in the default browser (default true).' },
+        url: { type: 'string', description: 'action=open_browser: explicit http(s) URL; omit to open the default login page of `route`.' },
       },
       required: ['action'],
       additionalProperties: false,
@@ -4364,7 +4557,7 @@ const TOOLS = [
   {
     name: 'neon_dsh_state',
     description:
-      'App-only tool to read/write panel preferences and dispatch history. Also acts as the app-visible fallback for model-catalog management (manageModelsList / manageModelsSet) when the host has not enabled the regular deepseek_manage_models tool, and for connector checks/updates and route sync (connectorsCheck / connectorsUpdate / syncRoutes) when the host has not enabled deepseek_connectors / deepseek_sync_routes. Third-party OpenAI/Anthropic/Gemini-compatible endpoints are managed here too: customProviderList / customProviderScan (auto-discover models from /models) / customProviderSave (persist channel + enabled models + context/effort, regenerate routes/<route>.yml) / customProviderDelete. The planner/executor/reviewer orchestration record is read/written here as well (getOrchestration / saveOrchestration) so the app-only panel can manage presets. Account/credential login has an app-only fallback here too: accountsList / accountsAddApiKey / accountsQwenworkPat / accountsLaunchLogin / accountsSaveCredential (manual import of a WorkBuddy pool or Trae auth credential). API keys are stored in <DSH_HOME>/.env and only ever returned masked.',
+      'App-only tool to read/write panel preferences and dispatch history. Also acts as the app-visible fallback for model-catalog management (manageModelsList / manageModelsSet) when the host has not enabled the regular deepseek_manage_models tool, and for connector checks/updates and route sync (connectorsCheck / connectorsUpdate / syncRoutes) when the host has not enabled deepseek_connectors / deepseek_sync_routes. Third-party OpenAI/Anthropic/Gemini-compatible endpoints are managed here too: customProviderList / customProviderScan (auto-discover models from /models) / customProviderSave (persist channel + enabled models + context/effort, regenerate routes/<route>.yml) / customProviderDelete. The planner/executor/reviewer orchestration record is read/written here as well (getOrchestration / saveOrchestration) so the app-only panel can manage presets. Account/credential login has an app-only fallback here too: accountsList / accountsAddApiKey / accountsQwenworkPat / accountsLaunchLogin / accountsSaveCredential (manual import of a WorkBuddy pool or Trae auth credential), plus native sign-in that needs no DSH desktop: accountsOAuthStart / accountsOAuthPoll (WorkBuddy browser OAuth: start returns a sign-in URL and opens the browser, poll completes it and persists the account), accountsSyncDesktop (decrypt and import the local Trae client`s login state), accountsOpenBrowser (open a connector login page in the default browser). API keys are stored in <DSH_HOME>/.env and only ever returned masked.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -4376,6 +4569,7 @@ const TOOLS = [
             'customProviderList', 'customProviderScan', 'customProviderSave', 'customProviderDelete',
             'getOrchestration', 'saveOrchestration',
             'accountsList', 'accountsAddApiKey', 'accountsQwenworkPat', 'accountsLaunchLogin', 'accountsSaveCredential',
+            'accountsOAuthStart', 'accountsOAuthPoll', 'accountsSyncDesktop', 'accountsOpenBrowser',
           ],
         },
         prefs: { type: 'object' },
@@ -4443,6 +4637,23 @@ const TOOLS = [
         credential: {
           type: 'string',
           description: 'Optional JSON or token string for accountsSaveCredential.',
+        },
+        region: {
+          type: 'string',
+          enum: ['cn', 'global'],
+          description: 'accountsOAuthStart / accountsOAuthPoll: which WorkBuddy region the browser sign-in is issued for (default cn). A token issued at one region/domain is refused by the other.',
+        },
+        loginId: {
+          type: 'string',
+          description: 'accountsOAuthPoll: the loginId returned by accountsOAuthStart.',
+        },
+        openBrowser: {
+          type: 'boolean',
+          description: 'accountsOAuthStart (and deepseek_accounts oauth_start): open the sign-in page in the default browser (default true). Pass false to hand the URL to the user instead.',
+        },
+        url: {
+          type: 'string',
+          description: 'accountsOpenBrowser: explicit http(s) URL to open. Omit to open the default login page of `route` (doubao / qwenwork / workbuddy / trae).',
         },
       },
       required: ['action'],
@@ -4736,6 +4947,44 @@ async function callTool(name, args) {
         return { content: [{ type: 'text', text: String(err && err.message || err) }], isError: true }
       }
     }
+    // Native sign-in without the DSH desktop: WorkBuddy browser OAuth (start + poll), Trae
+    // local-client credential sync, and opening a connector login page.
+    if (action === 'accountsOAuthStart') {
+      try {
+        const res = await accountsOAuthStart({
+          route: args.route,
+          region: args.region,
+          openBrowser: args.openBrowser,
+        })
+        return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }], structuredContent: res, isError: !res.ok }
+      } catch (err) {
+        return { content: [{ type: 'text', text: String(err && err.message || err) }], isError: true }
+      }
+    }
+    if (action === 'accountsOAuthPoll') {
+      try {
+        const res = await accountsOAuthPoll({ route: args.route, loginId: args.loginId, region: args.region })
+        return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }], structuredContent: res, isError: !res.ok }
+      } catch (err) {
+        return { content: [{ type: 'text', text: String(err && err.message || err) }], isError: true }
+      }
+    }
+    if (action === 'accountsSyncDesktop') {
+      try {
+        const res = await accountsSyncDesktop({ route: args.route })
+        return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }], structuredContent: res, isError: !res.ok }
+      } catch (err) {
+        return { content: [{ type: 'text', text: String(err && err.message || err) }], isError: true }
+      }
+    }
+    if (action === 'accountsOpenBrowser') {
+      try {
+        const res = accountsOpenBrowser({ route: args.route, url: args.url })
+        return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }], structuredContent: res, isError: !res.ok }
+      } catch (err) {
+        return { content: [{ type: 'text', text: String(err && err.message || err) }], isError: true }
+      }
+    }
     const saved = readPanelState()
     const withUsage = {
       ...saved,
@@ -4956,6 +5205,23 @@ async function callTool(name, args) {
       if (action === 'launch_login') {
         const res = { action, ...(await launchLogin({ route: args.route })) }
         return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }], structuredContent: res, isError: false }
+      }
+      // Native sign-in (no DSH desktop), mirroring the neon_dsh_state app-only actions.
+      if (action === 'oauth_start') {
+        const res = await accountsOAuthStart({ route: args.route, region: args.region, openBrowser: args.openBrowser })
+        return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }], structuredContent: res, isError: !res.ok }
+      }
+      if (action === 'oauth_poll') {
+        const res = await accountsOAuthPoll({ route: args.route, loginId: args.loginId, region: args.region })
+        return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }], structuredContent: res, isError: !res.ok }
+      }
+      if (action === 'sync_desktop') {
+        const res = await accountsSyncDesktop({ route: args.route })
+        return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }], structuredContent: res, isError: !res.ok }
+      }
+      if (action === 'open_browser') {
+        const res = accountsOpenBrowser({ route: args.route, url: args.url })
+        return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }], structuredContent: res, isError: !res.ok }
       }
       if (action === 'list') {
         const res = await collectAccounts()

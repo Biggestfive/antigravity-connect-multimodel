@@ -1414,6 +1414,8 @@ html[data-theme="dark"] {
     quota: null,
     accounts: null,
     accountsError: '',
+    oauthPollTimer: null,
+    loginGuideRun: 0,
     activeJobs: [],
     recentJobs: [],
     connectors: null,
@@ -1590,6 +1592,7 @@ html[data-theme="dark"] {
 
   // ---------- tabs ----------
   function switchTab(tab) {
+    if (tab !== 'manage') clearLoginOAuthPolling();
     state.activeTab = tab;
     Array.prototype.forEach.call(document.querySelectorAll('.tab[data-tab]'), function (btn) {
       btn.setAttribute('aria-selected', btn.getAttribute('data-tab') === tab ? 'true' : 'false');
@@ -2305,6 +2308,7 @@ html[data-theme="dark"] {
       b.textContent = r.displayName || r.route;
       b.addEventListener('click', function () {
         if (r.route === state.mgrRoute && state.mgrSupported) return;
+        clearLoginOAuthPolling();
         state.mgrRoute = r.route;
         renderMgrRoutePills();
         ensureCustomProvider(r.route).then(renderAccountSection);
@@ -2315,7 +2319,7 @@ html[data-theme="dark"] {
   }
 
   // deepseek_accounts 在部分宿主未放行；自动回退到 App-only 的 neon_dsh_state。
-  async function callAccountsTool(payload) {
+  async function callAccountsTool(dsAction, appAction, payload) {
     var p = payload || {};
     var fallbackActions = {
       list: 'accountsList',
@@ -2323,10 +2327,19 @@ html[data-theme="dark"] {
       qwenwork_pat: 'accountsQwenworkPat',
       launch_login: 'accountsLaunchLogin',
       save_credential: 'accountsSaveCredential',
+      oauth_start: 'accountsOAuthStart',
+      oauth_poll: 'accountsOAuthPoll',
+      sync_desktop: 'accountsSyncDesktop',
+      open_browser: 'accountsOpenBrowser',
     };
-    var fallbackAction = fallbackActions[p.action];
+    // 兼容旧的 callAccountsTool({ action: ... }) 调用；新交互使用三参数形式。
+    if (dsAction && typeof dsAction === 'object') {
+      p = dsAction;
+      appAction = fallbackActions[p.action];
+    }
+    var fallbackAction = appAction || fallbackActions[p.action];
     if (!fallbackAction) throw new Error('不支持的账号操作：' + p.action);
-    var timeoutMs = p.action === 'qwenwork_pat' || p.action === 'save_credential' ? 25000 : 15000;
+    var timeoutMs = p.action === 'qwenwork_pat' || p.action === 'save_credential' || p.action === 'oauth_start' || p.action === 'sync_desktop' ? 25000 : 15000;
     var primaryErr = null;
     try {
       var sc = await callServerTool('deepseek_accounts', p, timeoutMs);
@@ -2338,16 +2351,9 @@ html[data-theme="dark"] {
     }
     try {
       var args2 = { action: fallbackAction };
-      if (p.action === 'add_apikey') args2.apiKey = p.apiKey;
-      if (p.action === 'qwenwork_pat') {
-        args2.siteId = p.siteId;
-        args2.pat = p.pat;
-      }
-      if (p.action === 'launch_login') args2.route = p.route;
-      if (p.action === 'save_credential') {
-        args2.route = p.route;
-        args2.credential = p.credential;
-      }
+      Object.keys(p).forEach(function (key) {
+        if (key !== 'action') args2[key] = p[key];
+      });
       var sc2 = await callServerTool('neon_dsh_state', args2, timeoutMs);
       var res2 = normalizeManageResult(sc2);
       if (res2.ok) return res2;
@@ -2371,6 +2377,7 @@ html[data-theme="dark"] {
   }
 
   function renderAccountSection() {
+    clearLoginOAuthPolling();
     var card = $('accountSection');
     var route = state.mgrRoute;
     var info = (state.accounts && state.accounts[route]) || null;
@@ -2425,7 +2432,8 @@ html[data-theme="dark"] {
           '<input class="input input--sm input--mono" id="qwPatInput" type="password" placeholder="粘贴千问办公 PAT 令牌…">' +
           '<button class="btn btn--primary btn--sm" type="button" id="qwPatBtn">PAT 登录</button>' +
         '</div>' +
-        '<div class="acct-actions"><button class="btn btn--ghost btn--xs" type="button" id="launchLoginBtn">浏览器登录指引</button></div>' +
+        '<div class="acct-actions"><button class="btn btn--sm" type="button" id="launchLoginBtn">浏览器登录指引</button>' +
+          '<button class="btn btn--sm" type="button" id="openQwenworkBtn">🌐 打开千问办公</button></div>' +
         '<div id="loginGuideBox"></div></div>';
     } else if (route === 'apikey') {
       bd += '<div class="acct-status"><span class="dot ' + (info.configured ? 'dot--ok' : 'dot--warn') + '"></span><span>' +
@@ -2447,30 +2455,8 @@ html[data-theme="dark"] {
       }
       if (info.hint) bd += '<p class="hint">' + esc(info.hint) + '</p>';
       if (route === 'workbuddy' || route === 'trae' || route === 'doubao') {
-        var canImportCredential = route === 'workbuddy' || route === 'trae';
-        bd += '<div class="acct-actions"><button class="btn btn--sm" type="button" id="launchLoginBtn">浏览器 / 桌面端登录指引</button>';
-        if (canImportCredential) {
-          bd += '<button class="btn btn--sm" type="button" id="importCredentialBtn" aria-controls="connectorCredentialForm" aria-expanded="false">导入凭证 / Token</button>';
-        }
-        bd += '</div>';
-        if (canImportCredential) {
-          var credentialHint = route === 'workbuddy'
-            ? '粘贴 WorkBuddy 账号池凭据 JSON（.workbuddy-pool.cn.json 文件内容）。'
-            : '粘贴 Trae JWT Token，或完整 credentials JSON（.trae-auth.cn.json 文件内容）。';
-          bd += '<details class="disclosure acct-credential" id="connectorCredentialForm" hidden>' +
-            '<summary>直接添加登录凭证</summary>' +
-            '<div class="acct-form">' +
-              '<div class="field"><label class="field-label" for="connectorCredentialInput">' + (route === 'workbuddy' ? '账号池凭据 JSON' : 'JWT Token / credentials JSON') + '</label>' +
-                '<textarea class="textarea input--mono" id="connectorCredentialInput" rows="6" autocomplete="off" spellcheck="false" placeholder="' + esc(credentialHint) + '"></textarea>' +
-                '<p class="hint">' + esc(credentialHint) + ' 凭据仅发送到本地工具并写入连接器凭据文件，不会回显。</p>' +
-              '</div>' +
-              '<div class="acct-actions">' +
-                '<button class="btn btn--primary btn--sm" type="button" id="saveCredentialBtn">保存凭证</button>' +
-                '<button class="btn btn--ghost btn--sm" type="button" id="cancelCredentialBtn">取消</button>' +
-              '</div>' +
-            '</div>' +
-          '</details>';
-        }
+        var loginLabel = route === 'workbuddy' ? '浏览器 OAuth 登录' : (route === 'trae' ? '同步本机 Trae 登录态' : '豆包网页登录');
+        bd += '<div class="acct-actions"><button class="btn btn--sm" type="button" id="launchLoginBtn">' + loginLabel + '</button></div>';
         bd += '<div id="loginGuideBox"></div>';
       }
     }
@@ -2500,31 +2486,21 @@ html[data-theme="dark"] {
     if (patBtn) patBtn.addEventListener('click', submitQwenworkPat);
     var keyBtn = $('saveApiKeyBtn');
     if (keyBtn) keyBtn.addEventListener('click', submitApiKey);
-    var importCredentialBtn = $('importCredentialBtn');
-    var credentialForm = $('connectorCredentialForm');
-    if (importCredentialBtn && credentialForm) {
-      importCredentialBtn.addEventListener('click', function () {
-        var opening = credentialForm.hidden;
-        credentialForm.hidden = !opening;
-        credentialForm.open = opening;
-        importCredentialBtn.setAttribute('aria-expanded', opening ? 'true' : 'false');
-        if (opening && $('connectorCredentialInput')) $('connectorCredentialInput').focus();
-      });
-    }
     var cancelCredentialBtn = $('cancelCredentialBtn');
+    var credentialForm = $('connectorCredentialForm');
     if (cancelCredentialBtn && credentialForm) {
       cancelCredentialBtn.addEventListener('click', function () {
         credentialForm.open = false;
-        credentialForm.hidden = true;
-        if (importCredentialBtn) importCredentialBtn.setAttribute('aria-expanded', 'false');
         if ($('connectorCredentialInput')) $('connectorCredentialInput').value = '';
-        if (importCredentialBtn) importCredentialBtn.focus();
+        $('saveCredentialBtn').focus();
       });
     }
     var saveCredentialBtn = $('saveCredentialBtn');
     if (saveCredentialBtn) saveCredentialBtn.addEventListener('click', function () { submitConnectorCredential(route); });
     var loginBtn = $('launchLoginBtn');
     if (loginBtn) loginBtn.addEventListener('click', function () { showLoginGuide(route); });
+    var openQwenworkBtn = $('openQwenworkBtn');
+    if (openQwenworkBtn) openQwenworkBtn.addEventListener('click', function () { openConnectorBrowser('qwenwork', openQwenworkBtn); });
   }
 
   async function submitQwenworkPat() {
@@ -2596,12 +2572,231 @@ html[data-theme="dark"] {
     }
   }
 
+  function clearLoginOAuthPolling(invalidate) {
+    if (state.oauthPollTimer) clearInterval(state.oauthPollTimer);
+    state.oauthPollTimer = null;
+    if (invalidate !== false) state.loginGuideRun += 1;
+  }
+
+  function connectorCredentialFormHtml(route) {
+    var credentialHint = route === 'workbuddy'
+      ? '粘贴 WorkBuddy 账号池凭据 JSON（.workbuddy-pool.cn.json 文件内容）。'
+      : '粘贴 Trae JWT Token，或完整 credentials JSON（.trae-auth.cn.json 文件内容）。';
+    return '<details class="disclosure acct-credential" id="connectorCredentialForm">' +
+      '<summary>' + (route === 'workbuddy' ? '高级：手工导入凭据 JSON / Token' : '高级：手工导入 .trae-auth.cn.json / JWT') + '</summary>' +
+      '<div class="acct-form">' +
+        '<div class="field"><label class="field-label" for="connectorCredentialInput">' + (route === 'workbuddy' ? '账号池凭据 JSON / Token' : 'JWT Token / credentials JSON') + '</label>' +
+          '<textarea class="textarea input--mono" id="connectorCredentialInput" rows="6" autocomplete="off" spellcheck="false" placeholder="' + esc(credentialHint) + '"></textarea>' +
+          '<p class="hint">' + esc(credentialHint) + ' 凭据仅发送到本地工具并写入连接器凭据文件，不会回显。</p>' +
+        '</div>' +
+        '<div class="acct-actions">' +
+          '<button class="btn btn--primary btn--sm" type="button" id="saveCredentialBtn">保存凭证</button>' +
+          '<button class="btn btn--ghost btn--sm" type="button" id="cancelCredentialBtn">取消</button>' +
+        '</div>' +
+      '</div>' +
+    '</details>';
+  }
+
+  function bindConnectorCredentialForm(route) {
+    var saveBtn = $('saveCredentialBtn');
+    if (saveBtn) saveBtn.addEventListener('click', function () { submitConnectorCredential(route); });
+    var form = $('connectorCredentialForm');
+    var cancelBtn = $('cancelCredentialBtn');
+    if (form && cancelBtn) cancelBtn.addEventListener('click', function () {
+      form.open = false;
+      if ($('connectorCredentialInput')) $('connectorCredentialInput').value = '';
+      if (saveBtn) saveBtn.focus();
+    });
+  }
+
+  function accountNamesFromResult(sc) {
+    var accounts = sc && (sc.accounts || sc.importedAccounts);
+    if (Array.isArray(accounts)) {
+      var names = accounts.map(function (a) {
+        return a && typeof a === 'object' ? (a.accountName || a.name || a.email || '') : String(a || '');
+      }).filter(Boolean);
+      if (names.length) return names;
+    }
+    var single = sc && (sc.accountName || (sc.account && (sc.account.accountName || sc.account.name)) || sc.name);
+    return single ? [String(single)] : [];
+  }
+
+  function oauthVerificationLink(uri) {
+    if (!/^https?:\/\//i.test(uri)) return '<code>' + esc(uri) + '</code>';
+    return '<a href="' + esc(uri) + '" target="_blank" rel="noopener noreferrer">' + esc(uri) + '</a>';
+  }
+
+  function showWorkbuddyLogin(runId) {
+    var box = $('loginGuideBox');
+    box.innerHTML = '<div class="callout login-guide"><div class="login-guide-body">' +
+      '<div class="acct-actions">' +
+        '<select class="input input--sm" id="wbOAuthRegion" aria-label="WorkBuddy 区域" style="flex:0 0 110px"><option value="cn">中国版</option><option value="global">国际版</option></select>' +
+        '<button class="btn btn--primary btn--sm" type="button" id="wbOAuthStartBtn">🌐 浏览器一键 OAuth 登录</button>' +
+        '<button class="btn btn--sm" type="button" id="wbOAuthCancelBtn" hidden>取消等待</button>' +
+      '</div>' +
+      '<p class="hint" id="wbOAuthStatus">选择中国版或国际版，然后点击按钮开始授权。</p>' +
+      connectorCredentialFormHtml('workbuddy') +
+      '<button class="btn btn--ghost btn--xs" type="button" id="closeLoginGuideBtn">关闭登录引导</button>' +
+      '</div></div>';
+    bindConnectorCredentialForm('workbuddy');
+    $('closeLoginGuideBtn').addEventListener('click', function () {
+      clearLoginOAuthPolling();
+      box.innerHTML = '';
+    });
+    $('wbOAuthCancelBtn').addEventListener('click', function () {
+      clearLoginOAuthPolling();
+      $('wbOAuthStatus').textContent = '已取消等待，可重新开始 OAuth 登录。';
+      $('wbOAuthCancelBtn').hidden = true;
+      $('wbOAuthStartBtn').disabled = false;
+    });
+    $('wbOAuthStartBtn').addEventListener('click', async function () {
+      var startBtn = $('wbOAuthStartBtn');
+      var cancelBtn = $('wbOAuthCancelBtn');
+      var status = $('wbOAuthStatus');
+      if (!startBtn || startBtn.disabled) return;
+      clearLoginOAuthPolling(false);
+      var currentRun = state.loginGuideRun;
+      startBtn.disabled = true;
+      status.textContent = '正在请求 OAuth 授权…';
+      try {
+        var sc = await callAccountsTool('oauth_start', 'accountsOAuthStart', {
+          route: 'workbuddy', region: $('wbOAuthRegion').value || 'cn', openBrowser: true
+        });
+        if (currentRun !== state.loginGuideRun || !document.body.contains(status)) return;
+        if (!sc || sc.ok === false || sc.error) throw new Error((sc && sc.error) || 'OAuth 启动失败');
+        var loginId = sc.loginId;
+        var verificationUri = sc.verificationUri || sc.verification_uri;
+        if (!loginId || !verificationUri) throw new Error('OAuth 返回缺少 loginId 或 verificationUri');
+        status.innerHTML = '已打开浏览器，请在页面中完成扫码/授权登录…<br>若浏览器未自动弹出，请点击或复制此链接：' + oauthVerificationLink(verificationUri);
+        cancelBtn.hidden = false;
+        var attempts = 0;
+        var polling = false;
+        var poll = async function () {
+          if (currentRun !== state.loginGuideRun || polling) return;
+          if (attempts >= 180) {
+            clearLoginOAuthPolling();
+            status.innerHTML = '<span style="color:var(--warn)">等待授权超时（已轮询 180 次），请重新开始 OAuth 登录。</span>';
+            cancelBtn.hidden = true;
+            startBtn.disabled = false;
+            return;
+          }
+          attempts += 1;
+          polling = true;
+          try {
+            var result = await callAccountsTool('oauth_poll', 'accountsOAuthPoll', { route: 'workbuddy', loginId: loginId });
+            if (currentRun !== state.loginGuideRun || !document.body.contains(status)) return;
+            if (result && result.error) throw new Error(result.error);
+            if (result && result.done === true) {
+              clearLoginOAuthPolling();
+              var names = accountNamesFromResult(result);
+              status.innerHTML = '<span style="color:var(--ok)">✅ OAuth 登录成功' + (names.length ? '：' + esc(names.join('、')) : '') + '。</span>';
+              showToast('WorkBuddy OAuth 登录成功' + (names.length ? '：' + names.join('、') : ''), 'ok');
+              cancelBtn.hidden = true;
+              startBtn.disabled = false;
+              await loadAccounts();
+              refreshQuota(true);
+              return;
+            }
+            status.innerHTML = '已打开浏览器，请在页面中完成扫码/授权登录…<br>若浏览器未自动弹出，请点击或复制此链接：' + oauthVerificationLink(verificationUri) +
+              '<br><span class="hint">正在等待授权（' + attempts + ' / 180）…</span>';
+          } catch (err) {
+            if (currentRun !== state.loginGuideRun || !document.body.contains(status)) return;
+            clearLoginOAuthPolling();
+            status.innerHTML = '<span style="color:var(--err)">OAuth 登录失败：' + esc(err.message) + '</span>';
+            cancelBtn.hidden = true;
+            startBtn.disabled = false;
+          } finally {
+            polling = false;
+          }
+        };
+        state.oauthPollTimer = setInterval(poll, 2000);
+        poll();
+      } catch (err) {
+        if (currentRun !== state.loginGuideRun || !document.body.contains(status)) return;
+        status.innerHTML = '<span style="color:var(--err)">OAuth 登录启动失败：' + esc(err.message) + '</span>';
+        cancelBtn.hidden = true;
+        startBtn.disabled = false;
+      }
+    });
+  }
+
+  function showTraeLogin(runId) {
+    var box = $('loginGuideBox');
+    box.innerHTML = '<div class="callout login-guide"><div class="login-guide-body">' +
+      '<div class="acct-actions"><button class="btn btn--primary btn--sm" type="button" id="traeSyncBtn">🔄 一键同步本机 Trae 客户端登录态</button></div>' +
+      '<p class="hint" id="traeSyncStatus">请先在 Trae 桌面客户端完成登录，然后点击同步。</p>' +
+      connectorCredentialFormHtml('trae') +
+      '<button class="btn btn--ghost btn--xs" type="button" id="closeLoginGuideBtn">关闭登录引导</button>' +
+      '</div></div>';
+    bindConnectorCredentialForm('trae');
+    $('closeLoginGuideBtn').addEventListener('click', function () { box.innerHTML = ''; });
+    $('traeSyncBtn').addEventListener('click', async function () {
+      var btn = $('traeSyncBtn');
+      var status = $('traeSyncStatus');
+      if (!btn || btn.disabled) return;
+      btn.disabled = true;
+      status.textContent = '正在检测并同步本机 Trae 客户端登录态…';
+      try {
+        var sc = await callAccountsTool('sync_desktop', 'accountsSyncDesktop', { route: 'trae' });
+        if (runId !== state.loginGuideRun || !document.body.contains(status)) return;
+        if (!sc || sc.ok === false || sc.error) throw new Error((sc && sc.error) || '同步失败');
+        var count = typeof sc.importedCount === 'number' ? sc.importedCount
+          : (typeof sc.count === 'number' ? sc.count : (typeof sc.imported === 'number' ? sc.imported : null));
+        var names = accountNamesFromResult(sc);
+        if (count == null && Array.isArray(sc.accounts)) count = sc.accounts.length;
+        if (count == null && Array.isArray(sc.importedAccounts)) count = sc.importedAccounts.length;
+        if (count === 0 || sc.found === false) {
+          status.innerHTML = '<span style="color:var(--warn)">未检测到 Trae 桌面端登录态，请先登录 Trae 客户端，或展开下方手工导入。</span>';
+          showToast('未检测到 Trae 桌面端登录态', 'warn');
+          return;
+        }
+        status.innerHTML = '<span style="color:var(--ok)">✅ Trae 登录态同步成功' + (count != null ? '，导入 ' + count + ' 个账号' : '') +
+          (names.length ? '：' + esc(names.join('、')) : '') + '。</span>';
+        showToast('Trae 登录态同步成功' + (count != null ? '：导入 ' + count + ' 个账号' : ''), 'ok');
+        await loadAccounts();
+        refreshQuota(true);
+      } catch (err) {
+        if (runId !== state.loginGuideRun || !document.body.contains(status)) return;
+        status.innerHTML = '<span style="color:var(--err)">同步失败：' + esc(err.message) + '。请先登录 Trae 桌面客户端，或展开下方手工导入。</span>';
+        showToast('Trae 登录态同步失败：' + err.message, 'err');
+      } finally {
+        if (btn && document.body.contains(btn)) btn.disabled = false;
+      }
+    });
+  }
+
+  async function openConnectorBrowser(route, btn) {
+    if (btn) btn.disabled = true;
+    try {
+      var sc = await callAccountsTool('open_browser', 'accountsOpenBrowser', { route: route });
+      if (!sc || sc.ok === false || sc.error) throw new Error((sc && sc.error) || '宿主未返回结果');
+      showToast((route === 'doubao' ? '豆包' : '千问办公') + '网页已打开，请在页面中完成登录', 'ok');
+      return sc;
+    } catch (err) {
+      showToast('打开网页失败：' + err.message, 'err');
+      return null;
+    } finally {
+      if (btn && document.body.contains(btn)) btn.disabled = false;
+    }
+  }
+
   async function showLoginGuide(route) {
     var box = $('loginGuideBox');
     if (!box) return;
+    clearLoginOAuthPolling();
+    var runId = state.loginGuideRun;
     box.innerHTML = '<p class="hint">正在获取登录指引…</p>';
+    if (route === 'workbuddy') { showWorkbuddyLogin(runId); return; }
+    if (route === 'trae') { showTraeLogin(runId); return; }
     try {
-      var sc = await callAccountsTool({ action: 'launch_login', route: route });
+      var sc;
+      try {
+        sc = await callAccountsTool({ action: 'launch_login', route: route });
+      } catch (loginErr) {
+        if (route !== 'doubao') throw loginErr;
+        sc = { hint: '登录说明暂时无法获取：' + loginErr.message };
+      }
+      if (runId !== state.loginGuideRun || !document.body.contains(box)) return;
       if (!sc) throw new Error('宿主未返回登录指引');
       var commandText = function (value) {
         if (Array.isArray(value)) return value.map(function (item) {
@@ -2647,10 +2842,28 @@ html[data-theme="dark"] {
         html += '<p class="hint">凭据文件：<code>' + esc(sc.credentialFile) + '</code></p>';
         hasContent = true;
       }
-      if (!hasContent) html += '<p class="hint">已获取登录指引，但服务端未返回详细内容；可稍后重试或使用上方「导入凭证 / Token」。</p>';
-      html += '</div></div>';
+      if (!hasContent) html += '<p class="hint">已获取登录指引，但服务端未返回详细内容；可稍后重试。</p>';
+      if (route === 'doubao') {
+        html += '<div class="acct-actions"><button class="btn btn--primary btn--sm" type="button" id="openDoubaoBtn">🌐 打开豆包网页登录</button>' +
+          '<button class="btn btn--sm" type="button" id="checkDoubaoLoginBtn">检查登录态 / 刷新账号</button></div>';
+      }
+      html += '<button class="btn btn--ghost btn--xs" type="button" id="closeLoginGuideBtn">关闭登录引导</button></div></div>';
       box.innerHTML = html;
+      $('closeLoginGuideBtn').addEventListener('click', function () { box.innerHTML = ''; });
+      var openDoubaoBtn = $('openDoubaoBtn');
+      if (openDoubaoBtn) openDoubaoBtn.addEventListener('click', function () { openConnectorBrowser('doubao', openDoubaoBtn); });
+      var checkDoubaoBtn = $('checkDoubaoLoginBtn');
+      if (checkDoubaoBtn) checkDoubaoBtn.addEventListener('click', async function () {
+        checkDoubaoBtn.disabled = true;
+        await loadAccounts();
+        if (runId !== state.loginGuideRun || !document.body.contains(checkDoubaoBtn)) return;
+        renderAccountSection();
+        var info = state.accounts && state.accounts.doubao;
+        showToast(info && (info.loggedIn || info.configured) ? '豆包登录态已刷新' : '暂未检测到豆包登录态，请先在网页完成登录', info && (info.loggedIn || info.configured) ? 'ok' : 'warn');
+        refreshQuota(true);
+      });
     } catch (err) {
+      if (runId !== state.loginGuideRun || !document.body.contains(box)) return;
       box.innerHTML = '<p class="hint hint--err">' + esc(err.message) + '</p>';
     }
   }
