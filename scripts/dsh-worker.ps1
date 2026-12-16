@@ -260,7 +260,7 @@ if ($DryRun) {
             hasApiKey = $hasKey; dshHome = $env:DSH_HOME; routesDir = $RoutesDir; logDir = $LogDir
             workDir = $WorkDir; command = "node " + ($dshArgs -join ' ')
             taskPreview = $fullTask.Substring(0, [Math]::Min(300, $fullTask.Length))
-        } | ConvertTo-Json -Depth 4
+        } | ConvertTo-Json -Depth 4 -Compress
     } finally {
         if ($modelOverlay -and (Test-Path -LiteralPath $modelOverlay)) { Remove-Item -LiteralPath $modelOverlay -Force -ErrorAction SilentlyContinue }
     }
@@ -312,66 +312,79 @@ try {
         $ErrorActionPreference = $prevEap
     }
     if ($StatusFile) {
-        if (-not $progress.lastEvent) { $progress.lastEvent = 'worker 已退出' }
-        Write-WorkerStatus -StatusPath $StatusFile -Progress $progress
-    }
-    [IO.File]::WriteAllLines($eventsFile, [string[]]@($lines), $utf8)
-    Prune-OldLogs -dir $LogDir -keep 100
-
-    # ---------- parse ----------
-    $sid = $null; $final = $null; $turnEnd = $null; $toolCalls = 0; $errors = @()
-    foreach ($l in $lines) {
-        if (-not $l -or $l[0] -ne '{') { continue }
-        try { $e = $l | ConvertFrom-Json } catch { continue }
-        switch ($e.type) {
-            'session' { $sid = $e.sessionId }
-            'final' { $final = $e.text }
-            'tool_call' { $toolCalls++ }
-            'error' { $errors += $e.message }
-            'status' { if ($e.phase -eq 'turn_end') { $turnEnd = $e.reason } }
-        }
-    }
-
-    $changed = @()
-    $diffStat = $null
-    if ($isGit) {
-        $eapAfter = $ErrorActionPreference
-        $ErrorActionPreference = 'Continue'
-        $afterMap = Get-GitStatusMap $WorkDir
-        foreach ($k in $afterMap.Keys) {
-            if (-not $beforeMap.ContainsKey($k) -or $beforeMap[$k] -ne $afterMap[$k]) {
-                $changed += $k
-            }
-        }
-        $diffStat = (git diff --stat 2>$null) -join "`n"
-        $ErrorActionPreference = $eapAfter
-    }
-
-    # PowerShell 5.1 reads BOM-less .ps1 as GBK: flag changed scripts that carry non-ASCII
-    # bytes but no UTF-8 BOM (they would fail to parse with a syntax error).
-    $warnings = @()
-    foreach ($entry in @($changed)) {
-        $entryLine = [string]$entry
-        if ($entryLine.Length -lt 4) { continue }
-        $rel = $entryLine.Substring(3).Trim()
-        if ($rel -match ' -> (.+)$') { $rel = $Matches[1].Trim() }
-        $rel = $rel.Trim('"')
-        if (-not $rel -or $rel -notmatch '\.ps1$') { continue }
-        $target = if ([IO.Path]::IsPathRooted($rel)) { $rel } else { Join-Path $WorkDir $rel }
-        if (-not (Test-Path -LiteralPath $target -PathType Leaf)) { continue }
         try {
-            $bytes = [IO.File]::ReadAllBytes($target)
-            $hasBom = ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF)
-            if ($hasBom) { continue }
-            $hasNonAscii = $false
-            foreach ($b in $bytes) { if ($b -ge 0x80) { $hasNonAscii = $true; break } }
-            if ($hasNonAscii) {
-                $warnings += "检测到 .ps1 文件含非 ASCII 字符但缺少 UTF-8 BOM（PowerShell 5.1 可能解析报错）: $rel"
-            }
+            if (-not $progress.lastEvent) { $progress.lastEvent = 'worker 已退出' }
+            Write-WorkerStatus -StatusPath $StatusFile -Progress $progress
         } catch {}
     }
 
-    $stderrTail = if (Test-Path -LiteralPath $errFile) { ((Get-Content -LiteralPath $errFile -Encoding UTF8 -Tail 15) -join "`n") } else { '' }
+    # Persist the raw event stream BEFORE parsing/post-processing: the .jsonl log is the only
+    # complete record of the run, so a later failure (git / JSON / BOM check) must not lose it.
+    try { [IO.File]::WriteAllLines($eventsFile, [string[]]@($lines), $utf8) } catch {}
+
+    # ---------- parse & post-process ----------
+    # Every step below is best effort. A throw here used to abort the script with no JSON on stdout,
+    # which made server.mjs report "worker produced no JSON output" and drop changed/sessionId/toolCalls.
+    $sid = $null; $final = $null; $turnEnd = $null; $toolCalls = 0; $errors = @()
+    $changed = @(); $diffStat = $null; $warnings = @(); $stderrTail = ''
+    try {
+        Prune-OldLogs -dir $LogDir -keep 100
+
+        foreach ($l in $lines) {
+            if (-not $l -or $l[0] -ne '{') { continue }
+            try { $e = $l | ConvertFrom-Json } catch { continue }
+            switch ($e.type) {
+                'session' { $sid = $e.sessionId }
+                'final' { $final = $e.text }
+                'tool_call' { $toolCalls++ }
+                'error' { $errors += $e.message }
+                'status' { if ($e.phase -eq 'turn_end') { $turnEnd = $e.reason } }
+            }
+        }
+
+        if ($isGit) {
+            $eapAfter = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+            try {
+                $afterMap = Get-GitStatusMap $WorkDir
+                foreach ($k in $afterMap.Keys) {
+                    if (-not $beforeMap.ContainsKey($k) -or $beforeMap[$k] -ne $afterMap[$k]) {
+                        $changed += $k
+                    }
+                }
+                $diffStat = (git diff --stat 2>$null) -join "`n"
+            } finally {
+                $ErrorActionPreference = $eapAfter
+            }
+        }
+
+        # PowerShell 5.1 reads BOM-less .ps1 as GBK: flag changed scripts that carry non-ASCII
+        # bytes but no UTF-8 BOM (they would fail to parse with a syntax error).
+        foreach ($entry in @($changed)) {
+            $entryLine = [string]$entry
+            if ($entryLine.Length -lt 4) { continue }
+            $rel = $entryLine.Substring(3).Trim()
+            if ($rel -match ' -> (.+)$') { $rel = $Matches[1].Trim() }
+            $rel = $rel.Trim('"')
+            if (-not $rel -or $rel -notmatch '\.ps1$') { continue }
+            $target = if ([IO.Path]::IsPathRooted($rel)) { $rel } else { Join-Path $WorkDir $rel }
+            if (-not (Test-Path -LiteralPath $target -PathType Leaf)) { continue }
+            try {
+                $bytes = [IO.File]::ReadAllBytes($target)
+                $hasBom = ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF)
+                if ($hasBom) { continue }
+                $hasNonAscii = $false
+                foreach ($b in $bytes) { if ($b -ge 0x80) { $hasNonAscii = $true; break } }
+                if ($hasNonAscii) {
+                    $warnings += "检测到 .ps1 文件含非 ASCII 字符但缺少 UTF-8 BOM（PowerShell 5.1 可能解析报错）: $rel"
+                }
+            } catch {}
+        }
+
+        $stderrTail = if (Test-Path -LiteralPath $errFile) { ((Get-Content -LiteralPath $errFile -Encoding UTF8 -Tail 15) -join "`n") } else { '' }
+    } catch {
+        $warnings += "后处理失败（已降级为部分结果）: $($_.Exception.Message)"
+    }
     $sw.Stop()
 
     [pscustomobject]@{
@@ -392,7 +405,22 @@ try {
         warnings       = $warnings
         eventsLog      = $eventsFile
         stderrTail     = $(if ($exit -ne 0) { $stderrTail } else { $null })
-    } | ConvertTo-Json -Depth 4
+    } | ConvertTo-Json -Depth 4 -Compress
+}
+catch {
+    # Outermost safety net: the worker must ALWAYS emit one compact single-line JSON report.
+    # Without it a late failure leaves stdout empty and the caller cannot tell a finished run
+    # (with changed files / sessionId / toolCalls) from a crashed one.
+    [pscustomobject]@{
+        ok        = $false
+        exitCode  = 1
+        route     = $Route
+        model     = $Model
+        sessionId = $sid
+        toolCalls = [int]$toolCalls
+        error     = $_.Exception.Message
+    } | ConvertTo-Json -Compress
+    exit 1
 }
 finally {
     Pop-Location

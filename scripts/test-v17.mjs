@@ -7,12 +7,13 @@
 //   4. deepseek_parallel parameter tolerance (stringified tasks/allowPaths/fallback) & validation
 //   5. Windows .ps1 UTF-8 BOM contract, BOM preservation & AST syntax validation
 //   6. SKILL.md documentation completeness
+//   7. dsh-worker.ps1 single-line JSON report (-Compress) & parseWorkerJsonOutput noise resilience
 import { spawn, execFileSync } from 'node:child_process'
 import path from 'node:path'
 import os from 'node:os'
 import fs from 'node:fs'
 import readline from 'node:readline'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const pluginRoot = path.resolve(__dirname, '..')
@@ -272,6 +273,14 @@ function testPs1BomAndSkill() {
   }
   const workerSrc = fs.readFileSync(workerScriptPath, 'utf8')
   assert(workerSrc.includes('UTF-8 with BOM') && workerSrc.includes('warnings'), 'dsh-worker.ps1 contains BOM contract + warnings field')
+  // Every worker report must be ONE compact line. Multi-line ConvertTo-Json output is exactly what
+  // lets the caller's "last JSON line" heuristics slice into the middle of the object and lose the
+  // finished run (ok/changed/sessionId/toolCalls) behind a bogus "produced no JSON output" error.
+  const compactReports = workerSrc.match(/ConvertTo-Json\s+-Depth\s+4\s+-Compress/g) || []
+  assert(compactReports.length >= 2, `dsh-worker.ps1 must emit compact JSON for -DryRun and the final report (found ${compactReports.length})`)
+  const depth4Lines = workerSrc.split(/\r?\n/).filter((l) => /ConvertTo-Json\s+-Depth\s+4/.test(l))
+  const looseDepth4 = depth4Lines.filter((l) => !/-Compress/.test(l))
+  assert(looseDepth4.length === 0, `dsh-worker.ps1 has non-compact "ConvertTo-Json -Depth 4": ${JSON.stringify(looseDepth4)}`)
   console.log('[OK] 5. Windows .ps1 UTF-8 BOM, zero AST errors, worker contract & warnings check')
 
   const skillSrc = fs.readFileSync(skillPath, 'utf8')
@@ -279,6 +288,74 @@ function testPs1BomAndSkill() {
     assert(skillSrc.includes(kw), `SKILL.md missing keyword: ${kw}`)
   }
   console.log('[OK] 6. SKILL.md contains async, fallback, multimodel_jobs, sessionId guidance')
+}
+
+// 7. server.mjs parseWorkerJsonOutput: a finished worker must never be reported as
+// "produced no JSON output" just because stdout was polluted with extra lines.
+function testWorkerJsonOutputParser() {
+  const report = {
+    ok: true, exitCode: 0, route: 'qwenwork', model: 'deepseek-flash',
+    sessionId: 'sid-noise-1', toolCalls: 1, changed: ['?? scripts/new.ps1', ' M server.mjs'],
+    final: 'done',
+  }
+  const compactReport = JSON.stringify(report)
+  const prettyReport = JSON.stringify(report, null, 2)
+  // Non-JSON noise, including lines that start with '{' (the old lastIndexOf('\n{') trap).
+  const plainNoise = [
+    'dsh 0.3.1-rc.2 headless starting {profile=headless}',
+    '{ this is not json at all',
+    'progress { 42% } still going',
+  ].join('\n')
+  // Plus a valid DSH event line: the real report is still the LAST JSON line and must win.
+  const noise = `${plainNoise}\n${JSON.stringify({ type: 'status', phase: 'turn_end' })}`
+
+  const cases = [
+    { name: 'noise-before-compact-report', stdout: `${noise}\n${compactReport}\n`, expect: report },
+    // The old "lastIndexOf('\n{')" sliced from the trailing brace of garbage and lost the report.
+    { name: 'broken-brace-line-after-report', stdout: `${noise}\n${compactReport}\n{ trailing garbage`, expect: report },
+    { name: 'brace-only-noise-after-report', stdout: `${noise}\n${compactReport}\n{not-json-object}`, expect: report },
+    // Older worker builds printed pretty-printed JSON: still recoverable as one document.
+    { name: 'noise-before-pretty-printed-report', stdout: `${noise}\n${prettyReport}\n`, expect: report },
+    { name: 'clean-stdout', stdout: `${compactReport}\n`, expect: report },
+    { name: 'no-json-at-all', stdout: plainNoise, expect: null },
+    { name: 'empty-stdout', stdout: '   \n\n', expect: null },
+  ]
+
+  const probe = `
+const { parseWorkerJsonOutput } = await import(${JSON.stringify(pathToFileURL(serverPath).href)})
+const cases = ${JSON.stringify(cases)}
+const out = cases.map((c) => ({ name: c.name, parsed: parseWorkerJsonOutput(c.stdout) }))
+console.log(JSON.stringify(out))
+`
+  const raw = execFileSync(process.execPath, ['--input-type=module', '-e', probe], {
+    encoding: 'utf8',
+    // stdin is closed so server.mjs's JSON-RPC loop drains and the probe exits by itself
+    stdio: ['ignore', 'pipe', 'pipe'],
+    env: {
+      ...process.env,
+      NEON_DSH_ROUTES: tmpRoutesDir,
+      NEON_DSH_DATA_DIR: tmpDataDir,
+      NEON_DSH_DESKTOP_HOME: tmpDesktopHome,
+    },
+  })
+  const lastLine = raw.trim().split(/\r?\n/).pop()
+  let results
+  try { results = JSON.parse(lastLine) } catch { throw new Error('parseWorkerJsonOutput probe produced no JSON line: ' + raw.slice(0, 500)) }
+  assert(Array.isArray(results) && results.length === cases.length, `probe case count ${results && results.length} !== ${cases.length}`)
+
+  for (const [i, c] of cases.entries()) {
+    const parsed = results[i] && results[i].parsed
+    if (!c.expect) {
+      assert(parsed === null, `${c.name}: expected null, got ${JSON.stringify(parsed)}`)
+      continue
+    }
+    assert(parsed && typeof parsed === 'object', `${c.name}: parser returned ${JSON.stringify(parsed)}`)
+    assert(parsed.sessionId === c.expect.sessionId, `${c.name}: sessionId lost (got ${JSON.stringify(parsed.sessionId)})`)
+    assert(parsed.toolCalls === c.expect.toolCalls, `${c.name}: toolCalls lost (got ${JSON.stringify(parsed.toolCalls)})`)
+    assert(Array.isArray(parsed.changed) && parsed.changed.length === 2, `${c.name}: changed lost (got ${JSON.stringify(parsed.changed)})`)
+    assert(parsed.final === 'done' && parsed.ok === true, `${c.name}: report body corrupted`)
+  }
+  console.log('[OK] 7. parseWorkerJsonOutput recovers the last JSON report through multi-line non-JSON noise')
 }
 
 async function runMcpTests() {
@@ -520,6 +597,7 @@ try {
   setupFixtures()
   testSyncRoutesInsert()
   testPs1BomAndSkill()
+  testWorkerJsonOutputParser()
   await runMcpTests()
   console.log('\nALL V1.7 TESTS PASSED!')
 } catch (err) {

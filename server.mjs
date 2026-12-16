@@ -3583,6 +3583,66 @@ async function runWorkerWithFallback(input, opts = {}) {
   return finalReport
 }
 
+// ---------- worker stdout -> report ----------
+// The worker prints one compact JSON report as its LAST stdout line, but PowerShell (and the DSH
+// CLI it wraps) may prepend banner/progress noise, and old builds printed pretty-printed JSON.
+// A naive "lastIndexOf('\n{')" then sliced from the middle of a multi-line object and threw away
+// a perfectly good run (`ok`, `changed`, `sessionId`, `toolCalls` all lost). Parse defensively:
+//   1) the whole stdout as one JSON document (clean single-line report),
+//   2) otherwise every line that begins with '{', scanning bottom-up (the report is the LAST
+//      document in stdout); the suffix is parsed so a multi-line report is recovered too,
+//   3) otherwise the first '{' anywhere (JSON glued behind a same-line prefix).
+function parseWorkerJsonOutput(stdout) {
+  const text = typeof stdout === 'string' ? stdout : String(stdout == null ? '' : stdout)
+  const trimmed = text.trim()
+  if (!trimmed) return null
+  const asObject = (value) => (value && typeof value === 'object' && !Array.isArray(value) ? value : null)
+
+  // 1) clean stdout: the report is the entire output
+  try {
+    const whole = asObject(JSON.parse(trimmed))
+    if (whole) return whole
+  } catch {}
+
+  // 2) bottom-up over '{' line starts: the rightmost document that parses wins, so trailing
+  //    garbage/partial lines are skipped and a pretty-printed report still beats older noise.
+  const normalized = trimmed.indexOf('\r\n') >= 0 ? trimmed.replace(/\r\n/g, '\n') : trimmed
+  const starts = []
+  let lineStart = 0
+  for (const line of normalized.split('\n')) {
+    const lead = line.length - line.replace(/^[ \t]+/, '').length
+    if (line[lead] === '{') starts.push(lineStart + lead)
+    lineStart += line.length + 1
+  }
+  // Cap the attempts so a pathological amount of brace-noise cannot turn this into O(n^2).
+  let attempts = 0
+  for (let i = starts.length - 1; i >= 0 && attempts < 32; i--) {
+    attempts++
+    const slice = normalized.slice(starts[i])
+    const newlineAt = slice.indexOf('\n')
+    // (a) a complete single-line report, even when later lines hold junk
+    try {
+      const parsed = asObject(JSON.parse(newlineAt >= 0 ? slice.slice(0, newlineAt) : slice))
+      if (parsed) return parsed
+    } catch {}
+    // (b) the rest of stdout, for a pretty-printed report from an older worker build
+    try {
+      const parsed = asObject(JSON.parse(slice))
+      if (parsed) return parsed
+    } catch {}
+  }
+
+  // 3) last resort: JSON glued behind a same-line prefix ("... { \"ok\": true }")
+  const firstBrace = normalized.indexOf('{')
+  if (firstBrace >= 0) {
+    try {
+      const parsed = asObject(JSON.parse(normalized.slice(firstBrace)))
+      if (parsed) return parsed
+    } catch {}
+  }
+  return null
+}
+
 async function runWorker(input, opts = {}) {
   const options = (opts && typeof opts === 'object') ? opts : {}
   const attemptStartedMs = Date.now()
@@ -3809,20 +3869,9 @@ async function runWorker(input, opts = {}) {
       clearTimeout(timer)
       cleanup()
       if (stderr) process.stderr.write(stderr)
-      let parsed = null
       const trimmed = stdout.trim()
-      if (trimmed) {
-        try {
-          parsed = JSON.parse(trimmed)
-        } catch {
-          const start = trimmed.lastIndexOf('\n{')
-          const idx = start >= 0 ? start + 1 : trimmed.indexOf('{')
-          if (idx >= 0) {
-            try { parsed = JSON.parse(trimmed.slice(idx)) } catch { parsed = null }
-          }
-        }
-      }
-      if (parsed && typeof parsed === 'object') {
+      const parsed = parseWorkerJsonOutput(stdout)
+      if (parsed) {
         resolve({ ...parsed, killed, exitCode: parsed.exitCode ?? code })
       } else {
         resolve({
@@ -3830,6 +3879,10 @@ async function runWorker(input, opts = {}) {
           exitCode: code,
           killed,
           error: killed ? 'worker timed out' : 'worker produced no JSON output',
+          // The live job tracker still knows what the worker did before stdout got mangled:
+          // keep it so a finished run is never reported as "0 tool calls / no session".
+          sessionId: job.sessionId || null,
+          toolCalls: job.toolCalls || 0,
           rawStdout: trimmed.slice(0, 2000),
           stderrTail: stderr.slice(-2000),
         })
@@ -5119,3 +5172,7 @@ rl.on('line', async (line) => {
 // pending (e.g. the worker takes minutes). The event loop drains naturally
 // once the child process and stdout finish.
 rl.on('close', () => {})
+
+// Test hook: scripts/test-v17.mjs imports this module (stdin closed, so the JSON-RPC loop
+// exits immediately) to exercise the worker-output parser against real noise fixtures.
+export { parseWorkerJsonOutput }
