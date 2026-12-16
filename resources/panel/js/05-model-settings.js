@@ -1,3 +1,18 @@
+// Module: model-settings — per-route model catalog state, context-window / thinking-effort
+// overrides and the model manager list rendering.
+PanelModules.define('model-settings', ['state-bridge', 'dispatch', 'manage-tools'], function (ctx) {
+  'use strict';
+  var sb = ctx['state-bridge'];
+  var $ = sb.$;
+  var state = sb.state;
+  var services = sb.services;
+  var esc = sb.esc;
+  var fmtTok = sb.fmtTok;
+  var showToast = sb.showToast;
+  var routeById = ctx['dispatch'].routeById;
+  var tools = ctx['manage-tools'];
+  var callManageModelsTool = tools.callManageModelsTool;
+
   // ---------- 模型参数（上下文窗口 / 思考强度）----------
   function normCtx(v) { return (typeof v === 'number' && isFinite(v) && v > 0) ? v : null; }
   function normEff(v) { return typeof v === 'string' ? v : ''; }
@@ -26,6 +41,34 @@
     return effs.length ? effs[0] : '';
   }
 
+  function isCustomRoute(route) {
+    var r = routeById(route);
+    return !!(r && r.kind === 'custom-api');
+  }
+
+  function buildMgrModelSettings() {
+    var modelSettings = {};
+    state.mgrModels.forEach(function (m) {
+      var s = state.mgrSettings[m.id];
+      if (!s) return;
+      var item = {};
+      var ctxOpts = Array.isArray(m.contextOptions) ? m.contextOptions : [];
+      var effOpts = Array.isArray(m.supportedEfforts) ? m.supportedEfforts : [];
+      var c = normCtx(s.contextWindow);
+      var e = normEff(s.thinkingEffort);
+      if (ctxOpts.length && c !== null) item.contextWindow = c;
+      if (effOpts.length && e) item.thinkingEffort = e;
+      if (item.contextWindow !== undefined || item.thinkingEffort !== undefined) modelSettings[m.id] = item;
+    });
+    return modelSettings;
+  }
+
+  function syncMgrCustomUi() {
+    var row = $('mgrAddRow');
+    if (!row) return;
+    row.hidden = !(isCustomRoute(state.mgrRoute) && state.mgrSupported);
+  }
+
   function mgrSettingsDirty(id) {
     var a = state.mgrSettings[id] || {};
     var b = state.mgrInitialSettings[id] || {};
@@ -35,6 +78,14 @@
 
   function isMgrRowDirty(id) {
     return (!!state.mgrSelected[id] !== !!state.mgrInitial[id]) || mgrSettingsDirty(id);
+  }
+
+  // ---------- 模型列表就地更新 ----------
+  function updateMgrCount() {
+    var enabledCnt = state.mgrModels.filter(function (m) { return !!state.mgrSelected[m.id]; }).length;
+    var dirtyCnt = state.mgrModels.filter(function (m) { return isMgrRowDirty(m.id); }).length;
+    $('mgrCount').textContent = '已启用 ' + enabledCnt + ' / ' + state.mgrModels.length +
+      (dirtyCnt ? (' · ' + dirtyCnt + ' 项待保存') : '');
   }
 
   function setMgrSetting(id, key, value) {
@@ -112,7 +163,7 @@
     try {
       var models;
       if (custom) {
-        models = await fetchCustomCatalog(route);
+        models = await services.call('fetchCustomCatalog', route);
       } else {
         var sc = await callManageModelsTool({ action: 'list', route: route });
         models = Array.isArray(sc.models) ? sc.models : [];
@@ -279,7 +330,7 @@
 
   async function saveManagedModels() {
     if (!state.mgrSupported || !state.mgrRoute) return;
-    if (isCustomRoute(state.mgrRoute)) { await saveCustomModels(); return; }
+    if (isCustomRoute(state.mgrRoute)) { await services.call('saveCustomModels'); return; }
     var ids = state.mgrModels.filter(function (m) { return !!state.mgrSelected[m.id]; }).map(function (m) { return m.id; });
     if (!ids.length) { showToast('至少保留 1 个启用模型', 'err'); return; }
 
@@ -294,7 +345,7 @@
         enabledModelIds: ids,
         modelSettings: modelSettings,
       });
-      if (Array.isArray(sc.routes)) setRoutes(sc.routes);
+      if (Array.isArray(sc.routes)) services.call('setRoutes', sc.routes);
       state.mgrModels.forEach(function (m) {
         state.mgrInitial[m.id] = !!state.mgrSelected[m.id];
         var s = state.mgrSettings[m.id];
@@ -315,3 +366,29 @@
     }
   }
 
+  // Cross-view refresh callback consumed by connectors-orchestration.
+  services.register('loadManagedModels', loadManagedModels);
+
+  return {
+    normCtx: normCtx,
+    normEff: normEff,
+    pickInitialContextWindow: pickInitialContextWindow,
+    pickInitialEffort: pickInitialEffort,
+    isCustomRoute: isCustomRoute,
+    buildMgrModelSettings: buildMgrModelSettings,
+    syncMgrCustomUi: syncMgrCustomUi,
+    mgrSettingsDirty: mgrSettingsDirty,
+    isMgrRowDirty: isMgrRowDirty,
+    updateMgrCount: updateMgrCount,
+    setMgrSetting: setMgrSetting,
+    applyMgrRowState: applyMgrRowState,
+    refreshMgrRowStates: refreshMgrRowStates,
+    toggleMgrModel: toggleMgrModel,
+    setMgrUnavailable: setMgrUnavailable,
+    loadManagedModels: loadManagedModels,
+    buildMiniField: buildMiniField,
+    bindMiniSelect: bindMiniSelect,
+    renderMgrList: renderMgrList,
+    saveManagedModels: saveManagedModels,
+  };
+});

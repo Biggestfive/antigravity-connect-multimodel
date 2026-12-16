@@ -5,18 +5,27 @@
 //   1. loadPanelHtml() assembles a complete document from shell.html + styles.css + js/*.js
 //   2. the assembled HTML carries every key DOM id plus <style> and <script id="app-script">
 //   3. the extracted <script id="app-script"> body parses via `new Function(...)`
-//   4. every split file stays under MAX_MODULE_LINES (900)
-//   5. the fallback to the monolithic resources/panel.html works
-//   6. when the monolith is present, the assembled HTML is byte-identical to it
+//   4. every split file stays under MAX_MODULE_LINES (900) and has no bare </script>
+//   5. all 01~08 JS modules are wrapped in PanelModules.define(...) and the dependency
+//      graph has no missing deps and no cycles
+//   6. 00-module-registry.js really injects only declared deps and rejects cycles
+//   7. the fallback to the monolithic resources/panel.html still works
 
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { loadPanelHtml, listPanelModules, MAX_MODULE_LINES } from '../src/ui/panel-loader.mjs'
+import {
+  loadPanelHtml,
+  listPanelModules,
+  inspectPanelModules,
+  MAX_MODULE_LINES,
+} from '../src/ui/panel-loader.mjs'
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const PANEL_DIR = path.join(ROOT, 'resources', 'panel')
+const JS_DIR = path.join(PANEL_DIR, 'js')
 const FALLBACK_HTML = path.join(ROOT, 'resources', 'panel.html')
+const REGISTRY_FILE = path.join(JS_DIR, '00-module-registry.js')
 
 const failures = []
 let checks = 0
@@ -95,12 +104,13 @@ console.log('  root: ' + ROOT)
 
 const listing = listPanelModules({ panelDir: PANEL_DIR })
 const html = loadPanelHtml({ baseDir: ROOT, panelDir: PANEL_DIR, fallbackHtmlPath: FALLBACK_HTML })
+const modules01to08 = Array.from({ length: 8 }, (_, i) => String(i + 1).padStart(2, '0'))
 
 check('module directory lists shell + styles + js modules', () => {
   assert(listing.shell.exists, 'shell.html missing')
   assert(listing.styles.exists, 'styles.css missing')
   assert(listing.modules.length >= 5, 'expected at least 5 js modules, got ' + listing.modules.length)
-  assert(listing.modules.length <= 8, 'expected at most 8 js modules, got ' + listing.modules.length)
+  assert(listing.modules.length <= 9, 'expected at most 9 js modules, got ' + listing.modules.length)
 })
 
 check('js modules are listed in lexicographic order', () => {
@@ -152,9 +162,64 @@ check('every split file stays under ' + MAX_MODULE_LINES + ' lines', () => {
 
 check('no module contains a raw closing </script> tag', () => {
   for (const mod of listing.modules) {
-    const code = fs.readFileSync(path.join(PANEL_DIR, 'js', mod.name), 'utf8')
+    const code = fs.readFileSync(path.join(JS_DIR, mod.name), 'utf8')
     assert(!/<\/script/i.test(code), mod.name + ' contains </script>')
   }
+})
+
+check('all 01~08 JS modules use PanelModules.define(...)', () => {
+  const re = /PanelModules\.define\s*\(\s*(['"])(.*?)\1\s*,\s*\[[^\]]*\]/
+  for (const num of modules01to08) {
+    const file = listing.modules.find((m) => m.name.startsWith(num + '-'))
+    assert(file, 'missing js module starting with ' + num + '-')
+    const code = fs.readFileSync(path.join(JS_DIR, file.name), 'utf8')
+    assert(re.test(code), file.name + ' is not wrapped in PanelModules.define(...)')
+  }
+})
+
+check('inspectPanelModules reports a valid dependency graph', () => {
+  const info = inspectPanelModules({ panelDir: PANEL_DIR })
+  assert(info.ok === true, 'inspectPanelModules ok !== true')
+  assert(Array.isArray(info.missingDeps) && info.missingDeps.length === 0, 'missingDeps: ' + JSON.stringify(info.missingDeps))
+  assert(Array.isArray(info.cycles) && info.cycles.length === 0, 'cycles: ' + JSON.stringify(info.cycles))
+  assert(info.modules.length >= 8, 'expected at least 8 defined modules, got ' + info.modules.length)
+  const names = info.modules.map((m) => m.name)
+  assert(new Set(names).size === names.length, 'duplicate module names: ' + names.join(', '))
+  assert(info.modules.every((m) => m.file && m.name && Array.isArray(m.deps) && Number.isInteger(m.lines)), 'malformed module report')
+})
+
+check('00-module-registry.js injects only declared deps and rejects cycles', () => {
+  const registry = fs.readFileSync(REGISTRY_FILE, 'utf8')
+  // Minimal sandbox: the registry only needs `window`/`globalThis` to publish its API.
+  const sandbox = {}
+  const factory = new Function('window', 'globalThis', registry + '\nreturn globalThis.PanelModules;')
+  const PM = factory(sandbox, sandbox)
+  assert(PM && typeof PM.define === 'function' && typeof PM.boot === 'function', 'PanelModules API not published')
+
+  // Dependency injection: a module only receives its declared deps via ctx.
+  PM.define('dep-a', [], () => ({ value: 1 }))
+  PM.define('consumer', ['dep-a'], (ctx) => {
+    assert(Object.keys(ctx).join(',') === 'dep-a', 'ctx leaked undeclared deps: ' + Object.keys(ctx).join(','))
+    assert(ctx['dep-a'] && ctx['dep-a'].value === 1, 'declared dep was not injected')
+    return { ok: true }
+  })
+  const exportedNames = PM.boot()
+  assert(exportedNames['dep-a'] && exportedNames['dep-a'].value === 1, 'dep-a exports missing after boot')
+  assert(exportedNames.consumer && exportedNames.consumer.ok === true, 'consumer exports missing after boot')
+  assert(PM.isBooted() === true, 'registry did not mark itself booted')
+
+  // A fresh sandbox must report a circular dependency as an error.
+  const sandbox2 = {}
+  const PM2 = new Function('window', 'globalThis', registry + '\nreturn globalThis.PanelModules;')(sandbox2, sandbox2)
+  PM2.define('a', ['b'], () => ({}))
+  PM2.define('b', ['a'], () => ({}))
+  let cycleError = null
+  try {
+    PM2.boot()
+  } catch (err) {
+    cycleError = err
+  }
+  assert(cycleError && /circular dependency/i.test(cycleError.message), 'expected a circular dependency error, got: ' + (cycleError && cycleError.message))
 })
 
 check('fallback to monolithic panel.html works when shell.html is absent', () => {
@@ -183,15 +248,6 @@ check('loadPanelHtml throws when neither module dir nor fallback exists', () => 
   }
   assert(threw, 'expected an error for a fully missing panel source')
 })
-
-if (fs.existsSync(FALLBACK_HTML)) {
-  check('assembled HTML is byte-identical to the original panel.html', () => {
-    const raw = fs.readFileSync(FALLBACK_HTML, 'utf8')
-    assert(html === raw, 'assembled HTML differs from resources/panel.html (len ' + html.length + ' vs ' + raw.length + ')')
-  })
-} else {
-  console.log('  skip original panel.html not present; byte-identity check skipped')
-}
 
 console.log('')
 console.log('modules:')

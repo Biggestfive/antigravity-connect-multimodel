@@ -1,3 +1,32 @@
+// Module: custom-api — third-party (custom provider) API registration form, candidate
+// model catalogue, per-model parameters and the custom model-manager rows. Shared
+// cross-view refresh callbacks are late-bound through `services`.
+PanelModules.define('custom-api', ['state-bridge', 'dispatch', 'manage-tools', 'model-settings'], function (ctx) {
+  'use strict';
+  var sb = ctx['state-bridge'];
+  var $ = sb.$;
+  var state = sb.state;
+  var services = sb.services;
+  var callServerTool = sb.callServerTool;
+  var esc = sb.esc;
+  var fmtTok = sb.fmtTok;
+  var showToast = sb.showToast;
+  var dispatch = ctx['dispatch'];
+  var routeById = dispatch.routeById;
+  var renderRoutePills = dispatch.renderRoutePills;
+  var renderModels = dispatch.renderModels;
+  var tools = ctx['manage-tools'];
+  var normalizeManageResult = tools.normalizeManageResult;
+  var callManageModelsTool = tools.callManageModelsTool;
+  var ms = ctx['model-settings'];
+  var normCtx = ms.normCtx;
+  var normEff = ms.normEff;
+  var pickInitialContextWindow = ms.pickInitialContextWindow;
+  var pickInitialEffort = ms.pickInitialEffort;
+  var buildMiniField = ms.buildMiniField;
+  var renderMgrList = ms.renderMgrList;
+  var refreshMgrRowStates = ms.refreshMgrRowStates;
+
   // ---------- 第三方 API 接入（custom provider，App-only: neon_dsh_state） ----------
   var CUSTOM_API_FORMATS = [
     { api: 'openai-completions', short: 'OpenAI Chat', label: 'OpenAI Chat 兼容', base: 'https://api.openai.com/v1',
@@ -225,7 +254,7 @@
       }, 45000);
       var res = normalizeManageResult(sc);
       if (!res.ok) throw new Error(res.error || '保存失败');
-      if (Array.isArray(res.routes)) setRoutes(res.routes);
+      if (Array.isArray(res.routes)) services.call('setRoutes', res.routes);
       cacheCustomCatalog(route, res.catalog, state.mgrModels);
       state.mgrModels.forEach(function (m) {
         state.mgrInitial[m.id] = !!state.mgrSelected[m.id];
@@ -255,9 +284,9 @@
       delete state.customCatalog[route];
       if (state.selectedRoute === route) state.selectedRoute = '';
       state.mgrRoute = '';
-      if (Array.isArray(res.routes)) setRoutes(res.routes);
-      else refreshModels();
-      if (state.activeTab === 'manage') ensureManageLoaded();
+      if (Array.isArray(res.routes)) services.call('setRoutes', res.routes);
+      else services.call('refreshModels');
+      if (state.activeTab === 'manage') services.call('ensureManageLoaded');
       showToast('已删除通道 ' + route, 'ok');
     } catch (err) {
       showToast('删除失败：' + ((err && err.message) || String(err)), 'err');
@@ -633,13 +662,13 @@
       state.prefill.route = undefined;
       state.mgrRoute = route;
       closeCustomForm();
-      if (Array.isArray(res.routes)) setRoutes(res.routes);
-      else refreshModels();
+      if (Array.isArray(res.routes)) services.call('setRoutes', res.routes);
+      else services.call('refreshModels');
       loadCustomProviders().then(function () {
         if (state.activeTab !== 'manage') return;
-        renderMgrRoutePills();
-        renderAccountSection();
-        loadManagedModels(route);
+        services.call('renderMgrRoutePills');
+        services.call('renderAccountSection');
+        services.call('loadManagedModels', route);
       });
       showToast('已接入 ' + route + '（启用 ' + ids.length + ' 个模型）', 'ok');
     } catch (err) {
@@ -650,4 +679,46 @@
       btn.removeAttribute('aria-busy');
     }
   }
+
+  // Cross-view callbacks consumed by model-settings / accounts (late bound; avoids a cycle).
+  services.register('fetchCustomCatalog', fetchCustomCatalog)
+    .register('saveCustomModels', saveCustomModels);
+
+  return {
+    apiFormatById: apiFormatById,
+    isPresetBaseURL: isPresetBaseURL,
+    isCustomRoute: isCustomRoute,
+    uniqNums: uniqNums,
+    uniqStrs: uniqStrs,
+    customCtxOptions: customCtxOptions,
+    customEffortOptions: customEffortOptions,
+    normalizeCustomModel: normalizeCustomModel,
+    customModelPayload: customModelPayload,
+    buildMgrModelSettings: buildMgrModelSettings,
+    catalogModelsOf: catalogModelsOf,
+    cacheCustomCatalog: cacheCustomCatalog,
+    loadCustomProviders: loadCustomProviders,
+    ensureCustomProvider: ensureCustomProvider,
+    fetchCustomCatalog: fetchCustomCatalog,
+    syncMgrCustomUi: syncMgrCustomUi,
+    addMgrManualModel: addMgrManualModel,
+    saveCustomModels: saveCustomModels,
+    deleteCustomProvider: deleteCustomProvider,
+    setCpScanStatus: setCpScanStatus,
+    markCpInvalid: markCpInvalid,
+    cpSelectedIds: cpSelectedIds,
+    updateCpCount: updateCpCount,
+    applyCpModels: applyCpModels,
+    syncCpApiHint: syncCpApiHint,
+    renderCpApiSeg: renderCpApiSeg,
+    toggleCpModel: toggleCpModel,
+    bindCpMiniSelect: bindCpMiniSelect,
+    renderCpModelList: renderCpModelList,
+    addCpManualModel: addCpManualModel,
+    openCustomForm: openCustomForm,
+    closeCustomForm: closeCustomForm,
+    scanCustomModels: scanCustomModels,
+    saveCustomProvider: saveCustomProvider,
+  };
+});
 

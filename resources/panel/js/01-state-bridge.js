@@ -1,7 +1,32 @@
-(function () {
+// Module: state-bridge — shared state, JSON-RPC transport, host context and format helpers.
+// Leaf module: declares no dependencies. It also owns the late-bound `services` registry
+// used for cross-view refresh callbacks that would otherwise create dependency cycles.
+PanelModules.define('state-bridge', [], function (ctx) {
   'use strict';
   var PROTOCOL_VERSIONS = ['2026-01-26', '2025-06-18'];
   var $ = function (id) { return document.getElementById(id); };
+
+  // ---------- late-bound cross-view services ----------
+  // Render / refresh callbacks that more than one module needs but that cannot be a static
+  // dependency without creating a cycle. Each provider registers its own callbacks by name;
+  // consumers resolve them at call time.
+  var serviceMap = Object.create(null);
+  var warnedServices = Object.create(null);
+  var services = {
+    register: function (name, fn) { serviceMap[name] = fn; return services; },
+    has: function (name) { return typeof serviceMap[name] === 'function'; },
+    call: function (name) {
+      var fn = serviceMap[name];
+      if (typeof fn !== 'function') {
+        if (!warnedServices[name]) {
+          warnedServices[name] = true;
+          if (typeof console !== 'undefined' && console.warn) console.warn('[panel] service not registered: ' + name);
+        }
+        return undefined;
+      }
+      return fn.apply(null, Array.prototype.slice.call(arguments, 1));
+    },
+  };
 
   var state = {
     activeTab: 'dispatch',
@@ -110,9 +135,9 @@
       return;
     }
     if (msg.method === 'ui/notifications/tool-input' && msg.params && msg.params.arguments) {
-      applyPrefill(msg.params.arguments);
+      services.call('applyPrefill', msg.params.arguments);
     } else if (msg.method === 'ui/notifications/tool-result' && msg.params) {
-      applyToolResult(msg.params);
+      services.call('applyToolResult', msg.params);
     } else if (msg.method === 'ui/notifications/host-context-changed' && msg.params) {
       applyHostContext(msg.params);
     }
@@ -199,34 +224,6 @@
     $('connText').textContent = text;
   }
 
-  // ---------- tabs ----------
-  // 旧版 5 Tab 名 → 新版 3 视图：历史调用（switchTab('jobs') / switchTab('connectors')）继续可用。
-  var TAB_ALIASES = { jobs: 'dispatch', connectors: 'manage' };
-  function switchTab(tab) {
-    var target = TAB_ALIASES[tab] || tab;
-    if (target !== 'manage') {
-      clearLoginOAuthPolling();
-      clearQwenworkOAuthPolling();
-      if ($('qwOAuthStartBtn')) {
-        $('qwOAuthStatus').textContent = '已离开账号页面，授权等待已停止；可返回后重新开始浏览器登录。';
-        $('qwOAuthCancelBtn').hidden = true;
-        $('qwOAuthStartBtn').disabled = false;
-      }
-    }
-    state.activeTab = target;
-    Array.prototype.forEach.call(document.querySelectorAll('.tab[data-tab]'), function (btn) {
-      btn.setAttribute('aria-selected', btn.getAttribute('data-tab') === target ? 'true' : 'false');
-    });
-    Array.prototype.forEach.call(document.querySelectorAll('.page[data-tab]'), function (sec) {
-      sec.hidden = sec.getAttribute('data-tab') !== target;
-    });
-    $('dispatchFooter').hidden = target !== 'dispatch';
-    if (target === 'dispatch') { refreshJobs(); }
-    else if (target === 'quota') { if (!state.quota) refreshQuota(false); renderUsageTable(); }
-    else if (target === 'manage') { ensureManageLoaded(); if (!state.connectors) checkConnectors(); }
-    scheduleScrollMasks();
-  }
-
   // ---------- persistence ----------
   function overrideKey(route, model) { return (route || '') + '::' + (model || ''); }
   function scheduleSavePrefs() {
@@ -261,7 +258,7 @@
     if (!saved) return;
     if (saved.prefs && typeof saved.prefs === 'object') {
       state.prefs = saved.prefs;
-      updateCheckinControls();
+      services.call('updateCheckinControls');
       if (saved.prefs.workDir && !$('workDir').value && !state.prefill.workDir) $('workDir').value = saved.prefs.workDir;
       if (saved.prefs.timeout && $('timeout').value === '10') $('timeout').value = String(saved.prefs.timeout);
       if (typeof saved.prefs.orchAttach === 'boolean') {
@@ -272,16 +269,16 @@
     }
     if (Array.isArray(saved.history)) {
       state.history = saved.history;
-      renderHistory();
+      services.call('renderHistory');
     }
     if (saved.usageStats) state.usageStats = saved.usageStats;
     if (!state.orchSaving && !state.orchSaveTimer) {
-      var orchSaved = extractOrchPayload(saved);
-      if (orchSaved) applyOrchPayload(orchSaved);
+      var orchSaved = services.call('extractOrchPayload', saved);
+      if (orchSaved) services.call('applyOrchPayload', orchSaved);
     }
-    renderUsageTable();
-    renderOrchestration();
-    renderQuotaViz();
+    services.call('renderUsageTable');
+    services.call('renderOrchestration');
+    services.call('renderQuotaViz');
   }
 
   async function loadSavedState() {
@@ -289,6 +286,32 @@
       var sc = await callServerTool('neon_dsh_state', { action: 'get' }, 10000);
       if (sc) applySavedState(sc);
     } catch (e) {}
-    renderOrchestration();
+    services.call('renderOrchestration');
   }
 
+  return {
+    PROTOCOL_VERSIONS: PROTOCOL_VERSIONS,
+    $: $,
+    state: state,
+    services: services,
+    rpcRequest: rpcRequest,
+    rpcNotify: rpcNotify,
+    callServerTool: callServerTool,
+    unwrapResult: unwrapResult,
+    applyHostContext: applyHostContext,
+    applyHostCapabilities: applyHostCapabilities,
+    esc: esc,
+    fmt: fmt,
+    fmtTok: fmtTok,
+    fmtDate: fmtDate,
+    fmtDur: fmtDur,
+    fmtClock: fmtClock,
+    showToast: showToast,
+    setStatus: setStatus,
+    setConn: setConn,
+    overrideKey: overrideKey,
+    scheduleSavePrefs: scheduleSavePrefs,
+    applySavedState: applySavedState,
+    loadSavedState: loadSavedState,
+  };
+});

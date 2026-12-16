@@ -1,3 +1,29 @@
+// Module: connectors-orchestration — connector version checks, shared route/prefill/tool-result
+// actions and the three-role orchestration (planner / executor / reviewer) settings.
+PanelModules.define('connectors-orchestration', ['state-bridge', 'dispatch', 'manage-tools'], function (ctx) {
+  'use strict';
+  var sb = ctx['state-bridge'];
+  var $ = sb.$;
+  var state = sb.state;
+  var services = sb.services;
+  var callServerTool = sb.callServerTool;
+  var unwrapResult = sb.unwrapResult;
+  var esc = sb.esc;
+  var fmtTok = sb.fmtTok;
+  var showToast = sb.showToast;
+  var scheduleSavePrefs = sb.scheduleSavePrefs;
+  var applySavedState = sb.applySavedState;
+  var dispatch = ctx['dispatch'];
+  var routeById = dispatch.routeById;
+  var enabledModels = dispatch.enabledModels;
+  var modelById = dispatch.modelById;
+  var renderRoutePills = dispatch.renderRoutePills;
+  var updatePreview = dispatch.updatePreview;
+  var renderQuota = dispatch.renderQuota;
+  var tools = ctx['manage-tools'];
+  var callConnectorsTool = tools.callConnectorsTool;
+  var callSyncRoutesTool = tools.callSyncRoutesTool;
+
   // ---------- Tab 5: Connectors ----------
   function renderConnectors(data) {
     state.connectors = data;
@@ -41,9 +67,7 @@
       '<p class="hint hint--err">连接器检查失败：' + esc(message) + '</p>' +
       '<p class="hint">可能是宿主未启用 deepseek_connectors，且 App 端回退通道也未返回结果。可稍后重试，或先点「同步路由」。</p>';
     var retry = document.createElement('button');
-    retry.className = 'btn btn--primary btn--xs';
-    retry.type = 'button';
-    retry.textContent = '重试';
+    retry.className = 'btn btn--primary btn--xs'; retry.type = 'button'; retry.textContent = '重试';
     retry.addEventListener('click', function () { checkConnectors(); });
     box.appendChild(retry);
     list.appendChild(box);
@@ -94,7 +118,7 @@
   function setRoutes(routes) {
     state.routes = routes || [];
     renderRoutePills();
-    if (state.activeTab === 'manage') renderMgrRoutePills();
+    if (state.activeTab === 'manage') services.call('renderMgrRoutePills');
     renderOrchestration();
   }
 
@@ -145,7 +169,7 @@
       var sc = await callSyncRoutesTool({ discover: true });
       if (sc && sc.ok) {
         if (Array.isArray(sc.updatedRoutes)) setRoutes(sc.updatedRoutes);
-        if (state.activeTab === 'manage') loadManagedModels(state.mgrRoute);
+        if (state.activeTab === 'manage') services.call('loadManagedModels', state.mgrRoute);
         var extra = (Array.isArray(sc.discovered) && sc.discovered.length) ? (' · 新发现：' + sc.discovered.join(', ')) : '';
         showToast('路由同步成功' + extra, 'ok');
       } else {
@@ -161,11 +185,7 @@
   // ---------- Tab 1: 角色编排预设（规划 planner / 执行 executor / 审核 reviewer） ----------
   // 服务端契约：orchestration = { mode, presetId, roles: { planner|executor|reviewer:
   // { route, model, thinkingEffort?, contextWindow? } | null } }；角色为 null = 该阶段交给大模型自主选择。
-  var ORCH_ROLE_DEFS = [
-    { key: 'planner',  label: '规划架构', desc: '拆解任务、产出方案与验收标准' },
-    { key: 'executor', label: '编码执行', desc: '按方案落地代码改动与自测' },
-    { key: 'reviewer', label: '审核复核', desc: '审计 diff、跑测试与最终验收' },
-  ];
+  var ORCH_ROLE_DEFS = [{ key: 'planner', label: '规划架构', desc: '拆解任务、产出方案与验收标准' }, { key: 'executor', label: '编码执行', desc: '按方案落地代码改动与自测' }, { key: 'reviewer', label: '审核复核', desc: '审计 diff、跑测试与最终验收' }];
   var ORCH_ROLE_KEYS = ['planner', 'executor', 'reviewer'];
   var ORCH_AUTO_ID = 'auto';
   var ORCH_AUTO_PRESET = {
@@ -195,8 +215,7 @@
               executor: { freeOnly: true, kw: ['free', 'flash'] },
               reviewer: { freeOnly: true, kw: ['free', 'flash'] } } },
   ];
-  var ORCH_CARET_SVG = '<svg class="select-caret" viewBox="0 0 12 12" aria-hidden="true">' +
-    '<path d="M3 4.5 6 7.5 9 4.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+  var ORCH_CARET_SVG = '<svg class="select-caret" viewBox="0 0 12 12" aria-hidden="true">' + '<path d="M3 4.5 6 7.5 9 4.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>';
 
   function orchRoleDef(key) {
     for (var i = 0; i < ORCH_ROLE_DEFS.length; i++) {
@@ -227,9 +246,7 @@
     var route = typeof raw.route === 'string' ? raw.route.trim() : '';
     var model = typeof raw.model === 'string' ? raw.model.trim() : '';
     if (!route || !model) return r;
-    r.auto = false;
-    r.route = route;
-    r.model = model;
+    r.auto = false; r.route = route; r.model = model;
     r.thinkingEffort = typeof raw.thinkingEffort === 'string' ? raw.thinkingEffort : '';
     r.contextWindow = (typeof raw.contextWindow === 'number' && isFinite(raw.contextWindow) && raw.contextWindow > 0)
       ? raw.contextWindow : null;
@@ -243,14 +260,7 @@
     var src = (raw.roles && typeof raw.roles === 'object') ? raw.roles : {};
     var roles = {};
     ORCH_ROLE_KEYS.forEach(function (k) { roles[k] = normOrchRole(src[k]); });
-    return {
-      id: id,
-      name: String(raw.name || id),
-      badge: typeof raw.badge === 'string' ? raw.badge : '',
-      desc: typeof raw.description === 'string' ? raw.description : (typeof raw.desc === 'string' ? raw.desc : ''),
-      mode: raw.mode === 'auto' ? 'auto' : 'preset',
-      roles: roles,
-    };
+    return { id: id, name: String(raw.name || id), badge: typeof raw.badge === 'string' ? raw.badge : '', desc: typeof raw.description === 'string' ? raw.description : (typeof raw.desc === 'string' ? raw.desc : ''), mode: raw.mode === 'auto' ? 'auto' : 'preset', roles: roles };
   }
 
   function orchRoutesSig() {
@@ -262,10 +272,7 @@
     var pool = [];
     (state.routes || []).forEach(function (r) {
       enabledModels(r).forEach(function (m) {
-        pool.push({
-          route: r.route, id: m.id, name: m.name || m.id, free: !!m.free,
-          multiplier: typeof m.multiplier === 'number' ? m.multiplier : null,
-        });
+        pool.push({ route: r.route, id: m.id, name: m.name || m.id, free: !!m.free, multiplier: typeof m.multiplier === 'number' ? m.multiplier : null });
       });
     });
     return pool;
@@ -622,9 +629,7 @@
   }
 
   function buildOrchPill(p, on) {
-    var b = document.createElement('button');
-    b.type = 'button';
-    b.className = 'orch-pill';
+    var b = document.createElement('button'); b.type = 'button'; b.className = 'orch-pill';
     b.setAttribute('aria-pressed', on ? 'true' : 'false');
     b.title = p.desc || p.name;
     b.innerHTML = '<span class="orch-pill-name">' + esc(p.name) + '</span>';
@@ -635,19 +640,14 @@
   function buildOrchSelect(label, options, value, ariaLabel, focusKey, onChange) {
     var field = document.createElement('label');
     field.className = 'orch-role-field';
-    var k = document.createElement('span');
-    k.className = 'orch-role-k';
-    k.textContent = label;
-    var box = document.createElement('span');
-    box.className = 'select select--sm';
+    var k = document.createElement('span'); k.className = 'orch-role-k'; k.textContent = label;
+    var box = document.createElement('span'); box.className = 'select select--sm';
     var sel = document.createElement('select');
     sel.setAttribute('aria-label', ariaLabel);
     sel.setAttribute('data-f', focusKey);
     var matched = false;
     options.forEach(function (o) {
-      var opt = document.createElement('option');
-      opt.value = String(o.value);
-      opt.textContent = o.label;
+      var opt = document.createElement('option'); opt.value = String(o.value); opt.textContent = o.label;
       if (String(o.value) === String(value)) matched = true;
       sel.appendChild(opt);
     });
@@ -655,8 +655,7 @@
     sel.addEventListener('change', function () { onChange(sel.value); });
     box.appendChild(sel);
     box.insertAdjacentHTML('beforeend', ORCH_CARET_SVG);
-    field.appendChild(k);
-    field.appendChild(box);
+    field.appendChild(k); field.appendChild(box);
     return field;
   }
 
@@ -682,9 +681,7 @@
     seg.setAttribute('role', 'radiogroup');
     seg.setAttribute('aria-label', def.label + ' 模型来源');
     [['auto', '自动', '由大模型决定该角色使用的模型'], ['manual', '指定', '指定通道 / 模型 / 参数']].forEach(function (item) {
-      var b = document.createElement('button');
-      b.type = 'button';
-      b.className = 'seg-item';
+      var b = document.createElement('button'); b.type = 'button'; b.className = 'seg-item';
       b.setAttribute('role', 'radio');
       b.setAttribute('aria-checked', ((item[0] === 'auto') !== specified) ? 'true' : 'false');
       b.textContent = item[1];
@@ -702,11 +699,7 @@
     }));
     fields.appendChild(buildOrchSelect('通道', routeOpts, role.route || '', def.label + ' 通道', key + ':route', function (v) {
       var target = ensureOrchRoles().roles[key];
-      target.auto = !v;
-      target.route = v || '';
-      target.model = '';
-      target.thinkingEffort = '';
-      target.contextWindow = null;
+      target.auto = !v; target.route = v || ''; target.model = ''; target.thinkingEffort = ''; target.contextWindow = null;
       if (v) {
         var ms = enabledModels(routeById(v));
         if (ms.length) target.model = ms[0].id;
@@ -719,23 +712,18 @@
       var modelOpts = models.length
         ? models.map(function (m) {
             var suffix = [];
-            if (m.free) suffix.push('免费');
-            else if (m.multiplier != null) suffix.push('x' + m.multiplier);
+            if (m.free) suffix.push('免费'); else if (m.multiplier != null) suffix.push('x' + m.multiplier);
             return { value: m.id, label: m.id + (suffix.length ? '  [' + suffix.join(' · ') + ']' : '') };
           })
         : [{ value: '', label: '（该通道无启用模型）' }];
       fields.appendChild(buildOrchSelect('模型', modelOpts, role.model, def.label + ' 模型', key + ':model', function (v) {
         var target = ensureOrchRoles().roles[key];
         if (!v) {
-          target.auto = true;
-          target.route = '';
-          target.model = '';
+          target.auto = true; target.route = ''; target.model = '';
         } else {
-          target.auto = false;
-          target.model = v;
+          target.auto = false; target.model = v;
         }
-        target.thinkingEffort = '';
-        target.contextWindow = null;
+        target.thinkingEffort = ''; target.contextWindow = null;
         afterOrchRoleChange(key, key + ':model');
       }));
 
@@ -770,12 +758,11 @@
     return card;
   }
 
-    function renderOrchestration() {
+  function renderOrchestration() {
     if (!$('orchCard')) return;
     sanitizeOrchestration();
     var mode = orchMode();
     var presets = availableOrchPresets();
-
 
     var pills = $('orchPresets');
     pills.innerHTML = '';
@@ -845,3 +832,51 @@
     return lines;
   }
 
+  // Cross-view callbacks consumed by state-bridge / dispatch / model-settings.
+  services.register('applyPrefill', applyPrefill)
+    .register('applyToolResult', applyToolResult)
+    .register('extractOrchPayload', extractOrchPayload)
+    .register('applyOrchPayload', applyOrchPayload)
+    .register('renderOrchestration', renderOrchestration)
+    .register('setRoutes', setRoutes)
+    .register('refreshModels', refreshModels)
+    .register('orchMode', orchMode)
+    .register('orchModeLabel', orchModeLabel)
+    .register('shouldAttachOrchestration', shouldAttachOrchestration)
+    .register('orchestrationPromptLines', orchestrationPromptLines);
+
+  return {
+    renderConnectors: renderConnectors,
+    renderConnectorsError: renderConnectorsError,
+    checkConnectors: checkConnectors,
+    updateConnectors: updateConnectors,
+    setRoutes: setRoutes,
+    applyPrefill: applyPrefill,
+    applyToolResult: applyToolResult,
+    refreshModels: refreshModels,
+    syncRoutes: syncRoutes,
+    orchRoleDef: orchRoleDef,
+    ensureOrchRoles: ensureOrchRoles,
+    normOrchRole: normOrchRole,
+    normOrchPreset: normOrchPreset,
+    orchMode: orchMode,
+    orchModeLabel: orchModeLabel,
+    orchRoleSummary: orchRoleSummary,
+    sanitizeOrchestration: sanitizeOrchestration,
+    extractOrchPayload: extractOrchPayload,
+    applyOrchPayload: applyOrchPayload,
+    orchPatch: orchPatch,
+    orchFallbackArgs: orchFallbackArgs,
+    callOrchestrationTool: callOrchestrationTool,
+    persistOrchestration: persistOrchestration,
+    scheduleSaveOrchestration: scheduleSaveOrchestration,
+    loadOrchestration: loadOrchestration,
+    applyOrchPreset: applyOrchPreset,
+    setOrchRoleMode: setOrchRoleMode,
+    applyOrchRoleToDispatch: applyOrchRoleToDispatch,
+    renderOrchestration: renderOrchestration,
+    effectiveOrchAttach: effectiveOrchAttach,
+    shouldAttachOrchestration: shouldAttachOrchestration,
+    orchestrationPromptLines: orchestrationPromptLines,
+  };
+});

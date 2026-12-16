@@ -12,13 +12,16 @@
 
 - **多通道统一调度（配置驱动）**：通过 `routes/channels.json` 统一注册通道、优先级与模型清单，默认优先消耗非官方/免费额度，避免误耗官方 API 余额。
 - **跨通道多模型并发子代理（`deepseek_parallel`）**：一次调用并发拉起最多 8 个不同通道/不同模型的子代理分治不同模块（后端、前端、测试、文档），支持独占可写路径约束（`allowPaths`）与**跨子代理文件冲突自动检测**。
+- **后台多阶段流水线（`multimodel_pipeline`）**：把 1–12 个阶段（`single` / `parallel` / `verify`）串成一条链，用 `{{prev.final}}` / `{{prev.changed}}` / `{{stages.<id>.*}}` 把上一阶段结果传给下一阶段，实现"编码 → 审核 → 修复 → 宿主侧复验"自动衔接；`async: true` 后台跑完一次性汇报，配合 `multimodel_jobs` 跟踪。
+- **Worker 看门狗与熔断**：`stallTimeoutMs` 检测静默空转并快速归入通道冷却 + `autoFallback` 切路；`softDeadlineMs` / `graceExtensionMs` 提供软截止与活跃宽限；`maxToolCalls` 限制单任务工具调用预算；超时先发 SIGINT 让 worker 输出改动恢复报告，再回收进程树。
+- **宿主侧自检闭环（Host Verifier）**：`verifyCmd` / `verifyTimeoutMs` / `autoFixRounds`（0–3）在**宿主进程**运行测试命令，规避 worker 沙箱 `spawn EPERM`，失败时自动回灌返工修复并写入验证明细。
 - **无 DSH 独立运行，跨平台**：Worker 桥与路由同步改为跨平台 Node.js 运行器 `scripts/dsh-worker.mjs` / `scripts/sync-routes.mjs`（保留同名 `.ps1` 兼容），Windows / macOS / Linux 行为一致；未检测到 DSH 桌面端时，会在 `${PLUGIN_DATA}/dsh-home` 按需初始化独立凭据目录，PAT / API Key 及其 `.env` 均写入此处，不再因缺少 `~/.dsh` 而失败。检测到桌面端时无缝复用其配置、登录态与账号池。
 - **异步派单，突破 3 分钟超时**：`deepseek_code` 与 `deepseek_parallel` 支持 `async: true`，立即返回 `jobId`；随后用 `multimodel_jobs` 的 `wait`（默认 120s、最长 150s，可多次分段等待）/ `status` / `result` / `cancel` 跟踪或中止，彻底绕开宿主单次 MCP 调用 180s 的超时限制，长任务可稳定跑满 worker 默认的 10 分钟预算。
 - **402 / 429 自动容错切路**：worker 首轮 `toolCalls === 0` 时遇积分不足（402）、限流（429）或 502/503，按 `fallback` 顺序或 `autoFallback: true`（默认开启）自动切换等价模型的其它通道重试；一旦已产生工具调用或文件改动即停止切路。自动切路只在非官方、`autoEligible` 的通道之间进行，绝不会把官方付费通道当作隐式兜底。
 - **第三方 API 接入与自动扫描**：支持 OpenAI Chat（`openai-completions`）、OpenAI Responses（`openai-responses`）、Anthropic Messages（`anthropic-messages`）与 Google Gemini（`google-generative-ai`）四种协议；填入 Base URL 与 Key 后自动扫描 `/models` 候选模型，可逐模型启用/停用并调节上下文窗口与思考强度。服务端强校验：**只有用户已启用的模型才能被派单**。
 - **多通道账号与额度能力**：支持 WorkBuddy 浏览器 OAuth 登录、千问办公 QwenWork Device Flow / PAT 多账号池、Trae 本机客户端同步与去重、豆包桌面会话，并提供每日自动签到与额度不足自动切号。
 - **三角色编排预设（规划 / 执行 / 审核复核）**：通过对话工具 `multimodel_orchestration` 或侧边栏预设卡片，为规划（planner）、编码执行（executor）、审核复核（reviewer）三个阶段绑定默认模型，内置「自主架构（auto）」「旗舰均衡」「极速省积分」「全栈前端」「零积分免费」五套预设，也可完全交给主模型动态编排。预设仅作为默认绑定，`deepseek_code` / `deepseek_parallel` 不会隐式套用，需由主模型显式传入 `route` / `model`。
-- **5-Tab 可视化面板（`multimodel_panel`）**：
+- **模块化 5-Tab 可视化面板（`multimodel_panel`）**：面板已拆分为 `resources/panel/` 模块目录（`shell.html` + `styles.css` + `js/01..08-*.js`），由 `src/ui/panel-loader.mjs` 按显式注册顺序装配为一个自包含 HTML 文档；包含以下视图：
   - **派单**：通道与模型胶囊、三角色预设、上下文窗口与思考强度覆盖，支持在对话中派单或在面板内直接执行。
   - **实时任务**：运行中任务的进度、耗时与状态追踪，一键中止（回收整个进程树）。
   - **额度与消耗**：WorkBuddy、千问办公（cn/intl）、Trae、豆包与官方余额的实时汇总及消耗增量统计。
@@ -29,11 +32,11 @@
 ## 架构概览
 
 ```text
-Antigravity (主模型：规划 / 审计 / 验收)  <--->  MCP Apps 侧边栏面板 (resources/panel.html)
+Antigravity (主模型：规划 / 审计 / 验收)  <--->  MCP Apps 侧边栏面板 (resources/panel/ 模块化装配)
                      │
                      │ JSON-RPC (stdio / postMessage)
                      ▼
-             MCP Server (server.mjs)
+             MCP Server (server.mjs，仅保留调度与编排；核心子系统已抽离至 src/)
    ├─ 派单与编排   deepseek_code · deepseek_parallel · multimodel_orchestration
    ├─ 任务与额度   multimodel_jobs · deepseek_quota · deepseek_accounts
    └─ 路由与面板   deepseek_models · deepseek_sync_routes · deepseek_manage_models
@@ -55,6 +58,8 @@ Antigravity (主模型：规划 / 审计 / 验收)  <--->  MCP Apps 侧边栏面
 ```
 
 路由同步由 `scripts/sync-routes.mjs` 负责：有桌面端时从 `cordis.patch.yml` 拷贝连接器配置并重写为绝对 `file:///` 路径；无桌面端时直接在插件自带 `node_modules` 中定位连接器包，生成或修正 `routes/<route>.yml`，并保留 `- insert:` 结构与文件头尾。
+
+`server.mjs` 保留调度与编排，核心子系统已抽离为独立模块：看门狗与宿主验证器（`src/worker/watchdog.mjs`、`src/worker/verifier.mjs`）、流水线与任务持久化（`src/jobs/pipeline-runner.mjs`、`src/jobs/job-store.mjs`）、配额与模型管理（`src/quota/`、`src/routes/model-manager.mjs`）、账号与连接器认证（`src/accounts/connector-auth.mjs`）、第三方 API 扫描（`src/custom-api/scanner.mjs`）、并发作用域守卫（`src/parallel/scope-guard.mjs`）与 MCP Schema（`src/mcp/tools-schema.mjs`）。面板由 `resources/panel/` 模块化目录承载，`src/ui/panel-loader.mjs` 按显式注册边界装配为完整 HTML。
 
 ## 快速安装
 
@@ -108,6 +113,11 @@ npm run test:custom-api   # 四种第三方协议扫描、逐模型启用校验�
 npm run test:parallel     # 并行子代理路径守卫：跨子代理写路径冲突检测、越界写拦截与临时 worktree 清理
 npm run test:quota        # 额度服务：数值提取、消耗增量计算与额度采样器
 npm run test:accounts     # 账号登录：WorkBuddy OAuth、Trae 本机同步去重、QwenWork Device Flow 多账号池与每日签到
+npm run test:watchdog     # Worker 看门狗：静默空转熔断、软截止/活跃宽限、SIGINT 收尾、工具调用预算
+npm run test:verifier     # 宿主侧自检闭环：verifyCmd/autoFixRounds、失败回灌返工、沙箱 EPERM 如实上报
+npm run test:pipeline     # 多阶段流水线：1–12 阶段串联、模板占位符传递、async 后台汇报
+npm run test:panel        # 面板装配：resources/panel/ 模块化加载与 INLINE 占位符替换
+npm run test:v19          # v1.9 MCP 端到端接线：pipeline / watchdog / verifier / panel-loader 全链路
 ```
 
 测试默认使用本地 mock 与临时目录，不消耗真实模型额度；连接器检查会访问 npm registry 获取最新版本号。

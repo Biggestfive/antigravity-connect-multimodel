@@ -118,6 +118,120 @@ export function listPanelModules({ panelDir, baseDir } = {}) {
   }
 }
 
+// Panels define modules with:
+//   PanelModules.define('name', ['dep-a', 'dep-b'], function (ctx) { ... })
+// The registry file itself only documents this shape in a comment, so it is skipped.
+const PANEL_DEFINE_RE = /PanelModules\.define\s*\(\s*(['"])(.*?)\1\s*,\s*\[([^\]]*)\]/
+const PANEL_REGISTRY_FILE = '00-module-registry.js'
+
+function stripLineComments(text) {
+  // Drop whole-line `//` comments (the registry's example define lives in one) while
+  // leaving `http://` style substrings inside code untouched.
+  return text.replace(/^\s*\/\/.*$/gm, '')
+}
+
+/**
+ * Statically inspect the `PanelModules.define(...)` calls across the panel JS modules.
+ *
+ * Reports the modules that actually define something, dependencies that point at names
+ * which are never defined, and dependency cycles. Pure/static: no module code is
+ * evaluated, no `new Function`, no side effects.
+ *
+ * @param {{ panelDir?: string, baseDir?: string }} [options]
+ * @returns {{
+ *   modules: Array<{ file: string, name: string, deps: string[], lines: number }>,
+ *   missingDeps: string[],
+ *   cycles: string[][],
+ *   ok: boolean
+ * }}
+ */
+export function inspectPanelModules({ panelDir, baseDir } = {}) {
+  const { panelDir: dir } = resolveOptions({ panelDir, baseDir })
+  const jsDir = path.join(dir, JS_DIR)
+
+  const modules = []
+  for (const file of listJsFiles(dir)) {
+    if (file === PANEL_REGISTRY_FILE) continue
+    const text = readText(path.join(jsDir, file))
+    const match = PANEL_DEFINE_RE.exec(stripLineComments(text))
+    if (!match) continue
+    const deps = match[3]
+      .split(',')
+      .map((dep) => dep.trim().replace(/^['"]|['"]$/g, '').trim())
+      .filter(Boolean)
+    modules.push({ file, name: match[2], deps, lines: countLines(text) })
+  }
+
+  const defined = new Set(modules.map((m) => m.name))
+
+  const missingDeps = []
+  const seenMissing = new Set()
+  for (const m of modules) {
+    for (const dep of m.deps) {
+      if (defined.has(dep)) continue
+      const key = m.name + ' -> ' + dep
+      if (!seenMissing.has(key)) {
+        seenMissing.add(key)
+        missingDeps.push(key)
+      }
+    }
+  }
+
+  // Cycle detection over the subgraph of defined names (missing deps are reported
+  // separately). Back-edges to a node currently on the DFS stack form a cycle.
+  const graph = new Map(
+    modules.map((m) => [m.name, m.deps.filter((dep) => defined.has(dep))])
+  )
+  const visited = new Set()
+  const onStack = new Set()
+  const stack = []
+  const cycles = []
+  const seenCycles = new Set()
+
+  const normaliseCycle = (cycle) => {
+    // Drop the repeated closing node, then rotate so the lexicographically smallest
+    // name comes first. This makes rotations of the same cycle compare equal.
+    const nodes = cycle.slice(0, -1)
+    if (!nodes.length) return ''
+    let min = 0
+    for (let i = 1; i < nodes.length; i++) {
+      if (nodes[i] < nodes[min]) min = i
+    }
+    return nodes.slice(min).concat(nodes.slice(0, min)).join('\u0000')
+  }
+
+  const visit = (name) => {
+    visited.add(name)
+    onStack.add(name)
+    stack.push(name)
+    for (const dep of graph.get(name) || []) {
+      if (onStack.has(dep)) {
+        const cycle = stack.slice(stack.indexOf(dep)).concat(dep)
+        const key = normaliseCycle(cycle)
+        if (key && !seenCycles.has(key)) {
+          seenCycles.add(key)
+          cycles.push(cycle)
+        }
+      } else if (!visited.has(dep)) {
+        visit(dep)
+      }
+    }
+    stack.pop()
+    onStack.delete(name)
+  }
+
+  for (const m of modules) {
+    if (!visited.has(m.name)) visit(m.name)
+  }
+
+  return {
+    modules,
+    missingDeps,
+    cycles,
+    ok: missingDeps.length === 0 && cycles.length === 0 && modules.length > 0,
+  }
+}
+
 function assembleFromModules({ panelDir }) {
   const shellPath = path.join(panelDir, SHELL_FILE)
   const stylesPath = path.join(panelDir, STYLES_FILE)

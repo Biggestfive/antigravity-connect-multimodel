@@ -28,6 +28,7 @@ import {
   fetchWorkbuddyAccountCredits,
   normalizeQwenworkSiteId,
   normalizeWorkbuddyRegion,
+  workbuddyVaultAccountId,
   qwenworkAccountIdOf,
   qwenworkAccountKey,
   qwenworkPoolAccountRow,

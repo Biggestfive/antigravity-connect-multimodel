@@ -3,6 +3,42 @@
 本文件记录 **Antigravity Connect MultiModel** 的重要变更。
 版本遵循 [语义化版本](https://semver.org/lang/zh-CN/)，章节格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [1.9.0] - 2026-12-16
+
+本版本的主线是**让长任务真正跑得稳、跑得完、跑得可验收**：为 Worker 装上静默空转检测与收尾熔断，把测试/自检闭环搬到宿主进程以绕开 worker 沙箱，新增可串联 1–12 阶段的后台多阶段流水线，并完成面板与服务端核心子系统的模块化拆分；同时增强安装器对 peer 依赖冲突与自定义 DSH 路径的兜底，CI 接入全量离线测试套件。
+
+### 新增 Added
+
+- **Worker 看门狗与熔断（`src/worker/watchdog.mjs`）**
+  - **静默空转快速熔断**：新增 `stallTimeoutMs`，worker 在窗口内没有任何 stdout / stderr / status-file 进度即判定为静默空转；自动归类为 `stall_timeout` 并归入通道冷却（`markFailure`），触发同 1.7.0 的 `autoFallback` 切路机制，不再把任务挂死到超时。
+  - **软截止与活跃宽限**：新增 `softDeadlineMs` / `graceExtensionMs`，到达软截止时若 worker 仍处于活跃状态则按宽限窗口延长，兼顾"长时间但确实在干活"的任务与"卡死空转"的任务。
+  - **单任务工具调用预算上限**：新增 `maxToolCalls`，在任务级限制 worker 的工具调用次数，超出预算即熔断并记录 `budgetExceeded`，防止失控循环消耗额度。
+  - **SIGINT 优雅收尾与改动恢复**：触发 kill 时先 `child.kill('SIGINT')` 给 worker 3 秒（`WATCHDOG_KILL_GRACE_MS`）窗口输出改动恢复报告，宽限Timeout 后再 `killProcessTree` 回收进程树；报告记录 `killReason` / `killClass` / `stallDetected` / `budgetExceeded` 供审计。
+- **宿主侧自检闭环 / Host Verifier（`src/worker/verifier.mjs`）**
+  - 新增 `verifyCmd` / `verifyTimeoutMs` / `autoFixRounds`（0–3）参数，在**宿主进程**而非 worker 沙箱内运行 `npm test` / 自定义验证命令，规避 worker 沙箱的 `spawn EPERM` 限制。
+  - 支持自动返工修复：验证失败时把失败输出回灌给执行阶段，`autoFixRounds` 控制最多 3 轮自动修复-复验循环；验证明细（命令、退出码、`stderrTail`、`passed` / `failed`）写入最终报告。
+- **后台多阶段流水线工具 `multimodel_pipeline`（`src/jobs/pipeline-runner.mjs`）**
+  - 支持 **1–12 个阶段**串联，阶段 `kind` 为 `single` / `parallel` / `verify`，分别委托宿主侧单兵、并发子代理与验证器实现；`stopOnFailure` 控制失败后是否继续执行。
+  - **模板占位符传递**：后续阶段可通过 `{{prev.final}}` / `{{prev.changed}}` / `{{stages.<id>.*}}` 引用前序阶段结果，让"编码 → 审查 → 修复 → 复验"链自动衔接。
+  - 支持 `async: true` 后台运行，立即返回 `jobId` 并注册为 `kind: 'pipeline'` 的实时任务，用 `multimodel_jobs` 的 `wait` / `status` / `result` / `cancel` 跟踪；同步调用则返回完整流水线汇总报告。非法 spec（如空 `stages`、缺少 `verifyCmd`）被明确拒绝而非静默通过。
+- **架构模块化拆分**
+  - **面板模块化目录 `resources/panel/`**：由 `shell.html` + `styles.css` + `js/01..08-*.js` 组成，新增 `src/ui/panel-loader.mjs` 按显式顺序装配为完整的自包含 HTML 文档，模块注册边界清晰，便于单独增改面板功能。
+  - **`server.mjs` 核心子系统抽离**：新增配额服务 `src/quota/quota-service.mjs` 与 providers（`providers.mjs`）、模型管理 `src/routes/model-manager.mjs`、账号/连接器认证 `src/accounts/connector-auth.mjs`、第三方 API 扫描 `src/custom-api/scanner.mjs`、并发作用域守卫 `src/parallel/scope-guard.mjs`、job store `src/jobs/job-store.mjs` 与 MCP schema `src/mcp/tools-schema.mjs`；连接器更新与自定义 API 相关逻辑均下沉到独立模块，`server.mjs` 只保留调度与编排。
+
+### 变更 Changed
+
+- **安装器与 CI 增强**
+  - `scripts/install.mjs` 在 `[3/4]` 步 `npm install --no-audit --no-fund` 失败（如上游连接器的 `ERESOLVE` peer 冲突）时，自动以 `--force` 重试一次以保留 peer 依赖的完整安装（**不使用** `--legacy-peer-deps`，避免跳过 `@deepseek-ai/dsh-app-boot` 必需的 peer 依赖），报告记录 `usedForceFallback: true` 并输出提示日志。
+  - 未显式传 `--dsh-root` / `--desktop-home` 时，若目标目录已有 `mcp_config.json` 且 `env.NEON_DSH_ROOT` / `env.NEON_DSH_DESKTOP_HOME` 指向真实存在的目录，则优先沿用已有配置，避免覆盖开发者的自定义 DSH 路径；`--dry-run` 与 `--json` 输出保持兼容。
+  - GitHub Actions CI（`.github/workflows/ci.yml`）在原有离线套件基础上接入全量测试：`test:watchdog`、`test:verifier`、`test:pipeline`、`test:panel`、`test:v19`，双平台矩阵全部覆盖。
+- 新增离线测试脚本与 npm 命令：`test:watchdog`（看门狗与熔断）、`test:verifier`（宿主验证与自动返工）、`test:pipeline`（流水线阶段与占位符）、`test:panel`（面板装配与模块加载）、`test:v19`（MCP 端到端接线），全部走本地 fixture / 假连接器 / stub，不消耗真实模型额度。
+
+### 修复 Fixed
+
+- Worker 静默空转不再无限挂起：`stallTimeoutMs` 触发后自动归入通道冷却并切路，`maxToolCalls` 超出预算即熔断并上报。
+- 宿主自检不再受 worker 沙箱 `spawn EPERM` 影响，验证命令在宿主进程执行并如实记录失败，不再"假装通过"。
+- 安装器在存在自定义 `NEON_DSH_ROOT` / `NEON_DSH_DESKTOP_HOME` 的机器上重复安装不再覆盖开发者配置；`ERESOLVE` peer 冲突可通过 `--force` 自动兜底且保留 peer 依赖。
+
 ## [1.8.0] - 2026-12-16
 
 本版本的主线是三件事：**账号侧的多账号池化与自动化**（登录、池化、切号、签到全链路免桌面端）、**并发子代理的物理隔离与额度/路由健康度模块化**，以及**面板与信息架构的收敛**（5 Tab → 3 视图）；同时补上了跨平台 GitHub Actions CI 与三套离线回归测试。

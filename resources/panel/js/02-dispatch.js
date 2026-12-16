@@ -1,3 +1,24 @@
+// Module: dispatch — route/model selection, prompt building, dispatch run, live jobs,
+// history, quota pools and usage table rendering.
+PanelModules.define('dispatch', ['state-bridge'], function (ctx) {
+  'use strict';
+  var sb = ctx['state-bridge'];
+  var $ = sb.$;
+  var state = sb.state;
+  var services = sb.services;
+  var rpcRequest = sb.rpcRequest;
+  var callServerTool = sb.callServerTool;
+  var esc = sb.esc;
+  var fmt = sb.fmt;
+  var fmtTok = sb.fmtTok;
+  var fmtDur = sb.fmtDur;
+  var fmtClock = sb.fmtClock;
+  var showToast = sb.showToast;
+  var setStatus = sb.setStatus;
+  var overrideKey = sb.overrideKey;
+  var scheduleSavePrefs = sb.scheduleSavePrefs;
+  var loadSavedState = sb.loadSavedState;
+
   // ---------- Tab 1: Dispatch ----------
   function routeById(id) {
     return state.routes.find(function (r) { return r.route === id; }) || null;
@@ -204,8 +225,8 @@
     if ($('dryRun').checked) lines.push('- dryRun: true');
     lines.push('- 超时：' + timeout + ' 分钟');
     lines.push('', '完成后请亲自 git diff 审计并运行测试验收。');
-    if (shouldAttachOrchestration()) {
-      var orchLines = orchestrationPromptLines();
+    if (services.call('shouldAttachOrchestration')) {
+      var orchLines = services.call('orchestrationPromptLines');
       if (orchLines.length) { lines.push(''); lines.push(orchLines.join('\n')); }
     }
     return lines.join('\n');
@@ -221,15 +242,15 @@
         '<span><b>模型</b> ' + esc($('model').value || '—') + '</span>' +
         '<span><b>上下文</b> ' + esc(state.selectedCtx ? fmtTok(state.selectedCtx) : '默认') + '</span>' +
         '<span><b>思考</b> ' + esc(state.selectedEffort || '默认') + '</span>' +
-        '<span><b>编排</b> ' + esc(orchModeLabel(orchMode())) + '</span>';
+        '<span><b>编排</b> ' + esc(services.call('orchModeLabel', services.call('orchMode'))) + '</span>';
     }
   }
 
   async function sendToConversation() {
     if (!state.hostCapabilities.message) { showToast('当前全局视图不支持发送到对话', 'warn'); return; }
     var text = buildPrompt();
-    if (shouldAttachOrchestration()) {
-      var orchLines = orchestrationPromptLines();
+    if (services.call('shouldAttachOrchestration')) {
+      var orchLines = services.call('orchestrationPromptLines');
       var block = orchLines.join('\n');
       if (block && text.indexOf(block) < 0) text = text.replace(/\s+$/, '') + '\n\n' + block;
     }
@@ -430,7 +451,7 @@
           }
           $('moreOpts').open = true;
           updatePreview();
-          switchTab('dispatch');
+          services.call('switchTab', 'dispatch');
           showToast('已填入返工会话 ' + String(h.sessionId).slice(0, 14), 'ok');
         });
       }
@@ -756,3 +777,33 @@
     }
   }
 
+  // Cross-view refresh callbacks consumed by state-bridge (late bound to avoid a cycle).
+  services.register('renderHistory', renderHistory)
+    .register('renderUsageTable', renderUsageTable)
+    .register('renderQuotaViz', renderQuotaViz);
+
+  return {
+    routeById: routeById,
+    enabledModels: enabledModels,
+    modelById: modelById,
+    renderRoutePills: renderRoutePills,
+    renderModels: renderModels,
+    renderModelChips: renderModelChips,
+    renderContextAndEffort: renderContextAndEffort,
+    buildPrompt: buildPrompt,
+    updatePreview: updatePreview,
+    sendToConversation: sendToConversation,
+    sendMessage: sendMessage,
+    runHere: runHere,
+    renderActiveJobs: renderActiveJobs,
+    refreshJobs: refreshJobs,
+    scheduleNextJobPoll: scheduleNextJobPoll,
+    cancelJob: cancelJob,
+    renderHistory: renderHistory,
+    renderQuota: renderQuota,
+    renderQuotaViz: renderQuotaViz,
+    renderVizUsage: renderVizUsage,
+    renderUsageTable: renderUsageTable,
+    refreshQuota: refreshQuota,
+  };
+});

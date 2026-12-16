@@ -1,3 +1,44 @@
+// Module: accounts — account status, check-in, model-manager route pills and the
+// custom-provider account view. Cross-view callbacks that would close a dependency
+// cycle are exposed through the late-bound `services` registry.
+PanelModules.define('accounts', ['state-bridge', 'dispatch', 'manage-tools', 'model-settings', 'custom-api'], function (ctx) {
+  'use strict';
+  var sb = ctx['state-bridge'];
+  var $ = sb.$;
+  var state = sb.state;
+  var services = sb.services;
+  var callServerTool = sb.callServerTool;
+  var rpcRequest = sb.rpcRequest;
+  var esc = sb.esc;
+  var fmt = sb.fmt;
+  var showToast = sb.showToast;
+  var dispatch = ctx['dispatch'];
+  var routeById = dispatch.routeById;
+  var enabledModels = dispatch.enabledModels;
+  var refreshQuota = dispatch.refreshQuota;
+  var tools = ctx['manage-tools'];
+  var normalizeManageResult = tools.normalizeManageResult;
+  var clearLoginOAuthPolling = tools.clearLoginOAuthPolling;
+  var clearQwenworkOAuthPolling = tools.clearQwenworkOAuthPolling;
+  var copyTextWithFallback = tools.copyTextWithFallback;
+  var openExternalLink = tools.openExternalLink;
+  var qwenworkOAuthWaitingHtml = tools.qwenworkOAuthWaitingHtml;
+  var showLoginGuide = tools.showLoginGuide;
+  var submitQwenworkPat = tools.submitQwenworkPat;
+  var submitApiKey = tools.submitApiKey;
+  var submitConnectorCredential = tools.submitConnectorCredential;
+  var openConnectorBrowser = tools.openConnectorBrowser;
+  var ms = ctx['model-settings'];
+  var setMgrUnavailable = ms.setMgrUnavailable;
+  var renderMgrList = ms.renderMgrList;
+  var loadManagedModels = ms.loadManagedModels;
+  var customApi = ctx['custom-api'];
+  var loadCustomProviders = customApi.loadCustomProviders;
+  var ensureCustomProvider = customApi.ensureCustomProvider;
+  var apiFormatById = customApi.apiFormatById;
+  var openCustomForm = customApi.openCustomForm;
+  var deleteCustomProvider = customApi.deleteCustomProvider;
+
   // ---------- Tab 4: Models & Accounts ----------
   function ensureManageLoaded() {
     if (!state.routes.length) {
@@ -38,63 +79,8 @@
     });
   }
 
-  // deepseek_accounts 在部分宿主未放行；自动回退到 App-only 的 neon_dsh_state。
-  async function callAccountsTool(dsAction, appAction, payload) {
-    var fallbackActions = {
-      list: 'accountsList',
-      add_apikey: 'accountsAddApiKey',
-      qwenwork_pat: 'accountsQwenworkPat',
-      qwenwork_switch: 'qwenworkSwitchAccount',
-      launch_login: 'accountsLaunchLogin',
-      save_credential: 'accountsSaveCredential',
-      oauth_start: 'accountsOAuthStart',
-      oauth_poll: 'accountsOAuthPoll',
-      sync_desktop: 'accountsSyncDesktop',
-      open_browser: 'accountsOpenBrowser',
-      checkin_status: 'checkinStatus',
-      checkin_run: 'checkinRun',
-    };
-    var p;
-    if (dsAction && typeof dsAction === 'object') {
-      // 兼容旧的 callAccountsTool({ action: ... }) 调用；新交互使用三参数形式。
-      p = dsAction;
-      appAction = appAction || fallbackActions[p.action];
-    } else if (typeof dsAction === 'string') {
-      // 三参数形式：字符串动作必须写进 p.action，否则宿主按默认的 list 处理，
-      // oauth_start 拿不到 loginId / verificationUri，open_browser 根本不会执行。
-      p = Object.assign({ action: dsAction }, payload || {});
-      // payload 里若自带 action，仍以 dsAction 为准（不改动传入的 payload 对象）。
-      p.action = dsAction;
-    } else {
-      p = payload || {};
-    }
-    var fallbackAction = appAction || fallbackActions[p.action];
-    if (!fallbackAction) throw new Error('不支持的账号操作：' + p.action);
-    var timeoutMs = p.action === 'qwenwork_pat' || p.action === 'save_credential' || p.action === 'oauth_start' || p.action === 'sync_desktop' ? 25000 : 15000;
-    var primaryErr = null;
-    try {
-      var sc = await callServerTool('deepseek_accounts', p, timeoutMs);
-      var res = normalizeManageResult(sc);
-      if (res.ok) return res;
-      primaryErr = new Error(res.error || '账号操作失败');
-    } catch (err) {
-      primaryErr = new Error((err && err.message) || String(err));
-    }
-    try {
-      var args2 = { action: fallbackAction };
-      Object.keys(p).forEach(function (key) {
-        if (key !== 'action') args2[key] = p[key];
-      });
-      var sc2 = await callServerTool('neon_dsh_state', args2, timeoutMs);
-      var res2 = normalizeManageResult(sc2);
-      if (res2.ok) return res2;
-      throw new Error(res2.error || '账号操作失败');
-    } catch (err2) {
-      var msg1 = primaryErr.message;
-      var msg2 = (err2 && err2.message) || String(err2);
-      throw new Error(msg2 && msg2 !== msg1 ? (msg2 + '（deepseek_accounts: ' + msg1 + '）') : (msg1 || msg2));
-    }
-  }
+  // deepseek_accounts 的工具调用与回退逻辑由 manage-tools 统一提供。
+  var callAccountsTool = tools.callAccountsTool;
 
   async function loadAccounts() {
     try {
@@ -524,4 +510,26 @@
       openConnectorBrowser('qwenwork', openQwenworkBtn, siteId === 'intl' ? 'intl' : 'cn');
     });
   }
+
+  // Cross-view refresh callbacks consumed by state-bridge / manage-tools / dispatch / custom-api.
+  services.register('ensureManageLoaded', ensureManageLoaded)
+    .register('renderMgrRoutePills', renderMgrRoutePills)
+    .register('updateCheckinControls', updateCheckinControls)
+    .register('loadAccounts', loadAccounts)
+    .register('renderAccountSection', renderAccountSection);
+
+  return {
+    ensureManageLoaded: ensureManageLoaded,
+    renderMgrRoutePills: renderMgrRoutePills,
+    loadAccounts: loadAccounts,
+    checkinRouteEntry: checkinRouteEntry,
+    checkinBadge: checkinBadge,
+    updateCheckinControls: updateCheckinControls,
+    loadCheckinStatus: loadCheckinStatus,
+    saveAutoCheckinEnabled: saveAutoCheckinEnabled,
+    checkinSummary: checkinSummary,
+    runAllCheckins: runAllCheckins,
+    renderAccountSection: renderAccountSection,
+  };
+});
 

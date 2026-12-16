@@ -10,8 +10,13 @@
 //         LICENSE) into the target plugin directory, skipping .backups and
 //         node_modules at every depth;
 //   [2/4] write mcp_config.json (NEON_DSH_ROUTES / NEON_DSH_DATA_DIR, plus
-//         NEON_DSH_DESKTOP_HOME / NEON_DSH_ROOT only when those paths exist);
+//         NEON_DSH_DESKTOP_HOME / NEON_DSH_ROOT only when those paths exist;
+//         when neither --dsh-root nor --desktop-home is given, existing valid
+//         values from an already-present mcp_config.json are reused);
 //   [3/4] run `npm install --no-audit --no-fund` inside the target directory;
+//         on failure (e.g. an ERESOLVE peer conflict) retry once with --force,
+//         never --legacy-peer-deps (the latter skips @deepseek-ai/dsh-app-boot's
+//         required peer dependencies);
 //   [4/4] unless --skip-sync: run the installed scripts/sync-routes.mjs with
 //         --routes-dir <target>/routes --discover (and --desktop-home when it exists).
 //
@@ -53,6 +58,8 @@ const USAGE = [
   `  --desktop-home <path>   DSH home -> NEON_DSH_DESKTOP_HOME`,
   `                          (default: $NEON_DSH_DESKTOP_HOME or ~/.dsh;`,
   `                           only used when the path exists)`,
+  `                          when neither flag is given, an existing mcp_config.json`,
+  `                          with a valid NEON_DSH_ROOT / NEON_DSH_DESKTOP_HOME is reused`,
   `  --skip-sync             Skip step [4/4] (connector route sync)`,
   `  --dry-run               Print the copy/config/npm/sync plan; no writes, no commands`,
   `  --json                  Emit a single JSON report on stdout (suppresses logs)`,
@@ -143,6 +150,28 @@ function isDir(p) {
   try { return fs.statSync(p).isDirectory() } catch { return false }
 }
 
+// Read NEON_DSH_ROOT / NEON_DSH_DESKTOP_HOME from an existing mcp_config.json.
+// Only values that point to a real, existing directory are considered reusable.
+function readExistingDshEnv(targetDir) {
+  const result = { root: '', desktopHome: '' }
+  try {
+    const file = path.join(targetDir, 'mcp_config.json')
+    if (!exists(file)) return result
+    const raw = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''))
+    const servers = raw && raw.mcpServers
+    const server = servers && (servers.multimodel || Object.values(servers).find((s) => s && s.env))
+    const env = server && server.env
+    if (!env || typeof env !== 'object') return result
+    const root = typeof env.NEON_DSH_ROOT === 'string' ? env.NEON_DSH_ROOT.trim() : ''
+    const desktopHome = typeof env.NEON_DSH_DESKTOP_HOME === 'string' ? env.NEON_DSH_DESKTOP_HOME.trim() : ''
+    if (root && isDir(expandHome(root))) result.root = root
+    if (desktopHome && isDir(expandHome(desktopHome))) result.desktopHome = desktopHome
+  } catch {
+    // A malformed/legacy config is simply ignored and rewritten from scratch.
+  }
+  return result
+}
+
 // ---------------------------------------------------------------------------
 // State / reporting plumbing
 // ---------------------------------------------------------------------------
@@ -163,10 +192,11 @@ const report = {
   targetDir: null,
   desktopHome: { path: null, exists: false, injected: false },
   dshRoot: { path: null, exists: false, injected: false },
+  reusedExistingDshEnv: { root: false, desktopHome: false },
   steps: {
     copy: { ok: false, attempted: false, dirsCreated: 0, filesCopied: 0, missing: [], skippedNames: new Set(), bytes: 0 },
     config: { ok: false, attempted: false, file: null, envKeys: [] },
-    npmInstall: { ok: false, attempted: false, skipped: false, reason: null, command: null, exitCode: null },
+    npmInstall: { ok: false, attempted: false, skipped: false, reason: null, command: null, exitCode: null, usedForceFallback: false, fallbackReason: null },
     routeSync: { ok: false, attempted: false, skipped: false, reason: null, command: null, exitCode: null },
   },
   warnings: [],
@@ -365,13 +395,15 @@ function stepNpm(targetDir) {
     return true
   }
   npmStep.attempted = true
-  const res = spawnSync('npm', ['install', '--no-audit', '--no-fund'], {
+  const baseArgs = ['install', '--no-audit', '--no-fund']
+  const runNpm = (args) => spawnSync('npm', args, {
     cwd: targetDir,
     // json mode: keep stdout pure JSON by bouncing child output to stderr (fd 2)
     stdio: jsonMode() ? ['ignore', 2, 2] : 'inherit',
     shell: process.platform === 'win32', // resolves npm.cmd on Windows
     windowsHide: true,
   })
+  let res = runNpm(baseArgs)
   if (res.error) {
     fail(`npm install could not be started (${res.error.code || res.error.message}). Is npm on PATH?`)
     npmStep.ok = false
@@ -379,9 +411,30 @@ function stepNpm(targetDir) {
   }
   npmStep.exitCode = res.status
   if (res.status !== 0) {
-    fail(`npm install failed with exit code ${res.status}`)
-    npmStep.ok = false
-    return false
+    // A peer dependency conflict (ERESOLVE) between an upstream connector and the
+    // bundled dsh packages is common. Retry once with --force so peer dependencies
+    // are still installed. Do NOT use --legacy-peer-deps here: it would silently
+    // skip the peer dependencies required by @deepseek-ai/dsh-app-boot.
+    const forceArgs = [...baseArgs, '--force']
+    const forceText = forceArgs.join(' ')
+    warn(`npm install failed with exit code ${res.status}; retrying once with --force to keep peer dependencies installed (never --legacy-peer-deps)`)
+    log(`  retry: ${forceText}`)
+    const forced = runNpm(forceArgs)
+    if (forced.error) {
+      fail(`npm install --force could not be started (${forced.error.code || forced.error.message}). Is npm on PATH?`)
+      npmStep.ok = false
+      return false
+    }
+    npmStep.exitCode = forced.status
+    npmStep.command = forceText
+    npmStep.usedForceFallback = true
+    npmStep.fallbackReason = `initial npm install exited ${res.status}`
+    if (forced.status !== 0) {
+      fail(`npm install --force also failed with exit code ${forced.status}`)
+      npmStep.ok = false
+      return false
+    }
+    log('  npm install --force succeeded; peer dependencies were kept.')
   }
   npmStep.ok = true
   return true
@@ -457,10 +510,13 @@ function printSummary() {
   log(`  target dir   : ${report.targetDir}`)
   log(`  copy         : ${stepLabel(s.copy, false)} — ${s.copy.filesCopied} file(s), ${s.copy.dirsCreated} director(ies)`)
   log(`  mcp_config   : ${stepLabel(s.config, false)} — ${s.config.envKeys.join(', ')}`)
-  log(`  npm install  : ${stepLabel(s.npmInstall, true)}`)
+  log(`  npm install  : ${stepLabel(s.npmInstall, true)}${s.npmInstall.usedForceFallback ? ' [used --force fallback]' : ''}`)
   log(`  route sync   : ${stepLabel(s.routeSync, true)}`)
   log(`  desktop-home : ${report.desktopHome.path || '(unset)'}${report.desktopHome.injected ? ' [injected]' : ''}`)
   log(`  dsh-root     : ${report.dshRoot.path || '(unset)'}${report.dshRoot.injected ? ' [injected]' : ''}`)
+  if (report.reusedExistingDshEnv.root || report.reusedExistingDshEnv.desktopHome) {
+    log(`  reused env   :${report.reusedExistingDshEnv.root ? ' NEON_DSH_ROOT' : ''}${report.reusedExistingDshEnv.desktopHome ? ' NEON_DSH_DESKTOP_HOME' : ''} (from existing mcp_config.json)`)
+  }
   if (report.warnings.length) log(`  warnings     : ${report.warnings.length} (see --json report)`)
   if (report.errors.length) report.errors.forEach((e) => log(`  ERROR: ${e}`))
   log('')
@@ -511,9 +567,27 @@ function main() {
     process.stderr.write('install.mjs: --target-dir must not be empty\n')
     process.exit(2)
   }
-  const dshRoot = opts.dshroot !== undefined ? expandHome(opts.dshroot) : (process.env.NEON_DSH_ROOT || '')
-  const desktopHome = opts.desktophome !== undefined ? expandHome(opts.desktophome)
-    : (process.env.NEON_DSH_DESKTOP_HOME || path.join(os.homedir(), '.dsh'))
+  // Reuse an existing mcp_config.json's DSH paths only when neither CLI flag was
+  // given, so a developer's custom paths survive a re-install. Explicit flags and
+  // environment variables still take precedence.
+  const existing = (opts.dshroot === undefined && opts.desktophome === undefined)
+    ? readExistingDshEnv(targetDir)
+    : { root: '', desktopHome: '' }
+  const dshRootRaw = opts.dshroot !== undefined ? opts.dshroot
+    : (existing.root || process.env.NEON_DSH_ROOT || '')
+  const desktopHomeRaw = opts.desktophome !== undefined ? opts.desktophome
+    : (existing.desktopHome || process.env.NEON_DSH_DESKTOP_HOME || path.join(os.homedir(), '.dsh'))
+  const dshRoot = dshRootRaw ? expandHome(dshRootRaw) : ''
+  const desktopHome = desktopHomeRaw ? expandHome(desktopHomeRaw) : ''
+  report.reusedExistingDshEnv = {
+    root: Boolean(existing.root) && opts.dshroot === undefined,
+    desktopHome: Boolean(existing.desktopHome) && opts.desktophome === undefined,
+  }
+  if (report.reusedExistingDshEnv.root || report.reusedExistingDshEnv.desktopHome) {
+    log('  reusing DSH paths from existing mcp_config.json:'
+      + `${report.reusedExistingDshEnv.root ? ' NEON_DSH_ROOT' : ''}`
+      + `${report.reusedExistingDshEnv.desktopHome ? ' NEON_DSH_DESKTOP_HOME' : ''}`)
+  }
 
   report.targetDir = targetDir
   report.desktopHome = { path: desktopHome || null, exists: Boolean(desktopHome) && exists(desktopHome) }

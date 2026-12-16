@@ -1,3 +1,75 @@
+// Module: manage-tools — host tool callers (with App-only fallbacks), OAuth / credential
+// login flows and the shared result normalizer.
+PanelModules.define('manage-tools', ['state-bridge', 'dispatch'], function (ctx) {
+  'use strict';
+  var sb = ctx['state-bridge'];
+  var $ = sb.$;
+  var state = sb.state;
+  var services = sb.services;
+  var rpcRequest = sb.rpcRequest;
+  var callServerTool = sb.callServerTool;
+  var esc = sb.esc;
+  var showToast = sb.showToast;
+  var refreshQuota = ctx['dispatch'].refreshQuota;
+
+  // deepseek_accounts 在部分宿主未放行；自动回退到 App-only 的 neon_dsh_state。
+  async function callAccountsTool(dsAction, appAction, payload) {
+    var fallbackActions = {
+      list: 'accountsList',
+      add_apikey: 'accountsAddApiKey',
+      qwenwork_pat: 'accountsQwenworkPat',
+      qwenwork_switch: 'qwenworkSwitchAccount',
+      launch_login: 'accountsLaunchLogin',
+      save_credential: 'accountsSaveCredential',
+      oauth_start: 'accountsOAuthStart',
+      oauth_poll: 'accountsOAuthPoll',
+      sync_desktop: 'accountsSyncDesktop',
+      open_browser: 'accountsOpenBrowser',
+      checkin_status: 'checkinStatus',
+      checkin_run: 'checkinRun',
+    };
+    var p;
+    if (dsAction && typeof dsAction === 'object') {
+      // 兼容旧的 callAccountsTool({ action: ... }) 调用；新交互使用三参数形式。
+      p = dsAction;
+      appAction = appAction || fallbackActions[p.action];
+    } else if (typeof dsAction === 'string') {
+      // 三参数形式：字符串动作必须写进 p.action，否则宿主按默认的 list 处理，
+      // oauth_start 拿不到 loginId / verificationUri，open_browser 根本不会执行。
+      p = Object.assign({ action: dsAction }, payload || {});
+      // payload 里若自带 action，仍以 dsAction 为准（不改动传入的 payload 对象）。
+      p.action = dsAction;
+    } else {
+      p = payload || {};
+    }
+    var fallbackAction = appAction || fallbackActions[p.action];
+    if (!fallbackAction) throw new Error('不支持的账号操作：' + p.action);
+    var timeoutMs = p.action === 'qwenwork_pat' || p.action === 'save_credential' || p.action === 'oauth_start' || p.action === 'sync_desktop' ? 25000 : 15000;
+    var primaryErr = null;
+    try {
+      var sc = await callServerTool('deepseek_accounts', p, timeoutMs);
+      var res = normalizeManageResult(sc);
+      if (res.ok) return res;
+      primaryErr = new Error(res.error || '账号操作失败');
+    } catch (err) {
+      primaryErr = new Error((err && err.message) || String(err));
+    }
+    try {
+      var args2 = { action: fallbackAction };
+      Object.keys(p).forEach(function (key) {
+        if (key !== 'action') args2[key] = p[key];
+      });
+      var sc2 = await callServerTool('neon_dsh_state', args2, timeoutMs);
+      var res2 = normalizeManageResult(sc2);
+      if (res2.ok) return res2;
+      throw new Error(res2.error || '账号操作失败');
+    } catch (err2) {
+      var msg1 = primaryErr.message;
+      var msg2 = (err2 && err2.message) || String(err2);
+      throw new Error(msg2 && msg2 !== msg1 ? (msg2 + '（deepseek_accounts: ' + msg1 + '）') : (msg1 || msg2));
+    }
+  }
+
   async function submitQwenworkPat() {
     var pat = ($('qwPatInput').value || '').trim();
     var siteId = $('qwSiteSel').value || 'cn';
@@ -8,8 +80,8 @@
       if (sc && sc.ok) {
         $('qwPatInput').value = '';
         showToast('千问办公 PAT 登录成功', 'ok');
-        await loadAccounts();
-        renderAccountSection();
+        await services.call('loadAccounts');
+        services.call('renderAccountSection');
         refreshQuota(true);
       } else {
         showToast('登录失败：' + ((sc && sc.error) || '未知错误'), 'err');
@@ -30,8 +102,8 @@
       if (sc && sc.ok) {
         $('apiKeyInput').value = '';
         showToast('API Key 已保存（' + (sc.masked || '') + '）', 'ok');
-        await loadAccounts();
-        renderAccountSection();
+        await services.call('loadAccounts');
+        services.call('renderAccountSection');
         refreshQuota(true);
       } else {
         showToast('保存失败：' + ((sc && sc.error) || '未知错误'), 'err');
@@ -54,8 +126,8 @@
       if (sc && sc.ok) {
         if (input && document.body.contains(input)) input.value = '';
         showToast((route === 'workbuddy' ? 'WorkBuddy' : 'Trae') + ' 凭证已保存', 'ok');
-        await loadAccounts();
-        renderAccountSection();
+        await services.call('loadAccounts');
+        services.call('renderAccountSection');
         refreshQuota(true);
       } else {
         showToast('凭证保存失败：' + ((sc && sc.error) || '未知错误'), 'err');
@@ -291,7 +363,7 @@
               showToast('WorkBuddy OAuth 登录成功' + (names.length ? '：' + names.join('、') : ''), 'ok');
               cancelBtn.hidden = true;
               startBtn.disabled = false;
-              await loadAccounts();
+              await services.call('loadAccounts');
               refreshQuota(true);
               return;
             }
@@ -351,7 +423,7 @@
         status.innerHTML = '<span style="color:var(--ok)">Trae 登录态同步成功' + (count != null ? '，导入 ' + count + ' 个账号' : '') +
           (names.length ? '：' + esc(names.join('、')) : '') + '。</span>';
         showToast('Trae 登录态同步成功' + (count != null ? '：导入 ' + count + ' 个账号' : ''), 'ok');
-        await loadAccounts();
+        await services.call('loadAccounts');
         refreshQuota(true);
       } catch (err) {
         if (runId !== state.loginGuideRun || !document.body.contains(status)) return;
@@ -487,9 +559,9 @@
       var checkDoubaoBtn = $('checkDoubaoLoginBtn');
       if (checkDoubaoBtn) checkDoubaoBtn.addEventListener('click', async function () {
         checkDoubaoBtn.disabled = true;
-        await loadAccounts();
+        await services.call('loadAccounts');
         if (runId !== state.loginGuideRun || !document.body.contains(checkDoubaoBtn)) return;
-        renderAccountSection();
+        services.call('renderAccountSection');
         var info = state.accounts && state.accounts.doubao;
         showToast(info && (info.loggedIn || info.configured) ? '豆包登录态已刷新' : '暂未检测到豆包登录态，请先在网页完成登录', info && (info.loggedIn || info.configured) ? 'ok' : 'warn');
         refreshQuota(true);
@@ -605,11 +677,29 @@
     }
   }
 
-  // ---------- 模型列表就地更新 ----------
-  function updateMgrCount() {
-    var enabledCnt = state.mgrModels.filter(function (m) { return !!state.mgrSelected[m.id]; }).length;
-    var dirtyCnt = state.mgrModels.filter(function (m) { return isMgrRowDirty(m.id); }).length;
-    $('mgrCount').textContent = '已启用 ' + enabledCnt + ' / ' + state.mgrModels.length +
-      (dirtyCnt ? (' · ' + dirtyCnt + ' 项待保存') : '');
-  }
-
+  return {
+    callAccountsTool: callAccountsTool,
+    submitQwenworkPat: submitQwenworkPat,
+    submitApiKey: submitApiKey,
+    submitConnectorCredential: submitConnectorCredential,
+    clearLoginOAuthPolling: clearLoginOAuthPolling,
+    clearQwenworkOAuthPolling: clearQwenworkOAuthPolling,
+    connectorCredentialFormHtml: connectorCredentialFormHtml,
+    bindConnectorCredentialForm: bindConnectorCredentialForm,
+    accountNamesFromResult: accountNamesFromResult,
+    openExternalLink: openExternalLink,
+    oauthVerificationLink: oauthVerificationLink,
+    copyTextWithFallback: copyTextWithFallback,
+    workbuddyOAuthWaitingHtml: workbuddyOAuthWaitingHtml,
+    qwenworkOAuthWaitingHtml: qwenworkOAuthWaitingHtml,
+    showWorkbuddyLogin: showWorkbuddyLogin,
+    showTraeLogin: showTraeLogin,
+    showConnectorBrowserLink: showConnectorBrowserLink,
+    openConnectorBrowser: openConnectorBrowser,
+    showLoginGuide: showLoginGuide,
+    normalizeManageResult: normalizeManageResult,
+    callManageModelsTool: callManageModelsTool,
+    callConnectorsTool: callConnectorsTool,
+    callSyncRoutesTool: callSyncRoutesTool,
+  };
+});
