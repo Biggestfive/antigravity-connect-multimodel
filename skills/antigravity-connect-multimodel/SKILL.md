@@ -12,8 +12,9 @@ description: 多模型决策-执行编排。主模型规划/审计/验收，通�
 
 | 工具 | 用途 | 必填 / 常用参数 |
 | :--- | :--- | :--- |
-| `deepseek_code` | 单任务派单 | `workDir`, `task`, `route`, `model`, `thinkingEffort?`, `contextWindow?`, `sessionId?`, `timeoutMs?`, `async?`, `fallback?`, `autoFallback?`, `dryRun?` |
-| `deepseek_parallel` | 跨通道多模型并发（最多 8） | `defaultWorkDir`, `maxConcurrency?`(默认 4), `async?`, `tasks: [{id, role, route, model, allowPaths, task, thinkingEffort?, contextWindow?, fallback?, autoFallback?}]` |
+| `deepseek_code` | 单任务派单 | `workDir`, `task`, `route`, `model`, `thinkingEffort?`, `contextWindow?`, `sessionId?`, `timeoutMs?`, `stallTimeoutMs?`, `maxToolCalls?`, `verifyCmd?`, `autoFixRounds?`, `async?`, `fallback?`, `autoFallback?`, `dryRun?` |
+| `deepseek_parallel` | 跨通道多模型并发（最多 8） | `defaultWorkDir`, `maxConcurrency?`(默认 4), `isolate?`(`"shared"\|"worktree"`), `async?`, `tasks: [{id, role, route, model, allowPaths, task, thinkingEffort?, contextWindow?, stallTimeoutMs?, maxToolCalls?, verifyCmd?, autoFixRounds?, fallback?, autoFallback?}]` |
+| `multimodel_pipeline` | 后台多阶段自动流水线（实现→验证→审核，最多 12 阶段） | `name?`, `defaultWorkDir?`, `stopOnFailure?`(默认 true), `async?`, `stages: [{id?, name?, kind: "single"\|"parallel"\|"verify", task?, tasks?, verifyCmd?, continueOnFailure?, ...}]`（支持 `{{prev.final}}` / `{{prev.changed}}` / `{{stages.<id>.final}}` 占位符） |
 | `multimodel_jobs` | 异步任务进度、分段等待与取结果/中止 | `action: "list"|"status"|"result"|"wait"|"cancel"`, `jobId?`, `waitMs?`(默认 120000) |
 | `multimodel_orchestration` | 读/写【规划 planner / 执行 executor / 审核 reviewer】三角色默认模型与预设 | `action: "get"|"set"|"apply_preset"|"reset_auto"`, `mode?: "auto"|"preset"|"custom"`, `presetId?`(`auto`/`flagship-balanced`/`fast-frugal`/`fullstack-ui`/`zero-cost`), `planner?`/`executor?`/`reviewer?`: `{route, model, thinkingEffort?, contextWindow?} | null` |
 | `deepseek_quota` | 查多账号实时额度 | `force?`(默认 false，15s 缓存) |
@@ -56,3 +57,4 @@ description: 多模型决策-执行编排。主模型规划/审计/验收，通�
 9. **大任务超时与拆分**：大文件/多文件重任务派单时显式传 `timeoutMs: 900000`（15 分钟），避免刚改完还没汇报就被默认 10 分钟（`600s`）掐断；同时尽量拆成“只读分析 + 局部锚点修改”，并配合支持并行工具调用的模型（如 `deepseek-v4.1-flash` / `deepseek-flash`）缩短轮次。
 10. **动态调参与物理边界**：主模型应按任务难度在派单时动态传入 `thinkingEffort`（简单改动/文档 `low`/`medium`，常规开发 `high`，复杂重构与安全审计 `max`）与 `contextWindow`（中小任务主动收紧如 `131072`/`262144` 提速省流；超出通道物理上限如 `trae` 350k 会由服务端自动钳制并告警）。模型能力选型始终由规划决策层结合本矩阵决定，不依赖黑盒自动降权。
 11. **并发物理隔离与冷却**：高风险多文件并发重构可在 `deepseek_parallel` 传 `isolate: "worktree"` 开启独立 git worktree 隔离与三方合并回写；通道遇 402/429 后服务端自动冷却跳过，账号池优先消耗临期积分。
+12. **熔断、宿主自检与后台流水线**：长任务默认带 `stallTimeoutMs: 60000`（0 toolCalls 静默卡死自动切路）与活跃宽限；需要规避沙箱 `spawn EPERM` 时传 `verifyCmd` + `autoFixRounds`（0–3）由宿主进程执行测试并自动返工；多阶段串联（实现 → 验证 → 独立审核）优先用 `multimodel_pipeline`（`async: true`）后台跑完一次性汇报，减少主模型轮询成本。

@@ -1,0 +1,527 @@
+  // ---------- Tab 4: Models & Accounts ----------
+  function ensureManageLoaded() {
+    if (!state.routes.length) {
+      renderMgrRoutePills();
+      setMgrUnavailable('未检测到可用通道，请先点「同步桌面配置」', '不支持');
+      return;
+    }
+    if (!state.mgrRoute || !routeById(state.mgrRoute)) {
+      state.mgrRoute = state.selectedRoute || state.routes[0].route;
+    }
+    renderMgrRoutePills();
+    Promise.all([loadAccounts(), loadCustomProviders()]).then(renderAccountSection);
+    loadCheckinStatus();
+    loadManagedModels(state.mgrRoute);
+  }
+
+  function renderMgrRoutePills() {
+    var wrap = $('mgrRoutePills');
+    wrap.innerHTML = '';
+    if (!state.routes.length) { wrap.innerHTML = '<span class="seg-empty">无可用通道</span>'; return; }
+    if (!state.mgrRoute || !routeById(state.mgrRoute)) state.mgrRoute = state.routes[0].route;
+    state.routes.forEach(function (r) {
+      var b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'seg-item';
+      b.setAttribute('role', 'radio');
+      b.setAttribute('aria-checked', r.route === state.mgrRoute ? 'true' : 'false');
+      b.textContent = r.displayName || r.route;
+      b.addEventListener('click', function () {
+        if (r.route === state.mgrRoute && state.mgrSupported) return;
+        clearLoginOAuthPolling();
+        state.mgrRoute = r.route;
+        renderMgrRoutePills();
+        ensureCustomProvider(r.route).then(renderAccountSection);
+        loadManagedModels(r.route);
+      });
+      wrap.appendChild(b);
+    });
+  }
+
+  // deepseek_accounts 在部分宿主未放行；自动回退到 App-only 的 neon_dsh_state。
+  async function callAccountsTool(dsAction, appAction, payload) {
+    var fallbackActions = {
+      list: 'accountsList',
+      add_apikey: 'accountsAddApiKey',
+      qwenwork_pat: 'accountsQwenworkPat',
+      qwenwork_switch: 'qwenworkSwitchAccount',
+      launch_login: 'accountsLaunchLogin',
+      save_credential: 'accountsSaveCredential',
+      oauth_start: 'accountsOAuthStart',
+      oauth_poll: 'accountsOAuthPoll',
+      sync_desktop: 'accountsSyncDesktop',
+      open_browser: 'accountsOpenBrowser',
+      checkin_status: 'checkinStatus',
+      checkin_run: 'checkinRun',
+    };
+    var p;
+    if (dsAction && typeof dsAction === 'object') {
+      // 兼容旧的 callAccountsTool({ action: ... }) 调用；新交互使用三参数形式。
+      p = dsAction;
+      appAction = appAction || fallbackActions[p.action];
+    } else if (typeof dsAction === 'string') {
+      // 三参数形式：字符串动作必须写进 p.action，否则宿主按默认的 list 处理，
+      // oauth_start 拿不到 loginId / verificationUri，open_browser 根本不会执行。
+      p = Object.assign({ action: dsAction }, payload || {});
+      // payload 里若自带 action，仍以 dsAction 为准（不改动传入的 payload 对象）。
+      p.action = dsAction;
+    } else {
+      p = payload || {};
+    }
+    var fallbackAction = appAction || fallbackActions[p.action];
+    if (!fallbackAction) throw new Error('不支持的账号操作：' + p.action);
+    var timeoutMs = p.action === 'qwenwork_pat' || p.action === 'save_credential' || p.action === 'oauth_start' || p.action === 'sync_desktop' ? 25000 : 15000;
+    var primaryErr = null;
+    try {
+      var sc = await callServerTool('deepseek_accounts', p, timeoutMs);
+      var res = normalizeManageResult(sc);
+      if (res.ok) return res;
+      primaryErr = new Error(res.error || '账号操作失败');
+    } catch (err) {
+      primaryErr = new Error((err && err.message) || String(err));
+    }
+    try {
+      var args2 = { action: fallbackAction };
+      Object.keys(p).forEach(function (key) {
+        if (key !== 'action') args2[key] = p[key];
+      });
+      var sc2 = await callServerTool('neon_dsh_state', args2, timeoutMs);
+      var res2 = normalizeManageResult(sc2);
+      if (res2.ok) return res2;
+      throw new Error(res2.error || '账号操作失败');
+    } catch (err2) {
+      var msg1 = primaryErr.message;
+      var msg2 = (err2 && err2.message) || String(err2);
+      throw new Error(msg2 && msg2 !== msg1 ? (msg2 + '（deepseek_accounts: ' + msg1 + '）') : (msg1 || msg2));
+    }
+  }
+
+  async function loadAccounts() {
+    try {
+      var sc = await callAccountsTool({ action: 'list' });
+      state.accounts = sc.accounts || {};
+      state.accountsError = '';
+    } catch (e) {
+      state.accountsError = (e && e.message) || String(e);
+      showToast('账号状态读取失败：' + state.accountsError, 'err');
+    }
+  }
+
+  function checkinRouteEntry(status, route) {
+    if (!status || typeof status !== 'object') return null;
+    var root = status.statuses || status.checkins || status.daily || status.items || status;
+    if (Array.isArray(root)) {
+      for (var i = 0; i < root.length; i++) {
+        var item = root[i];
+        if (item && (item.route === route || item.provider === route || item.platform === route)) return item;
+      }
+      return null;
+    }
+    return root[route] || null;
+  }
+
+  function checkinBadge(status, route, label) {
+    var entry = checkinRouteEntry(status, route);
+    if (typeof entry === 'string') entry = { status: entry };
+    var text = '待签';
+    var dot = 'dot';
+    var cls = 'tag';
+    if (entry && entry.error) {
+      text = '失败';
+      dot = 'dot dot--err';
+      cls = 'tag tag--err';
+    } else if (entry === true || (entry && (entry.checkedIn === true || entry.checked === true || entry.success === true || entry.done === true || entry.claimed === true ||
+        ['done', 'checked', 'checked_in', 'checked-in', 'success', 'claimed', 'new', 'newly_claimed', 'already', 'already_checked', 'already_signed'].indexOf(String(entry.status || '').toLowerCase()) !== -1))) {
+      text = '已签';
+      dot = 'dot dot--ok';
+      cls = 'tag tag--ok';
+    } else if (entry && (entry.failed === true || entry.ok === false || ['failed', 'failure', 'error'].indexOf(String(entry.status || '').toLowerCase()) !== -1)) {
+      text = '失败';
+      dot = 'dot dot--err';
+      cls = 'tag tag--err';
+    }
+    return '<span class="' + cls + '"><i class="' + dot + '" aria-hidden="true"></i>' + esc(label) + ' ' + text + '</span>';
+  }
+
+  function updateCheckinControls() {
+    var toggle = $('autoCheckinEnabled');
+    if (toggle) {
+      toggle.checked = state.prefs.autoCheckinEnabled !== false;
+      toggle.disabled = state.checkinPrefSaving;
+    }
+    var runBtn = $('checkinRunBtn');
+    if (runBtn) {
+      runBtn.disabled = state.checkinRunning;
+      runBtn.textContent = state.checkinRunning ? '签到中…' : '一键全部签到';
+    }
+    var statusBox = $('checkinStatusList');
+    if (!statusBox) return;
+    if (state.checkinStatusError) {
+      statusBox.innerHTML = '<span class="status-line is-err">' + esc(state.checkinStatusError) + '</span>';
+      return;
+    }
+    statusBox.innerHTML =
+      checkinBadge(state.checkinStatus, 'workbuddy', 'WorkBuddy') +
+      checkinBadge(state.checkinStatus, 'trae', 'Trae') +
+      checkinBadge(state.checkinStatus, 'doubao', '豆包');
+  }
+
+  async function loadCheckinStatus() {
+    if (state.checkinStatusLoading) return;
+    state.checkinStatusLoading = true;
+    state.checkinStatusError = '';
+    updateCheckinControls();
+    try {
+      var sc = await callAccountsTool('checkin_status', 'checkinStatus', {});
+      state.checkinStatus = sc.status || sc.statuses || sc.checkins || sc;
+    } catch (err) {
+      state.checkinStatus = null;
+      state.checkinStatusError = '签到状态读取失败：' + ((err && err.message) || String(err));
+    } finally {
+      state.checkinStatusLoading = false;
+      updateCheckinControls();
+    }
+  }
+
+  async function saveAutoCheckinEnabled(enabled) {
+    if (state.checkinPrefSaving) return;
+    state.checkinPrefSaving = true;
+    updateCheckinControls();
+    try {
+      var sc = await callServerTool('neon_dsh_state', { action: 'savePrefs', prefs: { autoCheckinEnabled: enabled } }, 10000);
+      var res = normalizeManageResult(sc);
+      if (!res.ok) throw new Error(res.error || '保存失败');
+      state.prefs = Object.assign({}, state.prefs, { autoCheckinEnabled: enabled });
+      showToast(enabled ? '每日自动签到已开启' : '每日自动签到已关闭', 'ok');
+    } catch (err) {
+      showToast('自动签到设置保存失败：' + ((err && err.message) || String(err)), 'err');
+    } finally {
+      state.checkinPrefSaving = false;
+      updateCheckinControls();
+    }
+  }
+
+  function checkinSummary(sc) {
+    sc = sc || {};
+    var summary = (sc && (sc.summary || sc.stats)) || sc || {};
+    var results = (sc && (sc.results || sc.statuses || sc.checkins)) || null;
+    var newClaims = [summary.newClaims, summary.newlyClaimed, summary.newlyCheckedIn, summary.claimed, summary.claimedCount, sc.newClaims, sc.newlyClaimed, sc.claimed].find(function (v) { return typeof v === 'number'; });
+    var already = [summary.alreadyCheckedIn, summary.alreadyChecked, summary.already, summary.alreadyCount, sc.alreadyCheckedIn, sc.alreadyChecked, sc.already].find(function (v) { return typeof v === 'number'; });
+    if (typeof newClaims !== 'number' || typeof already !== 'number') {
+      var entries = results ? (Array.isArray(results) ? results : Object.keys(results).map(function (k) { return results[k]; })) : [];
+      entries.forEach(function (entry) {
+        if (!entry || typeof entry !== 'object') return;
+        var status = String(entry.status || '').toLowerCase();
+        if (['done', 'checked', 'checked_in', 'checked-in', 'success', 'claimed', 'new', 'newly_claimed', 'already', 'already_checked', 'already_signed'].indexOf(status) !== -1 || entry.checkedIn === true || entry.checked === true || entry.success === true) {
+          if (['claimed', 'new', 'newly_claimed'].indexOf(status) !== -1 || entry.claimed === true) newClaims = (newClaims || 0) + 1;
+          else already = (already || 0) + 1;
+        }
+      });
+    }
+    if (typeof newClaims === 'number' && typeof already === 'number') return '签到完成：新领取 ' + newClaims + ' 个，已签 ' + already + ' 个';
+    if (typeof newClaims === 'number') return '签到完成：新领取 ' + newClaims + ' 个';
+    if (typeof already === 'number') return '签到完成：已签 ' + already + ' 个';
+    return '签到完成';
+  }
+
+  async function runAllCheckins() {
+    if (state.checkinRunning) return;
+    state.checkinRunning = true;
+    updateCheckinControls();
+    try {
+      var sc = await callAccountsTool('checkin_run', 'checkinRun', {});
+      await loadCheckinStatus();
+      await loadAccounts();
+      renderAccountSection();
+      await refreshQuota(true);
+      showToast(checkinSummary(sc), 'ok');
+    } catch (err) {
+      showToast('签到失败：' + ((err && err.message) || String(err)), 'err');
+    } finally {
+      state.checkinRunning = false;
+      updateCheckinControls();
+    }
+  }
+
+  function renderAccountSection() {
+    clearLoginOAuthPolling();
+    clearQwenworkOAuthPolling();
+    var card = $('accountSection');
+    var route = state.mgrRoute;
+    var info = (state.accounts && state.accounts[route]) || null;
+    var cr = routeById(route);
+    var isCustom = !!(cr && cr.kind === 'custom-api');
+    var title = (info && info.displayName) || (cr && cr.displayName) || route || '账号';
+    var bd = '<div class="card-hd"><h2 class="card-title">账号 · ' + esc(title) + '</h2><span class="sp"></span>' +
+      '<button class="btn btn--ghost btn--xs" type="button" id="acctRefreshBtn">刷新</button></div><div class="card-bd">';
+    if (state.accountsError) {
+      bd += '<div class="callout callout--err login-guide"><span>账号状态读取失败：' + esc(state.accountsError) + '。可点「刷新」重试。</span></div>';
+    }
+
+    if (isCustom) {
+      var cpInfo = state.customProviders[route] || null;
+      if (!cpInfo && !state.customProvidersLoaded) {
+        loadCustomProviders().then(function () { if (state.mgrRoute === route) renderAccountSection(); });
+      }
+      var fmtInfo = apiFormatById(cpInfo && cpInfo.api);
+      var baseText = (cpInfo && cpInfo.baseURL) || (cr && cr.baseURL) || '—';
+      var keyText = cpInfo ? (cpInfo.apiKeyMasked || (cpInfo.hasApiKey ? '已配置' : '未配置')) : '读取中…';
+      var enabledCnt = cpInfo && typeof cpInfo.enabledCount === 'number' ? cpInfo.enabledCount : enabledModels(cr).length;
+      var totalCnt = cpInfo && typeof cpInfo.totalCount === 'number' ? cpInfo.totalCount : enabledModels(cr).length;
+      bd += '<div class="acct-status"><span class="dot ' + (cpInfo && cpInfo.hasApiKey === false ? 'dot--warn' : 'dot--ok') + '"></span><span>' +
+        '第三方 API 通道 · ' + esc(fmtInfo.label) + '</span></div>' +
+        '<dl class="cp-kv">' +
+          '<dt>协议格式</dt><dd class="mono">' + esc(fmtInfo.api) + '</dd>' +
+          '<dt>Base URL</dt><dd class="mono">' + esc(baseText) + '</dd>' +
+          '<dt>API Key</dt><dd class="mono">' + esc(keyText) + (cpInfo && cpInfo.apiKeyEnv ? ' <span class="hint">（' + esc(cpInfo.apiKeyEnv) + '）</span>' : '') + '</dd>' +
+          '<dt>模型</dt><dd>已启用 ' + enabledCnt + ' / ' + totalCnt + '</dd>' +
+        '</dl>' +
+        '<p class="hint">下方「模型目录」可直接搜索、开关模型，并调节每个模型的上下文窗口与思考强度；点「保存模型配置」立即同步到派单 Tab。</p>' +
+        '<div class="acct-actions">' +
+          '<button class="btn btn--sm" type="button" id="cpEditBtn">编辑 / 重扫模型</button>' +
+          '<button class="btn btn--danger btn--sm" type="button" id="cpDeleteBtn">删除通道</button>' +
+        '</div>';
+    } else if (!info && !state.accountsError) {
+      bd += '<div class="acct-status"><span class="dot"></span><span>正在读取账号状态…</span></div>';
+    } else if (!info) {
+      bd += '<div class="acct-status"><span class="dot dot--warn"></span><span>暂无账号状态</span></div>';
+    } else if (route === 'qwenwork') {
+      var sites = Array.isArray(info.sites) ? info.sites : [];
+      var qwAccounts = Array.isArray(info.accounts) ? info.accounts : [];
+      var qwTotalRemaining = info.totalRemaining != null ? info.totalRemaining : info.remaining;
+      bd += '<div class="acct-status"><span class="dot ' + (info.loggedIn ? 'dot--ok' : 'dot--warn') + '"></span><span>' +
+        (info.loggedIn ? ('已登录：' + esc(info.accountName || '') + ' · ' + esc(info.plan || '') + ' · 总余额 ' + fmt(qwTotalRemaining) + ' 积分' +
+          (qwAccounts.length > 1 ? (' · ' + qwAccounts.length + ' 个账号') : '')) : '未登录千问办公') + '</span></div>';
+      if (qwAccounts.length) {
+        bd += '<ul class="pool-accts">' + qwAccounts.map(function (a) {
+          var switchBtn = a.selected
+            ? '<span class="tag tag--ok">当前使用</span>'
+            : '<button class="btn btn--xs" type="button" data-qw-switch-site="' + esc(a.siteId || '') + '" data-qw-switch-id="' + esc(a.accountId || '') + '">切换</button>';
+          return '<li><span class="acct-name">[' + esc(a.siteId || '—') + '] ' + esc(a.accountName || '账号') + ' · ' + esc(a.plan || '—') +
+            '</span><span class="num">' + fmt(a.remaining) + '</span>' + switchBtn + '</li>';
+        }).join('') + '</ul>';
+      }
+      if (sites.length) {
+        bd += '<ul class="pool-accts">' + sites.map(function (s) {
+          return '<li><span class="acct-name">' + esc(s.siteId) + ' · ' + esc(s.accountName || (s.loggedIn ? '已登录' : '未登录')) + '</span><span class="num">' + (s.loggedIn ? fmt(s.remaining) : '—') + '</span></li>';
+        }).join('') + '</ul>';
+      }
+      bd += '<div class="acct-form">' +
+        '<div class="acct-actions">' +
+          '<button class="btn btn--primary btn--sm" type="button" id="qwOAuthStartBtn">浏览器一键登录（Device Flow）</button>' +
+          '<button class="btn btn--sm" type="button" id="qwOAuthCancelBtn" hidden>取消等待</button>' +
+        '</div>' +
+        '<p class="hint" id="qwOAuthStatus" aria-live="polite">选择 cn / intl 站点，然后点击按钮开始浏览器授权登录。</p>' +
+        '<div class="input-row">' +
+          '<select class="input input--sm" id="qwSiteSel" style="flex:0 0 76px"><option value="cn">cn</option><option value="intl">intl</option></select>' +
+          '<input class="input input--sm input--mono" id="qwPatInput" type="password" placeholder="粘贴千问办公 PAT 令牌…">' +
+          '<button class="btn btn--primary btn--sm" type="button" id="qwPatLoginBtn">PAT 登录</button>' +
+        '</div>' +
+        '<div class="acct-actions"><button class="btn btn--sm" type="button" id="launchLoginBtn">浏览器登录指引</button>' +
+          '<button class="btn btn--sm" type="button" id="qwOpenBrowserBtn">打开千问官网</button></div>' +
+        '<div id="loginGuideBox"></div></div>';
+    } else if (route === 'apikey') {
+      bd += '<div class="acct-status"><span class="dot ' + (info.configured ? 'dot--ok' : 'dot--warn') + '"></span><span>' +
+        (info.configured ? ('已配置：' + esc(info.masked || 'sk-****') + (info.balanceCny != null ? (' · 余额 ' + info.balanceCny + ' CNY') : '')) : '未配置 DEEPSEEK_API_KEY') + '</span></div>' +
+        '<div class="acct-form"><div class="input-row">' +
+          '<input class="input input--sm input--mono" id="apiKeyInput" type="password" placeholder="输入 sk-... API Key">' +
+          '<button class="btn btn--primary btn--sm" type="button" id="saveApiKeyBtn">保存 Key</button>' +
+        '</div><p class="hint">密钥将安全写入本地 .env，不会明文回显。</p></div>';
+    } else {
+      var logged = !!(info.loggedIn || info.configured);
+      var accs = Array.isArray(info.accounts) ? info.accounts : [];
+      bd += '<div class="acct-status"><span class="dot ' + (logged ? 'dot--ok' : 'dot--warn') + '"></span><span>' +
+        (logged ? ('已登录' + (accs.length ? ('（' + accs.length + ' 个账号）') : (info.plan ? (' · ' + esc(info.plan)) : ''))) : '未检测到有效登录态') + '</span></div>';
+      if (accs.length) {
+        bd += '<ul class="pool-accts">' + accs.map(function (a, i) {
+          var v = a.total != null ? fmt(a.total) : (a.totalBalance != null ? fmt(a.totalBalance) : '可用');
+          return '<li class="' + (a.selected ? 'is-selected' : '') + '"><span class="acct-name">' + esc(a.accountName || ('账号' + (i + 1))) + '</span><span class="num">' + v + '</span></li>';
+        }).join('') + '</ul>';
+      }
+      if (info.hint) bd += '<p class="hint">' + esc(info.hint) + '</p>';
+      if (route === 'workbuddy' || route === 'trae' || route === 'doubao') {
+        var loginLabel = route === 'workbuddy' ? '浏览器 OAuth 登录' : (route === 'trae' ? '同步本机 Trae 登录态' : '豆包网页登录');
+        bd += '<div class="acct-actions"><button class="btn btn--sm" type="button" id="launchLoginBtn">' + loginLabel + '</button></div>';
+        bd += '<div id="loginGuideBox"></div>';
+      }
+    }
+    bd += '</div>';
+    card.innerHTML = bd;
+    updateCheckinControls();
+
+    var refBtn = $('acctRefreshBtn');
+    if (refBtn) refBtn.addEventListener('click', function () {
+      Promise.all([loadAccounts(), isCustom ? loadCustomProviders(true) : null, loadCheckinStatus()]).then(function () { renderAccountSection(); showToast('账号状态已刷新', 'ok'); });
+    });
+    Array.prototype.forEach.call(card.querySelectorAll('[data-qw-switch-site]'), function (btn) {
+      btn.addEventListener('click', async function () {
+        if (btn.disabled) return;
+        var siteId = btn.getAttribute('data-qw-switch-site');
+        var accountId = btn.getAttribute('data-qw-switch-id');
+        btn.disabled = true;
+        try {
+          await callAccountsTool('qwenwork_switch', 'qwenworkSwitchAccount', { siteId: siteId, accountId: accountId });
+          showToast('千问办公账号切换成功', 'ok');
+          await loadAccounts();
+          renderAccountSection();
+          refreshQuota(true);
+        } catch (err) {
+          showToast('账号切换失败：' + ((err && err.message) || String(err)), 'err');
+        } finally {
+          if (document.body.contains(btn)) btn.disabled = false;
+        }
+      });
+    });
+    var cpEditBtn = $('cpEditBtn');
+    if (cpEditBtn) cpEditBtn.addEventListener('click', function () { openCustomForm(route); });
+    var cpDeleteBtn = $('cpDeleteBtn');
+    if (cpDeleteBtn) cpDeleteBtn.addEventListener('click', function () {
+      if (cpDeleteBtn.getAttribute('data-confirm') === '1') { deleteCustomProvider(route); return; }
+      cpDeleteBtn.setAttribute('data-confirm', '1');
+      cpDeleteBtn.textContent = '确认删除？';
+      cpDeleteBtn.classList.add('is-confirming');
+      setTimeout(function () {
+        if (!document.body.contains(cpDeleteBtn)) return;
+        cpDeleteBtn.removeAttribute('data-confirm');
+        cpDeleteBtn.textContent = '删除通道';
+        cpDeleteBtn.classList.remove('is-confirming');
+      }, 4000);
+    });
+    var qwOAuthStartBtn = $('qwOAuthStartBtn');
+    if (qwOAuthStartBtn) {
+      $('qwOAuthCancelBtn').addEventListener('click', function () {
+        clearQwenworkOAuthPolling();
+        $('qwOAuthStatus').textContent = '已取消等待，可重新开始浏览器登录。';
+        $('qwOAuthCancelBtn').hidden = true;
+        qwOAuthStartBtn.disabled = false;
+      });
+      $('qwOAuthStatus').addEventListener('click', async function (event) {
+        var link = event.target && event.target.closest ? event.target.closest('[data-oauth-url]') : null;
+        var copyBtn = event.target && event.target.closest ? event.target.closest('[data-oauth-copy]') : null;
+        var reopenBtn = event.target && event.target.closest ? event.target.closest('[data-oauth-reopen]') : null;
+        if (copyBtn) {
+          var copied = await copyTextWithFallback(copyBtn.getAttribute('data-oauth-copy'));
+          showToast(copied ? '已复制授权链接' : '复制失败，请手动选择并复制授权链接', copied ? 'ok' : 'warn');
+          return;
+        }
+        if (reopenBtn) {
+          var reopenUrl = reopenBtn.getAttribute('data-oauth-reopen');
+          try { await openExternalLink(reopenUrl); } catch (err) {}
+          try { await callAccountsTool('open_browser', 'accountsOpenBrowser', { url: reopenUrl }); } catch (err) {}
+          return;
+        }
+        if (!link) return;
+        // 保留原生 <a target="_blank"> 导航，同时异步通知宿主，避免拦截 WebView 手势。
+        rpcRequest('ui/open-link', { url: link.getAttribute('data-oauth-url') }, 2000).catch(function () {});
+      });
+      qwOAuthStartBtn.addEventListener('click', async function () {
+        var placeholder = null;
+        try { placeholder = window.open('about:blank', '_blank'); } catch (e) {}
+        if (qwOAuthStartBtn.disabled) return;
+        clearQwenworkOAuthPolling(false);
+        var currentRun = state.qwenOAuthRun;
+        var cancelBtn = $('qwOAuthCancelBtn');
+        var status = $('qwOAuthStatus');
+        qwOAuthStartBtn.disabled = true;
+        status.textContent = '正在请求 OAuth 授权…';
+        try {
+          var sc = await callAccountsTool('oauth_start', 'accountsOAuthStart', {
+            route: 'qwenwork', siteId: $('qwSiteSel').value || 'cn', openBrowser: true
+          });
+          if (currentRun !== state.qwenOAuthRun || !document.body.contains(status)) return;
+          if (!sc || sc.ok === false || sc.error) throw new Error((sc && sc.error) || 'OAuth 启动失败');
+          var loginId = sc.loginId;
+          var verificationUri = sc.verificationUri || sc.verification_uri;
+          if (!loginId || !verificationUri) throw new Error('OAuth 返回缺少 loginId 或 verificationUri');
+          var browserOpened = sc.browserOpened === true;
+          if (placeholder && !placeholder.closed) {
+            placeholder.location.href = verificationUri;
+            browserOpened = true;
+          } else if (!browserOpened) {
+            browserOpened = await openExternalLink(verificationUri);
+            if (!browserOpened) {
+              try {
+                await callAccountsTool('open_browser', 'accountsOpenBrowser', { url: verificationUri });
+              } catch (openErr) {
+                // 保留页面上的授权链接，供用户手动复制。
+              }
+            }
+          }
+          if (currentRun !== state.qwenOAuthRun || !document.body.contains(status)) return;
+          status.innerHTML = qwenworkOAuthWaitingHtml(browserOpened, verificationUri);
+          cancelBtn.hidden = false;
+          var attempts = 0;
+          var polling = false;
+          var poll = async function () {
+            if (currentRun !== state.qwenOAuthRun || polling) return;
+            if (attempts >= 150) {
+              clearQwenworkOAuthPolling();
+              status.innerHTML = '<span style="color:var(--warn)">等待授权超时（已轮询 150 次），请重新开始浏览器登录。</span>';
+              cancelBtn.hidden = true;
+              qwOAuthStartBtn.disabled = false;
+              return;
+            }
+            attempts += 1;
+            polling = true;
+            try {
+              var result = await callAccountsTool('oauth_poll', 'accountsOAuthPoll', { route: 'qwenwork', loginId: loginId });
+              if (currentRun !== state.qwenOAuthRun || !document.body.contains(status)) return;
+              if (result && result.error) throw new Error(result.error);
+              if (result && result.done === true) {
+                clearQwenworkOAuthPolling();
+                var names = accountNamesFromResult(result);
+                status.innerHTML = '<span style="color:var(--ok)">千问办公登录成功' + (names.length ? '：' + esc(names.join('、')) : '') + '。</span>';
+                showToast('千问办公登录成功' + (names.length ? '：' + names.join('、') : ''), 'ok');
+                cancelBtn.hidden = true;
+                qwOAuthStartBtn.disabled = false;
+                await loadAccounts();
+                refreshQuota(true);
+                return;
+              }
+              status.innerHTML = qwenworkOAuthWaitingHtml(browserOpened, verificationUri, attempts);
+            } catch (err) {
+              if (currentRun !== state.qwenOAuthRun || !document.body.contains(status)) return;
+              clearQwenworkOAuthPolling();
+              status.innerHTML = '<span style="color:var(--err)">千问办公登录失败：' + esc(err.message) + '</span>';
+              cancelBtn.hidden = true;
+              qwOAuthStartBtn.disabled = false;
+            } finally {
+              polling = false;
+            }
+          };
+          state.qwenOAuthPollTimer = setInterval(poll, 2000);
+          poll();
+        } catch (err) {
+          try { if (placeholder && !placeholder.closed) placeholder.close(); } catch (e) {}
+          if (currentRun !== state.qwenOAuthRun || !document.body.contains(status)) return;
+          status.innerHTML = '<span style="color:var(--err)">千问办公登录启动失败：' + esc(err.message) + '</span>';
+          cancelBtn.hidden = true;
+          qwOAuthStartBtn.disabled = false;
+        }
+      });
+    }
+    var patBtn = $('qwPatLoginBtn');
+    if (patBtn) patBtn.addEventListener('click', submitQwenworkPat);
+    var keyBtn = $('saveApiKeyBtn');
+    if (keyBtn) keyBtn.addEventListener('click', submitApiKey);
+    var cancelCredentialBtn = $('cancelCredentialBtn');
+    var credentialForm = $('connectorCredentialForm');
+    if (cancelCredentialBtn && credentialForm) {
+      cancelCredentialBtn.addEventListener('click', function () {
+        credentialForm.open = false;
+        if ($('connectorCredentialInput')) $('connectorCredentialInput').value = '';
+        $('saveCredentialBtn').focus();
+      });
+    }
+    var saveCredentialBtn = $('saveCredentialBtn');
+    if (saveCredentialBtn) saveCredentialBtn.addEventListener('click', function () { submitConnectorCredential(route); });
+    var loginBtn = $('launchLoginBtn');
+    if (loginBtn) loginBtn.addEventListener('click', function () { showLoginGuide(route); });
+    var openQwenworkBtn = $('qwOpenBrowserBtn');
+    if (openQwenworkBtn) openQwenworkBtn.addEventListener('click', function () {
+      var siteSel = $('qwSiteSel');
+      var siteId = (siteSel && siteSel.value ? siteSel.value : 'cn').toLowerCase();
+      openConnectorBrowser('qwenwork', openQwenworkBtn, siteId === 'intl' ? 'intl' : 'cn');
+    });
+  }
+

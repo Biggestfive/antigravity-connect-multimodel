@@ -22,6 +22,7 @@ import path from 'node:path'
 import crypto from 'node:crypto'
 import { spawn, execFileSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
+import { createWorkerWatchdog, classifyWatchdogKill, WATCHDOG_DEFAULTS } from '../src/worker/watchdog.mjs'
 
 const __filename = fileURLToPath(import.meta.url)
 const __dirname = path.dirname(__filename)
@@ -34,6 +35,7 @@ const BASE_DIR = path.resolve(__dirname, '..')
 const VALUE_KEYS = new Set([
   'workdir', 'task', 'taskfile', 'sessionid', 'route', 'desktophome', 'model',
   'thinkingeffort', 'overlayfile', 'statusfile', 'dshroot', 'routesdir', 'logdir', 'dshbin',
+  'timeoutms', 'softdeadlinems', 'graceextensionms', 'stalltimeoutms', 'maxtoolcalls',
 ])
 const BOOL_KEYS = new Set(['nocontract', 'dryrun', 'help', 'h'])
 
@@ -93,6 +95,11 @@ function printUsage() {
     '  --dsh-bin <file>          explicit dsh CLI entry (default $NEON_DSH_BIN)',
     '  --routes-dir <dir>        route overlays (default $NEON_DSH_ROUTES or <plugin>/routes)',
     '  --log-dir <dir>           event logs (default $NEON_DSH_DATA_DIR/logs or <plugin>/logs)',
+    '  --timeout-ms <ms>         hard deadline, default 600000 ($NEON_DSH_WORKER_TIMEOUT_MS)',
+    '  --soft-deadline-ms <ms>   soft-deadline warning lead, default 30000 (clamped to timeout/3)',
+    '  --grace-extension-ms <ms> total grace for an active run, default 60000 (15s steps)',
+    '  --stall-timeout-ms <ms>   kill a run with 0 tool calls after this, default 60000, 0=off',
+    '  --max-tool-calls <n>      tool-call budget, default 0 (unlimited)',
     '  --no-contract             do not prepend the worker contract',
     '  --dry-run                 print the resolved plan and exit 0',
     '',
@@ -118,6 +125,22 @@ function readTextFile(p) {
 function toNumberOr(value, fallback) {
   const n = Number(value)
   return Number.isFinite(n) ? n : fallback
+}
+
+// Numeric CLI value: anything unusable falls back to the default instead of
+// turning the run into NaN comparisons.
+function numArg(value, fallback) {
+  if (value === undefined || value === null || String(value).trim() === '') return fallback
+  const n = Number(value)
+  if (!Number.isFinite(n) || n < 0) return fallback
+  return Math.floor(n)
+}
+
+// Numeric env override, same fallback contract as `numArg`.
+function envNumber(name, fallback) {
+  const raw = process.env[name]
+  if (raw === undefined || raw === null || String(raw).trim() === '') return fallback
+  return numArg(raw, fallback)
 }
 
 function printJson(obj) {
@@ -303,6 +326,7 @@ const WORKER_CONTRACT = [
   '4. 完成后用中文简要汇报：改了哪些文件、各做了什么、自检结果、仍存在的问题。',
   '5. 若修改或新建 Windows PowerShell 脚本（.ps1，尤其包含中文等非 ASCII 字符），必须使用 UTF-8 with BOM 编码保存，避免 Windows PowerShell 5.1 按 GBK 误解析报语法错。',
   '6. 优先使用并行工具调用批量读取文件与独立检索，减少串行往返轮次。',
+  '7. 若沙箱内执行测试/构建命令遇到 `spawn EPERM`（管道被沙箱拦截），不要反复重试管道命令；改用 `node --check <file>` 做语法检查，并在汇报中说明该限制，完整测试由宿主侧的校验钩子执行。',
   '----------------------------------------',
   '',
 ].join('\n')
@@ -409,11 +433,21 @@ function pruneOldLogs(dir, keep = 100) {
 function writeWorkerStatus(statusPath, progress) {
   if (!statusPath) return
   try {
+    const nowMs = Date.now()
+    progress.updatedAtMs = nowMs
+    const lastActivityMs = toNumberOr(progress.lastActivityMs, 0) || nowMs
     const payload = {
       sessionId: progress.sessionId === undefined ? null : progress.sessionId,
       toolCalls: toNumberOr(progress.toolCalls, 0),
       lastEvent: String(progress.lastEvent || ''),
-      updatedAt: new Date().toISOString(),
+      // ISO form kept for the existing panel/job-store readers; the `*Ms` fields
+      // are the watchdog heartbeat (epoch ms, cheap to compare in another process).
+      updatedAt: new Date(nowMs).toISOString(),
+      updatedAtMs: nowMs,
+      lastActivityMs,
+      lastEventAtMs: toNumberOr(progress.lastEventAtMs, 0),
+      lastEventAgeMs: Math.max(0, nowMs - lastActivityMs),
+      bytes: toNumberOr(progress.bytes, 0),
     }
     // Keep the BOM: the server (Node) and the DSH panels both read this as UTF-8-with-BOM.
     const json = '\uFEFF' + JSON.stringify(payload)
@@ -427,6 +461,20 @@ function writeWorkerStatus(statusPath, progress) {
       try { fs.unlinkSync(tmp) } catch { /* ignore */ }
     }
   } catch { /* status is best effort */ }
+}
+
+// Refresh the heartbeat for one chunk / event. `lastActivityMs` moves on any
+// output at all, `lastEventAtMs` only on a parsed event, and received bytes are
+// accumulated so the status file proves the run is alive even when it is chatty.
+function touchActivity(progress, kind, bytes) {
+  const nowMs = Date.now()
+  progress.lastActivityMs = nowMs
+  progress.updatedAtMs = nowMs
+  if (kind === 'event') progress.lastEventAtMs = nowMs
+  if (typeof bytes === 'number' && Number.isFinite(bytes) && bytes > 0) {
+    progress.bytes = toNumberOr(progress.bytes, 0) + bytes
+  }
+  return nowMs
 }
 
 function updateWorkerProgress(progress, event) {
@@ -845,12 +893,106 @@ async function main() {
   const errFile = path.join(logDir, stamp + '.stderr.txt')
 
   const lines = []
-  const progress = { sessionId: null, toolCalls: 0, lastEvent: '启动 dsh worker...' }
+  const progress = {
+    sessionId: null,
+    toolCalls: 0,
+    lastEvent: '启动 dsh worker...',
+    lastActivityMs: startedMs,
+    lastEventAtMs: 0,
+    updatedAtMs: startedMs,
+    bytes: 0,
+  }
   let stderrTailBuffer = ''
   let stderrFd = null
+  let watchdog = null
+  let forceKillTimer = null
+
+  // ---------- graceful interruption ----------
+  // A hard kill throws away files the worker already wrote, so SIGINT/SIGTERM (and
+  // a watchdog kill) only stops the `dsh` child: the run still does its git diff
+  // and prints the JSON report with `interrupted: true` + `partialWorkRecovered`.
+  const control = {
+    child: null,
+    interrupted: false,
+    interruptSignal: null,
+    killReason: null,
+    killMessage: null,
+    killSource: null,
+    kill(reason, message) {
+      if (control.killReason) return
+      control.killReason = String(reason || 'killed')
+      control.killMessage = message === undefined || message === null ? null : String(message)
+      control.killSource = 'watchdog'
+      // Keep the panel-friendly `lastEvent` short; the full message is in the
+      // report (`killReason` + watchdog state).
+      const detail = control.killMessage ? control.killMessage.slice(0, 120) : ''
+      progress.lastEvent = '终止：' + control.killReason + (detail ? '（' + detail + '）' : '')
+      touchActivity(progress, 'event')
+      writeWorkerStatus(statusFile, progress)
+      terminateChild(false)
+    },
+  }
+
+  function terminateChild(force) {
+    const child = control.child
+    if (!child) return
+    const signal = force ? 'SIGKILL' : 'SIGTERM'
+    try {
+      child.kill(signal)
+    } catch {
+      try { child.kill() } catch { /* already gone */ }
+    }
+    if (!force && forceKillTimer === null) {
+      // A child that ignores SIGTERM must not hang the report forever.
+      forceKillTimer = setTimeout(() => {
+        try { child.kill('SIGKILL') } catch { /* ignore */ }
+      }, 5000)
+      if (typeof forceKillTimer.unref === 'function') forceKillTimer.unref()
+    }
+  }
+
+  function onTerminationSignal(signal) {
+    const name = String(signal || 'SIGTERM')
+    const first = !control.interrupted
+    control.interrupted = true
+    control.interruptSignal = name
+    if (!control.killReason) {
+      control.killReason = 'signal:' + name
+      control.killSource = 'signal'
+    }
+    if (first) {
+      progress.lastEvent = '收到 ' + name + '，终止 dsh 并保留已完成改动...'
+      touchActivity(progress, 'event')
+      writeWorkerStatus(statusFile, progress)
+    }
+    // Second signal: stop being polite.
+    terminateChild(!first)
+  }
+
   try {
     try { stderrFd = fs.openSync(errFile, 'w') } catch { stderrFd = null }
     writeWorkerStatus(statusFile, progress)
+
+    watchdog = createWorkerWatchdog({
+      timeoutMs: numArg(args.timeoutms, envNumber('NEON_DSH_WORKER_TIMEOUT_MS', WATCHDOG_DEFAULTS.timeoutMs)),
+      softDeadlineMs: numArg(args.softdeadlinems, envNumber('NEON_DSH_WORKER_SOFT_DEADLINE_MS', WATCHDOG_DEFAULTS.softDeadlineMs)),
+      graceExtensionMs: numArg(args.graceextensionms, envNumber('NEON_DSH_WORKER_GRACE_MS', WATCHDOG_DEFAULTS.graceExtensionMs)),
+      stallTimeoutMs: numArg(args.stalltimeoutms, envNumber('NEON_DSH_WORKER_STALL_TIMEOUT_MS', WATCHDOG_DEFAULTS.stallTimeoutMs)),
+      maxToolCalls: numArg(args.maxtoolcalls, envNumber('NEON_DSH_WORKER_MAX_TOOL_CALLS', WATCHDOG_DEFAULTS.maxToolCalls)),
+      onSoftDeadline: ({ remainingMs, active }) => {
+        const seconds = Math.max(0, Math.round(toNumberOr(remainingMs, 0) / 1000))
+        progress.lastEvent = '软截止：剩余约 ' + seconds + ' 秒'
+          + (active ? '，检测到活跃输出，允许宽限' : '，无活跃输出')
+        touchActivity(progress, 'event')
+        writeWorkerStatus(statusFile, progress)
+      },
+      onKill: (info) => {
+        control.kill(info && info.reason, info && info.message)
+      },
+    })
+    watchdog.start()
+    process.on('SIGINT', onTerminationSignal)
+    process.on('SIGTERM', onTerminationSignal)
 
     const exitCode = await runDshProcess({
       dshArgs,
@@ -859,6 +1001,8 @@ async function main() {
       lines,
       progress,
       statusFile,
+      control,
+      watchdog,
       writeStderr: (chunk) => {
         stderrTailBuffer += chunk
         if (stderrTailBuffer.length > 512 * 1024) stderrTailBuffer = stderrTailBuffer.slice(-256 * 1024)
@@ -870,6 +1014,9 @@ async function main() {
 
     if (!progress.lastEvent) progress.lastEvent = 'worker 已退出'
     writeWorkerStatus(statusFile, progress)
+
+    // Kept for the report; `stop()` (in `finally`) also returns the pre-stop state.
+    const watchdogState = watchdog ? watchdog.getState() : null
 
     if (stderrFd !== null) {
       try { fs.closeSync(stderrFd) } catch { /* ignore */ }
@@ -934,8 +1081,11 @@ async function main() {
       stderrTail = tailLines.slice(-15).join('\n')
     }
 
+    const partialWorkRecovered = changed.length > 0
+    const killClass = control.killSource === 'watchdog' ? classifyWatchdogKill(control.killReason) : ''
+
     printJson({
-      ok: exitCode === 0,
+      ok: exitCode === 0 && !control.interrupted,
       exitCode,
       durationMs: Math.round(Date.now() - startedMs),
       route,
@@ -952,9 +1102,29 @@ async function main() {
       warnings,
       eventsLog: eventsFile,
       stderrTail,
+      // ---------- watchdog / interruption diagnostics ----------
+      interrupted: control.interrupted,
+      interruptSignal: control.interruptSignal,
+      killed: control.killSource === 'watchdog',
+      killReason: control.killReason,
+      killClass: killClass || null,
+      // Work already on disk survived the interruption; the caller can keep it
+      // instead of treating the run as "nothing happened".
+      partialWorkRecovered,
+      watchdog: watchdogState,
     })
     return 0
   } finally {
+    if (watchdog) {
+      try { watchdog.stop() } catch { /* ignore */ }
+      watchdog = null
+    }
+    try { process.removeListener('SIGINT', onTerminationSignal) } catch { /* ignore */ }
+    try { process.removeListener('SIGTERM', onTerminationSignal) } catch { /* ignore */ }
+    if (forceKillTimer !== null) {
+      try { clearTimeout(forceKillTimer) } catch { /* ignore */ }
+      forceKillTimer = null
+    }
     if (stderrFd !== null) {
       try { fs.closeSync(stderrFd) } catch { /* ignore */ }
     }
@@ -973,7 +1143,9 @@ function formatStamp(date) {
 // dsh child process
 // ---------------------------------------------------------------------------
 
-function runDshProcess({ dshArgs, fullTask, workDir, lines, progress, statusFile, writeStderr }) {
+function runDshProcess({
+  dshArgs, fullTask, workDir, lines, progress, statusFile, writeStderr, control, watchdog,
+}) {
   return new Promise((resolve) => {
     let child = null
     try {
@@ -988,6 +1160,9 @@ function runDshProcess({ dshArgs, fullTask, workDir, lines, progress, statusFile
       resolve(1)
       return
     }
+    // Exposed so a SIGINT/SIGTERM handler or a watchdog kill can stop the child
+    // without giving up on the after-run diff/report.
+    if (control) control.child = child
 
     let pending = ''
     let spawnError = null
@@ -996,14 +1171,22 @@ function runDshProcess({ dshArgs, fullTask, workDir, lines, progress, statusFile
     const handleLine = (rawLine) => {
       const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine
       lines.push(line)
-      if (statusFile && line.length > 0 && line[0] === '{') {
-        let event = null
-        try { event = JSON.parse(line) } catch { event = null }
-        if (event && typeof event === 'object') {
-          updateWorkerProgress(progress, event)
-          writeWorkerStatus(statusFile, progress)
-        }
+      if (line.length === 0 || line[0] !== '{') return
+      let event = null
+      try { event = JSON.parse(line) } catch { event = null }
+      if (!event || typeof event !== 'object') return
+      updateWorkerProgress(progress, event)
+      touchActivity(progress, 'event')
+      if (watchdog) {
+        watchdog.recordActivity({
+          toolCalls: toNumberOr(progress.toolCalls, 0),
+          lastEvent: String(event.type || ''),
+        })
+        // Enforce the budget immediately instead of waiting for the next poll.
+        watchdog.check()
       }
+      // `writeWorkerStatus` is a no-op without `--status-file`.
+      writeWorkerStatus(statusFile, progress)
     }
 
     const settle = (code) => {
@@ -1024,6 +1207,8 @@ function runDshProcess({ dshArgs, fullTask, workDir, lines, progress, statusFile
     if (child.stdout) {
       child.stdout.setEncoding('utf8')
       child.stdout.on('data', (chunk) => {
+        touchActivity(progress, 'stdout', chunk.length)
+        if (watchdog) watchdog.recordActivity({ bytes: chunk.length })
         pending += chunk
         let index = pending.indexOf('\n')
         while (index >= 0) {
@@ -1036,11 +1221,16 @@ function runDshProcess({ dshArgs, fullTask, workDir, lines, progress, statusFile
     if (child.stderr) {
       child.stderr.setEncoding('utf8')
       child.stderr.on('data', (chunk) => {
+        touchActivity(progress, 'stderr', chunk.length)
+        if (watchdog) watchdog.recordActivity({ bytes: chunk.length })
         try { writeStderr(chunk) } catch { /* ignore */ }
       })
     }
     child.on('error', (err) => { spawnError = err })
-    child.on('close', (code) => settle(code))
+    child.on('close', (code) => {
+      if (control && control.child === child) control.child = null
+      settle(code)
+    })
 
     try {
       if (child.stdin) {

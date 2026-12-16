@@ -33,6 +33,11 @@
     "test:arch": "node scripts/test-arch.mjs",
     "test:parallel": "node scripts/test-parallel-guard.mjs",
     "test:quota": "node scripts/test-quota-service.mjs",
+    "test:watchdog": "node scripts/test-watchdog.mjs",
+    "test:verifier": "node scripts/test-verifier.mjs",
+    "test:pipeline": "node scripts/test-pipeline.mjs",
+    "test:panel": "node scripts/test-panel-loader.mjs",
+    "test:v19": "node scripts/test-v19.mjs",
     "install:plugin": "node scripts/install.mjs"
   },
   "dependencies": {

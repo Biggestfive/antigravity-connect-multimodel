@@ -1,0 +1,501 @@
+#!/usr/bin/env node
+// v1.9 end-to-end wiring test: the four new modules must be reachable THROUGH the MCP surface,
+// not just importable on their own (the modules' own suites live in test-watchdog /
+// test-verifier / test-pipeline / test-panel-loader).
+//
+// Covered here:
+//   1. Static wiring in server.mjs — watchdog (flags, SIGINT grace, kill bookkeeping), host
+//      verification (+ auto-repair), multimodel_pipeline job lifecycle, panel-loader assembly —
+//      and the stall_timeout classification that makes a stalled run fail over automatically.
+//   2. package.json exposes test:watchdog / test:verifier / test:pipeline / test:panel / test:v19.
+//   3. MCP tools/list over real JSON-RPC: multimodel_pipeline is advertised, and deepseek_code /
+//      deepseek_parallel carry stallTimeoutMs / maxToolCalls / verifyCmd / autoFixRounds.
+//   4. MCP resources/read: the panel resource is assembled by src/ui/panel-loader.mjs and matches
+//      the loader's own output (a complete, self-contained HTML document).
+//   5. multimodel_pipeline end to end: a pure `verify` pipeline runs synchronously, a failing
+//      verify command fails the pipeline, an invalid spec is rejected, and an async pipeline is
+//      registered as a live `kind: 'pipeline'` job that multimodel_jobs can wait on.
+//
+// The MCP session is driven through FILES (requests written up front, answers written to an output
+// file) exactly like scripts/test-accounts-auth.mjs: a sandbox that refuses piped child stdio is
+// still able to run this test.
+import { spawn } from 'node:child_process'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url))
+const pluginRoot = path.resolve(__dirname, '..')
+const serverPath = path.join(pluginRoot, 'server.mjs')
+const packageJsonPath = path.join(pluginRoot, 'package.json')
+const panelDir = path.join(pluginRoot, 'resources', 'panel')
+const panelFallbackPath = path.join(pluginRoot, 'resources', 'panel.html')
+
+let passed = 0
+let failed = 0
+let skipped = 0
+
+function check(cond, label, detail) {
+  if (cond) {
+    passed += 1
+    console.log('  ✓ ' + label)
+    return true
+  }
+  failed += 1
+  console.error('  ✗ ' + label + (detail === undefined ? '' : ' — ' + detail))
+  return false
+}
+
+function skip(label, why) {
+  skipped += 1
+  console.log('  - ' + label + '（跳过：' + why + '）')
+}
+
+function step(title) {
+  console.log('\n=== ' + title + ' ===')
+}
+
+// ---------------------------------------------------------------------------
+// 1. static wiring in server.mjs
+// ---------------------------------------------------------------------------
+
+function staticChecks() {
+  step('1. server.mjs 接线（静态断言）')
+  const src = fs.readFileSync(serverPath, 'utf8')
+
+  const imports = [
+    "import { createWorkerWatchdog, classifyWatchdogKill } from './src/worker/watchdog.mjs'",
+    "import { runHostVerification, runVerifyAndAutoFix } from './src/worker/verifier.mjs'",
+    "import { normalizePipelineSpec, runPipeline } from './src/jobs/pipeline-runner.mjs'",
+    "import { loadPanelHtml } from './src/ui/panel-loader.mjs'",
+  ]
+  for (const line of imports) {
+    check(src.includes(line), '引入 ' + line.replace(/^import \{ /, '').replace(/ \} from.*$/, ''))
+  }
+
+  // -- watchdog --
+  check(/const watchdogEnabled = !dryRun/.test(src), 'dryRun 时不启用 watchdog（watchdogEnabled = !dryRun）')
+  for (const flag of ['TimeoutMs', 'StallTimeoutMs', 'SoftDeadlineMs', 'GraceExtensionMs', 'MaxToolCalls']) {
+    check(src.includes(`pushValueArg('${flag}'`), `nodeWorker 透传 --${flag.replace(/([a-z0-9])([A-Z])/g, '$1-$2').toLowerCase()}`)
+  }
+  check(src.includes("child.kill('SIGINT')"), '触发 kill 时先发 SIGINT 让 worker 输出恢复报告')
+  check(src.includes('WATCHDOG_KILL_GRACE_MS'), 'SIGINT 之后有 3s 宽限窗口')
+  check(src.includes('killProcessTree(child)'), '宽限超时后 killProcessTree 清理进程树')
+  for (const field of ['killReason', 'killClass', 'stallDetected', 'budgetExceeded']) {
+    check(src.includes(field), 'report 记录 ' + field)
+  }
+  check(src.includes('watchdog.recordActivity('), 'stdout/stderr 与 status file 进度喂给 watchdog')
+
+  const classifyStart = src.indexOf('function classifyFailoverError(')
+  const classifyEnd = src.indexOf('function classifyAccountExhaustion(')
+  const classifyBody = classifyStart >= 0 && classifyEnd > classifyStart
+    ? src.slice(classifyStart, classifyEnd)
+    : ''
+  check(
+    classifyBody.includes("return 'stall_timeout'") && /stall_timeout/i.test(classifyBody),
+    'classifyFailoverError 识别 stall_timeout 并进入故障切换',
+  )
+
+  // -- host verification --
+  check(src.includes('runVerifyAndAutoFix({'), 'runWorkerWithFallback 调用 runVerifyAndAutoFix')
+  check(src.includes('finalReport.verification') && src.includes('finalReport.fixRounds'), 'verification / fixRounds 写入 report')
+  check(src.includes("'host verification failed'"), '验证失败时把 ok 置为 false 并写入 error')
+
+  // -- pipeline --
+  const pipelineStart = src.indexOf("if (name === 'multimodel_pipeline')")
+  const pipelineEnd = src.indexOf("if (name === 'deepseek_manage_models')")
+  const pipelineBlock = pipelineStart >= 0 && pipelineEnd > pipelineStart ? src.slice(pipelineStart, pipelineEnd) : ''
+  check(pipelineBlock !== '', 'callTool 实现 multimodel_pipeline')
+  check(pipelineBlock.includes('normalizePipelineSpec(args)'), 'pipeline spec 先经 normalizePipelineSpec 校验')
+  check(pipelineBlock.includes("kind: 'pipeline'"), '注册 kind: \'pipeline\' 的 live job')
+  for (const call of ['runSingle:', 'runParallel:', 'runVerify:']) {
+    check(pipelineBlock.includes(call), 'pipeline ' + call.replace(':', '') + ' 委托给宿主侧实现')
+  }
+  for (const persistCall of ['storeJobResult(jobId, report)', 'finishJob(jobId,', 'persistJob(job, report)']) {
+    check(pipelineBlock.includes(persistCall), '完成后写入 ' + persistCall)
+  }
+  check(pipelineBlock.includes('async: true'), '支持 async:true 立即返回 jobId')
+
+  // -- panel loader --
+  check(src.includes('loadPanelHtml({'), 'readResource 改用 loadPanelHtml 装配面板')
+  check(src.includes('panelDir: PANEL_DIR') && src.includes("const PANEL_DIR = path.join(BASE_DIR, 'resources', 'panel')"), '面板目录指向 resources/panel')
+
+  // -- package.json --
+  const pkg = JSON.parse(fs.readFileSync(packageJsonPath, 'utf8'))
+  for (const name of ['test:watchdog', 'test:verifier', 'test:pipeline', 'test:panel', 'test:v19']) {
+    check(typeof pkg.scripts?.[name] === 'string' && pkg.scripts[name].startsWith('node scripts/'), 'package.json 提供 npm run ' + name)
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 2. MCP session (file-backed stdio)
+// ---------------------------------------------------------------------------
+
+function readJsonLines(file) {
+  const raw = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : ''
+  const messages = []
+  for (const line of raw.split(/\r?\n/)) {
+    if (!line.trim()) continue
+    try { messages.push(JSON.parse(line)) } catch { /* partial / log noise */ }
+  }
+  return messages
+}
+
+async function runServerSession({ fixtures, requests, timeoutMs = 120000 }) {
+  const reqFile = path.join(fixtures.root, 'requests.jsonl')
+  const outFile = path.join(fixtures.root, 'responses.jsonl')
+  const errFile = path.join(fixtures.root, 'server-stderr.log')
+  fs.writeFileSync(reqFile, requests.map((request) => JSON.stringify({ jsonrpc: '2.0', ...request })).join('\n') + '\n', 'utf8')
+
+  const inFd = fs.openSync(reqFile, 'r')
+  const outFd = fs.openSync(outFile, 'w')
+  const errFd = fs.openSync(errFile, 'w')
+  let child
+  try {
+    child = spawn(process.execPath, [serverPath], {
+      stdio: [inFd, outFd, errFd],
+      windowsHide: true,
+      env: {
+        ...process.env,
+        // Never claim a real daily reward while a test runs.
+        NEON_DSH_AUTO_CHECKIN: '0',
+        NEON_DSH_ROUTES: fixtures.routesDir,
+        NEON_DSH_DATA_DIR: fixtures.dataDir,
+        NEON_DSH_DESKTOP_HOME: fixtures.dshHome,
+        APPDATA: fixtures.appData,
+        USERPROFILE: fixtures.home,
+        HOME: fixtures.home,
+        XDG_CONFIG_HOME: path.join(fixtures.home, '.config'),
+      },
+    })
+  } finally {
+    fs.closeSync(inFd)
+    fs.closeSync(outFd)
+    fs.closeSync(errFd)
+  }
+
+  const exit = await new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      try { child.kill() } catch {}
+      resolve({ timedOut: true })
+    }, timeoutMs)
+    child.on('error', (error) => { clearTimeout(timer); resolve({ error: String((error && error.message) || error) }) })
+    child.on('exit', (code) => { clearTimeout(timer); resolve({ code }) })
+  })
+
+  const responses = new Map()
+  for (const message of readJsonLines(outFile)) {
+    if (message && message.id !== undefined) {
+      responses.set(message.id, message.error ? { error: message.error } : message.result)
+    }
+  }
+  const stderr = fs.existsSync(errFile) ? fs.readFileSync(errFile, 'utf8') : ''
+  return { responses, raw: fs.existsSync(outFile) ? fs.readFileSync(outFile, 'utf8') : '', stderr, exit }
+}
+
+function resultOf(session, id) {
+  const found = session.responses.get(id)
+  if (!found) {
+    throw new Error(
+      `server.mjs did not answer request #${id} (exit=${JSON.stringify(session.exit)})\n` +
+      `${session.stderr.slice(-2000)}\n${session.raw.slice(-2000)}`,
+    )
+  }
+  if (found.error) throw new Error(`server.mjs errored on request #${id}: ${JSON.stringify(found.error)}`)
+  return found
+}
+
+function textOf(result) {
+  const content = result && Array.isArray(result.content) ? result.content : []
+  return content.map((item) => (item && typeof item.text === 'string' ? item.text : '')).join('\n')
+}
+
+/** Whether this host may spawn a child with piped stdio (the verifier needs it). */
+function canSpawnChildWithPipes() {
+  return new Promise((resolve) => {
+    let child = null
+    try {
+      child = spawn(process.execPath, ['-e', 'process.exit(0)'], { windowsHide: true })
+    } catch {
+      resolve(false)
+      return
+    }
+    let settled = false
+    const done = (value) => {
+      if (settled) return
+      settled = true
+      resolve(value)
+    }
+    child.on('error', () => done(false))
+    child.on('close', (code) => done(code === 0))
+    const timer = setTimeout(() => {
+      try { child.kill() } catch {}
+      done(false)
+    }, 10000)
+    if (typeof timer.unref === 'function') timer.unref()
+  })
+}
+
+/** Quote one path for a `shell: true` command line. */
+function shellQuote(value) {
+  return '"' + String(value).replace(/"/g, '\\"') + '"'
+}
+
+function verifyCommand(exitCode) {
+  return `${shellQuote(process.execPath)} -e "process.exit(${exitCode})"`
+}
+
+async function mcpChecks() {
+  step('3. MCP tools/list：multimodel_pipeline + deepseek_code/parallel 新参数')
+
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'acm-v19-'))
+  const fixtures = {
+    root,
+    routesDir: path.join(root, 'routes'),
+    dataDir: path.join(root, 'data'),
+    dshHome: path.join(root, 'dsh-home'),
+    home: path.join(root, 'user-home'),
+    appData: path.join(root, 'AppData'),
+  }
+  for (const dir of [fixtures.routesDir, fixtures.dataDir, fixtures.dshHome, fixtures.home, fixtures.appData]) {
+    fs.mkdirSync(dir, { recursive: true })
+  }
+  const pluginRoutes = path.join(pluginRoot, 'routes')
+  // Copy the route fixtures file by file (a recursive cpSync trips sandboxed directory handles on
+  // some Windows sandbox configurations).
+  if (fs.existsSync(pluginRoutes)) {
+    for (const entry of fs.readdirSync(pluginRoutes, { withFileTypes: true })) {
+      if (!entry.isFile()) continue
+      fs.copyFileSync(path.join(pluginRoutes, entry.name), path.join(fixtures.routesDir, entry.name))
+    }
+  }
+
+  const spawnable = await canSpawnChildWithPipes()
+  if (!spawnable) {
+    console.log('  ! 宿主子进程带管道 spawn 被沙箱拒绝（EPERM）：验证命令的「成功」路径跳过，改为断言失败语义。')
+  }
+
+  const okVerifyCmd = verifyCommand(0)
+  const failVerifyCmd = verifyCommand(3)
+
+  const requests = [
+    {
+      id: 1,
+      method: 'initialize',
+      params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test-v19', version: '1.0' } },
+    },
+    { id: 2, method: 'tools/list', params: {} },
+    { id: 3, method: 'resources/list', params: {} },
+    { id: 4, method: 'resources/read', params: { uri: 'ui://antigravity-connect-multimodel/panel.html' } },
+    // Pure verify pipeline that should succeed.
+    {
+      id: 5,
+      method: 'tools/call',
+      params: {
+        name: 'multimodel_pipeline',
+        arguments: {
+          name: 'verify-only',
+          defaultWorkDir: root,
+          stages: [{ id: 'check', name: '宿主侧验证', kind: 'verify', verifyCmd: okVerifyCmd }],
+        },
+      },
+    },
+    // Same pipeline with a failing command: the pipeline must fail, not silently pass.
+    {
+      id: 6,
+      method: 'tools/call',
+      params: {
+        name: 'multimodel_pipeline',
+        arguments: {
+          stages: [{ id: 'check', kind: 'verify', verifyCmd: failVerifyCmd }],
+        },
+      },
+    },
+    // A verify stage without verifyCmd must be rejected instead of "passing" trivially.
+    {
+      id: 7,
+      method: 'tools/call',
+      params: { name: 'multimodel_pipeline', arguments: { stages: [{ kind: 'verify' }] } },
+    },
+    // Invalid spec: no stages at all.
+    {
+      id: 8,
+      method: 'tools/call',
+      params: { name: 'multimodel_pipeline', arguments: { stages: [] } },
+    },
+    // async pipeline: must register a live kind:'pipeline' job.
+    {
+      id: 9,
+      method: 'tools/call',
+      params: {
+        name: 'multimodel_pipeline',
+        arguments: {
+          name: 'async-verify',
+          async: true,
+          stages: [{ id: 'check', kind: 'verify', verifyCmd: okVerifyCmd }],
+        },
+      },
+    },
+  ]
+
+  const session = await runServerSession({ fixtures, requests })
+  try {
+    check(session.exit && session.exit.code === 0, 'server.mjs 正常退出（stdio 全部应答）', JSON.stringify(session.exit) + '\n' + session.stderr.slice(-1500))
+    resultOf(session, 1)
+
+    // -- tools/list --
+    const list = resultOf(session, 2)
+    const tools = Array.isArray(list.tools) ? list.tools : []
+    check(tools.length > 0, 'tools/list 返回 ' + tools.length + ' 个工具')
+    const byName = new Map(tools.map((tool) => [tool && tool.name, tool]))
+    const pipelineTool = byName.get('multimodel_pipeline')
+    check(!!pipelineTool, 'tools/list 包含 multimodel_pipeline')
+    if (pipelineTool) {
+      const props = pipelineTool.inputSchema?.properties || {}
+      check(props.stages?.minItems === 1 && props.stages?.maxItems === 12, 'multimodel_pipeline.stages 声明 1..12 项')
+      const stageProps = props.stages?.items?.properties || {}
+      check(
+        Array.isArray(stageProps.kind?.enum) && ['single', 'parallel', 'verify'].every((k) => stageProps.kind.enum.includes(k)),
+        'stage.kind 枚举 single | parallel | verify',
+      )
+      check(!!stageProps.verifyCmd && !!stageProps.tasks && !!stageProps.task, 'stage 支持 task / tasks / verifyCmd')
+      check(['stopOnFailure', 'async', 'defaultWorkDir', 'name'].every((k) => !!props[k]), 'multimodel_pipeline 支持 name / defaultWorkDir / stopOnFailure / async')
+    }
+    const codeTool = byName.get('deepseek_code')
+    check(!!codeTool, 'tools/list 仍包含 deepseek_code')
+    const codeProps = codeTool?.inputSchema?.properties || {}
+    for (const key of ['stallTimeoutMs', 'maxToolCalls', 'verifyCmd', 'autoFixRounds']) {
+      check(!!codeProps[key], 'deepseek_code schema 包含 ' + key)
+    }
+    check(codeProps.stallTimeoutMs?.type === 'integer' && codeProps.maxToolCalls?.type === 'integer', 'stallTimeoutMs / maxToolCalls 为 integer')
+    const parallelTool = byName.get('deepseek_parallel')
+    const parallelProps = parallelTool?.inputSchema?.properties || {}
+    const parallelTaskProps = parallelProps.tasks?.items?.properties || {}
+    for (const key of ['stallTimeoutMs', 'maxToolCalls', 'verifyCmd', 'autoFixRounds']) {
+      check(!!parallelTaskProps[key], 'deepseek_parallel task schema 包含 ' + key)
+    }
+
+    // -- resources --
+    const resList = resultOf(session, 3)
+    check(
+      Array.isArray(resList.resources) && resList.resources.some((r) => r && r.uri === 'ui://antigravity-connect-multimodel/panel.html'),
+      'resources/list 声明 panel 资源',
+    )
+    const read = resultOf(session, 4)
+    const html = read.contents?.[0]?.text || ''
+    const { loadPanelHtml } = await import(pathToFileURL(path.join(pluginRoot, 'src', 'ui', 'panel-loader.mjs')).href)
+    const expectedHtml = loadPanelHtml({ baseDir: pluginRoot, panelDir, fallbackHtmlPath: panelFallbackPath })
+    check(html.length > 20000, 'resources/read 返回完整面板 HTML（' + html.length + ' chars）')
+    check(/<html[\s>]/i.test(html) && html.includes('id="app-script"') && html.includes('</html>'), '面板 HTML 结构完整（<html> + app-script + </html>）')
+    check(!html.includes('<!-- INLINE:'), 'panel-loader 已把 INLINE 占位符全部替换')
+    check(html === expectedHtml, 'resources/read 输出与 loadPanelHtml 装配结果逐字节一致')
+    check(read.contents?.[0]?.mimeType === 'text/html;profile=mcp-app', 'panel 资源 mimeType 正确')
+
+    // -- pipeline: success path --
+    const okRun = resultOf(session, 5)
+    const okReport = okRun.structuredContent || JSON.parse(textOf(okRun) || '{}')
+    check(okReport.kind === 'pipeline', "同步 pipeline 报告 kind='pipeline'")
+    check(okReport.pipelineName === 'verify-only', 'pipelineName 来自 spec.name')
+    check(okReport.stagesTotal === 1 && okReport.stagesCompleted === 1, 'pipeline 执行完 1/1 个阶段')
+    check(Array.isArray(okReport.stages) && okReport.stages[0]?.kind === 'verify', '阶段结果标注 kind=verify')
+    check(!!okReport.jobId, '同步 pipeline 仍返回 jobId')
+    check(!!okReport.stages?.[0]?.report?.verification, '阶段报告携带 verification 明细')
+    if (spawnable) {
+      check(okReport.ok === true && okReport.stages[0].ok === true, 'verify 阶段执行成功（宿主侧 spawn 可用）', JSON.stringify(okReport).slice(0, 800))
+      check(okReport.stages[0].report.verification?.passed === 1 && okReport.stages[0].report.verification?.failed === 0, 'verification 统计 passed=1 / failed=0')
+      check(okRun.isError === false, '成功的 pipeline 返回 isError=false')
+    } else {
+      // The sandbox refuses piped child stdio, so the verifier itself cannot run: the pipeline must
+      // still execute the stage and report the spawn failure instead of pretending it passed.
+      check(okReport.ok === false, '沙箱内 verify 阶段如实报告失败（不假装通过）')
+      check(/host verification failed/.test(String(okReport.error || '')), 'pipeline 错误信息指明宿主侧验证失败', JSON.stringify(okReport.error))
+      const failedCmd = okReport.stages?.[0]?.report?.verification?.commands?.[0] || {}
+      check(/EPERM|spawn/i.test(String(failedCmd.stderrTail || '')), 'verification 明细记录 spawn EPERM', String(failedCmd.stderrTail || '').slice(0, 300))
+      check(okRun.isError === true, '失败的 pipeline 返回 isError=true')
+      skip('verify 阶段成功路径（passed=1 / ok=true）', '沙箱禁止子进程创建管道，spawn EPERM')
+    }
+
+    // -- pipeline: failing verify command --
+    const failRun = resultOf(session, 6)
+    const failReport = failRun.structuredContent || JSON.parse(textOf(failRun) || '{}')
+    check(failReport.ok === false, '失败的验证命令让 pipeline 失败')
+    check(failReport.failedStageId === 'check', 'failedStageId 指向失败阶段')
+    check(/host verification failed/.test(String(failReport.error || '')), 'pipeline 顶层 error 指明失败的阶段', String(failReport.error))
+    check(failRun.isError === true, '失败的 pipeline 返回 isError=true')
+    if (spawnable) {
+      const cmd = failReport.stages?.[0]?.report?.verification?.commands?.[0] || {}
+      check(cmd.ok === false && cmd.exitCode === 3, 'verification 记录退出码 3', JSON.stringify(cmd).slice(0, 400))
+    } else {
+      skip('verification 记录退出码 3', '沙箱禁止子进程创建管道，spawn EPERM')
+    }
+
+    // -- pipeline: bad specs --
+    const noCmd = resultOf(session, 7)
+    const noCmdReport = noCmd.structuredContent || JSON.parse(textOf(noCmd) || '{}')
+    check(noCmd.isError === true && noCmdReport.ok === false, 'verify 阶段缺少 verifyCmd 时失败而不是默认通过')
+    check(/verifyCmd/.test(textOf(noCmd) || JSON.stringify(noCmdReport)), '缺少 verifyCmd 的错误信息可读')
+
+    const badSpec = resultOf(session, 8)
+    check(badSpec.isError === true, 'stages 为空数组时 tool 返回 isError')
+    check(/stages/.test(textOf(badSpec)), '非法 spec 的错误信息提到 stages', textOf(badSpec))
+
+    // -- pipeline: async job lifecycle --
+    const asyncRun = resultOf(session, 9)
+    const asyncRes = asyncRun.structuredContent || JSON.parse(textOf(asyncRun) || '{}')
+    check(asyncRes.async === true && asyncRes.kind === 'pipeline' && !!asyncRes.jobId, 'async pipeline 立即返回 kind=pipeline 的 jobId')
+    const asyncJobId = asyncRes.jobId
+
+    const waitSession = await runServerSession({
+      fixtures,
+      requests: [
+        {
+          id: 1,
+          method: 'initialize',
+          params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test-v19-wait', version: '1.0' } },
+        },
+        { id: 2, method: 'tools/call', params: { name: 'multimodel_jobs', arguments: { action: 'wait', jobId: asyncJobId, waitMs: 20000 } } },
+        { id: 3, method: 'tools/call', params: { name: 'multimodel_jobs', arguments: { action: 'list' } } },
+      ],
+    })
+    check(waitSession.exit && waitSession.exit.code === 0, '等待会话正常退出', waitSession.stderr.slice(-1000))
+    const waited = resultOf(waitSession, 2)
+    const waitedRes = waited.structuredContent || JSON.parse(textOf(waited) || '{}')
+    check(waitedRes.done === true, 'multimodel_jobs action=wait 等到 pipeline 结束', JSON.stringify(waitedRes).slice(0, 600))
+    check(waitedRes.status === 'done' || waitedRes.status === 'failed' || waitedRes.status === 'cancelled', 'pipeline job 状态为终态：' + String(waitedRes.status))
+    check(waitedRes.report && waitedRes.report.kind === 'pipeline' && waitedRes.report.stagesTotal === 1, 'job 的最终报告是 pipeline 汇总')
+    const jobsList = resultOf(waitSession, 3)
+    const jobsRes = jobsList.structuredContent || JSON.parse(textOf(jobsList) || '{}')
+    const recent = Array.isArray(jobsRes.recentDone) ? jobsRes.recentDone : []
+    const pipelineJob = recent.find((job) => job && job.jobId === asyncJobId)
+    check(!!pipelineJob, 'multimodel_jobs list 能看到已完成的 pipeline job')
+    if (pipelineJob) check(pipelineJob.kind === 'pipeline', "job.kind = 'pipeline'", String(pipelineJob.kind))
+  } finally {
+    try { fs.rmSync(root, { recursive: true, force: true }) } catch {}
+  }
+}
+
+// ---------------------------------------------------------------------------
+
+async function main() {
+  console.log('v1.9 接线端到端测试（watchdog / verifier / pipeline / panel-loader）')
+  staticChecks()
+  await mcpChecks()
+
+  console.log('\n----------------------------------------')
+  console.log(`通过 ${passed} 项，失败 ${failed} 项，跳过 ${skipped} 项`)
+  if (failed > 0) {
+    console.error('FAILED')
+    process.exitCode = 1
+    return
+  }
+  if (skipped > 0) {
+    console.log('（跳过项由沙箱的子进程管道限制导致：请在沙箱外重跑 node scripts/test-v19.mjs 覆盖完整路径）')
+  }
+  console.log('PASSED')
+}
+
+main().catch((err) => {
+  console.error('[FATAL] ' + (err && err.stack || err))
+  process.exitCode = 1
+})

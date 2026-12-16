@@ -1,0 +1,413 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Antigravity Connect MultiModel</title>
+<!-- INLINE:styles.css -->
+</head>
+<body>
+<div class="app">
+
+  <!-- ===== 顶栏 ===== -->
+  <header class="topbar">
+    <span class="brand">
+      <svg class="brand-mark" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+        <g stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 11.2 5.1 6.7M12 11.2l6.9-4.5M12 11.2v8.1"/>
+          <circle cx="12" cy="11.2" r="2.35"/>
+          <circle cx="4.8" cy="6.2" r="1.85"/>
+          <circle cx="19.2" cy="6.2" r="1.85"/>
+          <circle cx="12" cy="20" r="1.85"/>
+        </g>
+      </svg>
+      MultiModel
+    </span>
+    <span class="conn" id="conn" role="status" aria-live="polite">
+      <span class="dot dot--warn" id="connDot" aria-hidden="true"></span>
+      <span class="conn-text" id="connText">连接中</span>
+    </span>
+    <span class="sp"></span>
+    <button class="top-credits" type="button" id="topCreditsBtn" title="查看用量" aria-label="查看今日可用总积分">
+      <span class="num" id="topCreditsValue">—</span><small>积分</small>
+    </button>
+    <button class="btn btn--ghost btn--icon" type="button" id="topRefreshBtn" title="刷新全部数据" aria-label="刷新全部数据">
+      <svg class="ico" viewBox="0 0 16 16" aria-hidden="true">
+        <path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+        <path d="M13.5 2.5v3h-3" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+      </svg>
+    </button>
+  </header>
+
+  <!-- ===== 三分段导航 ===== -->
+  <nav class="tabbar" role="tablist" aria-label="面板分区">
+    <button class="tab" type="button" role="tab" id="tabbtn-dispatch" aria-controls="tab-dispatch" aria-selected="true" data-tab="dispatch">
+      工作台
+      <span class="tab-badge tab-badge--live" id="activeJobBadge" hidden><span class="dot dot--live" aria-hidden="true"></span><span class="num">0</span></span>
+    </button>
+    <button class="tab" type="button" role="tab" id="tabbtn-quota" aria-controls="tab-quota" aria-selected="false" data-tab="quota">用量</button>
+    <button class="tab" type="button" role="tab" id="tabbtn-manage" aria-controls="tab-manage" aria-selected="false" data-tab="manage">设置</button>
+  </nav>
+
+  <div class="main-scroll" id="mainScroll">
+    <main class="pages">
+
+      <!-- ============ 工作台（原「派单」+「实时任务」） ============ -->
+      <section class="page" id="tab-dispatch" role="tabpanel" aria-labelledby="tabbtn-dispatch" data-tab="dispatch">
+
+        <!-- 编排预设胶囊：默认折叠 -->
+        <section class="orch" id="orchCard" aria-label="角色编排预设">
+          <div class="orch-hd">
+            <h2 class="orch-title">编排</h2>
+            <div class="orch-pills" id="orchPresets" role="group" aria-label="编排预设"></div>
+            <span class="sp"></span>
+            <button class="btn btn--ghost btn--xs" type="button" id="orchExpandBtn" aria-expanded="false" aria-controls="orchBody">明细</button>
+          </div>
+          <div class="orch-bd" id="orchBody" hidden>
+            <p class="hint" id="orchPresetDesc"></p>
+            <div class="orch-sec">
+              <div class="orch-sec-hd"><h3 class="orch-sec-title">三角色分工</h3></div>
+              <div class="orch-roles" id="orchRoles"></div>
+            </div>
+            <div class="orch-ft">
+              <button class="switch" type="button" id="orchAttach" role="switch" aria-checked="false" aria-label="附带角色编排到对话"></button>
+              <span class="orch-switch-label" id="orchAttachLabel">附带角色编排到对话</span>
+              <span class="sp"></span>
+              <span class="hint" id="orchSaveStatus" role="status" aria-live="polite"></span>
+              <button class="btn btn--sm" type="button" id="orchSaveBtn">保存编排</button>
+            </div>
+          </div>
+        </section>
+
+        <!-- 指令输入 -->
+        <section class="card composer-card" aria-label="任务指令输入">
+          <div class="composer-top">
+            <svg class="ico" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M1.8 4.2h4.1l1.2 1.3h7.1v7.3H1.8z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/></svg>
+            <label class="sr-only" for="workDir">项目目录</label>
+            <input class="input input--mono" id="workDir" type="text" placeholder="E:\projects\my-app" autocomplete="off" spellcheck="false">
+            <span class="tag" id="routeHint">选择通道</span>
+          </div>
+          <div class="composer-body">
+            <label class="sr-only" for="task">任务指令</label>
+            <textarea class="textarea composer-textarea" id="task" placeholder="描述你想完成的工作：目标、约束、允许修改的文件与验收标准。"></textarea>
+          </div>
+          <div class="composer-settings">
+            <div class="composer-field">
+              <span class="field-label">路由</span>
+              <div class="seg" role="radiogroup" aria-label="通道" id="routePills"><span class="seg-empty">加载中…</span></div>
+            </div>
+            <div class="composer-field">
+              <label class="field-label" for="model">模型</label>
+              <div class="select">
+                <select id="model" aria-label="模型"></select>
+                <svg class="select-caret" viewBox="0 0 12 12" aria-hidden="true"><path d="M3 4.5 6 7.5 9 4.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              </div>
+            </div>
+            <div class="composer-field">
+              <span class="field-label">上下文</span>
+              <div class="seg seg--compact" role="radiogroup" aria-label="上下文窗口" id="ctxPills"><span class="seg-empty">先选择模型</span></div>
+            </div>
+            <div class="composer-field">
+              <span class="field-label">思考</span>
+              <div class="seg seg--compact" role="radiogroup" aria-label="思考强度" id="effortPills"><span class="seg-empty">—</span></div>
+            </div>
+          </div>
+          <div class="composer-meta">
+            <div class="tags" id="modelChips"></div>
+            <span class="hint" id="ctxHint"></span>
+            <span class="hint" id="effortHint"></span>
+          </div>
+          <div class="dispatch-summary" id="dispatchSummary"></div>
+          <details class="disclosure composer-options" id="moreOpts">
+            <summary>更多选项</summary>
+            <div class="opt-grid">
+              <div class="field">
+                <label class="field-label" for="session">续接会话 sessionId</label>
+                <input class="input input--sm input--mono" id="session" type="text" placeholder="session-… 返工时填上次的" autocomplete="off" spellcheck="false">
+              </div>
+              <div class="field">
+                <label class="field-label" for="timeout">超时（分钟）</label>
+                <input class="input input--sm input--num" id="timeout" type="number" min="1" max="120" value="10">
+              </div>
+              <div class="checks">
+                <label class="check"><input type="checkbox" id="noContract"><span>不加契约</span></label>
+                <label class="check"><input type="checkbox" id="dryRun"><span>仅校验 dryRun</span></label>
+                <label class="check" id="newConvWrap"><input type="checkbox" id="newConv"><span>新建后台对话</span></label>
+              </div>
+            </div>
+          </details>
+          <div class="composer-feedback">
+            <p class="hint" id="surfaceHint"></p>
+            <div class="status-line" id="status" role="status" aria-live="polite"></div>
+            <pre class="code" id="output" hidden></pre>
+            <details class="disclosure">
+              <summary>派单提示词预览</summary>
+              <pre class="code" id="promptPreview"></pre>
+            </details>
+          </div>
+          <div class="composer-actions">
+            <span class="hint">Ctrl / Cmd + Enter 直接派单</span>
+            <button class="btn" type="button" id="dryBtn">预演</button>
+            <button class="btn btn--primary" type="button" id="sendBtn">派单到对话</button>
+          </div>
+        </section>
+
+        <!-- 运行中任务：仅在有活跃任务时出现 -->
+        <section class="sec" id="activeJobsCard" aria-label="运行中任务" hidden>
+          <div class="sec-hd">
+            <h2 class="sec-title">运行中</h2>
+            <span class="sp"></span>
+            <button class="btn btn--ghost btn--xs" type="button" id="refreshJobsBtn">刷新</button>
+          </div>
+          <div id="activeJobsList"></div>
+        </section>
+
+        <!-- 近期记录 -->
+        <section class="sec" aria-label="近期记录">
+          <div class="sec-hd">
+            <h2 class="sec-title">近期记录</h2>
+            <span class="sp"></span>
+            <div class="job-filters" role="group" aria-label="历史任务筛选">
+              <button class="job-filter" type="button" data-filter="all" aria-pressed="true">全部</button>
+              <button class="job-filter" type="button" data-filter="success" aria-pressed="false">成功</button>
+              <button class="job-filter" type="button" data-filter="failed" aria-pressed="false">失败</button>
+            </div>
+            <button class="btn btn--ghost btn--xs" type="button" id="clearHistBtn">清空</button>
+          </div>
+          <ol class="timeline" id="historyList">
+            <li class="tl-item"><p class="tl-title">暂无派单记录</p></li>
+          </ol>
+        </section>
+      </section>
+
+      <!-- ============ 用量（原「额度与消耗」） ============ -->
+      <section class="page" id="tab-quota" role="tabpanel" aria-labelledby="tabbtn-quota" data-tab="quota" hidden>
+
+        <section class="kpi-strip" id="quotaVizBoard" aria-label="用量概览">
+          <div class="kpi-row" id="vizKpis">
+            <div class="kpi">
+              <span class="kpi-k">可用总积分</span>
+              <span class="kpi-v"><span class="num" id="vizKpiCredits">—</span></span>
+              <span class="kpi-s" id="vizKpiCreditsSub"></span>
+            </div>
+            <div class="kpi">
+              <span class="kpi-k">今日派单</span>
+              <span class="kpi-v"><span class="num" id="vizKpiRuns">—</span></span>
+              <span class="kpi-s" id="vizKpiRunsSub"></span>
+            </div>
+            <div class="kpi">
+              <span class="kpi-k">今日消耗</span>
+              <span class="kpi-v"><span class="num" id="vizKpiSpent">—</span></span>
+              <span class="kpi-s" id="vizKpiSpentSub"></span>
+            </div>
+            <div class="kpi">
+              <span class="kpi-k">活跃账号</span>
+              <span class="kpi-v"><span class="num" id="vizKpiAccounts">—</span></span>
+              <span class="kpi-s" id="vizKpiAccountsSub"></span>
+            </div>
+          </div>
+          <div class="share-block">
+            <div class="share-hd">
+              <h2 class="sec-title">通道余额分布</h2>
+              <span class="hint" id="vizBoardSub"></span>
+            </div>
+            <div class="viz-share" id="vizChannelShare" role="img" aria-label="各通道可用额度占比分布"></div>
+            <div class="viz-legend" id="vizChannelLegend"></div>
+          </div>
+        </section>
+
+        <section class="sec" aria-label="通道余额">
+          <div class="sec-hd">
+            <h2 class="sec-title">通道余额</h2>
+            <span class="sp"></span>
+            <span class="hint" id="quotaSub"></span>
+            <button class="btn btn--xs" type="button" id="quotaBtn" title="跳过缓存强制刷新额度">刷新额度</button>
+          </div>
+          <div class="pool-grid" id="quotaGrid">
+            <article class="pool is-off">
+              <header class="pool-hd"><span class="pool-name">额度</span></header>
+              <div class="pool-val"><span class="num">—</span></div>
+              <p class="pool-sub">点击「刷新额度」获取</p>
+            </article>
+          </div>
+        </section>
+
+        <section class="sec" aria-label="消耗明细">
+          <div class="sec-hd">
+            <h2 class="sec-title">消耗明细</h2>
+            <span class="sp"></span>
+            <div class="seg seg--compact" role="radiogroup" aria-label="统计区间" id="usageRange">
+              <button class="seg-item" type="button" role="radio" aria-checked="true" data-range="today">今日</button>
+              <button class="seg-item" type="button" role="radio" aria-checked="false" data-range="7d">近 7 天</button>
+              <button class="seg-item" type="button" role="radio" aria-checked="false" data-range="all">累计</button>
+            </div>
+          </div>
+          <table class="table table--stack" id="usageTable">
+            <thead><tr><th>通道</th><th>派单</th><th>总耗时</th><th>积分</th><th>占比</th></tr></thead>
+            <tbody id="usageTableBody"></tbody>
+            <tfoot id="usageTableFoot"></tfoot>
+          </table>
+          <div class="viz-usage" id="vizUsageSec" hidden>
+            <div class="share-hd">
+              <h3 class="orch-sec-title">通道消耗分布</h3>
+              <span class="hint" id="vizUsageHint"></span>
+            </div>
+            <div class="viz-share" id="vizUsageShare" role="img" aria-label="各通道消耗积分占比分布"></div>
+            <div class="viz-legend" id="vizUsageLegend"></div>
+          </div>
+        </section>
+      </section>
+
+      <!-- ============ 设置（原「模型与账号」+「连接器」） ============ -->
+      <section class="page" id="tab-manage" role="tabpanel" aria-labelledby="tabbtn-manage" data-tab="manage" hidden>
+
+        <div class="ops-row">
+          <div class="ops-cell">
+            <span class="ops-title">每日签到</span>
+            <label class="check"><input type="checkbox" id="autoCheckinEnabled" checked>自动</label>
+            <button class="btn btn--sm" type="button" id="checkinRunBtn">签到</button>
+          </div>
+          <div class="ops-cell">
+            <span class="ops-title">连接器</span>
+            <button class="btn btn--sm" type="button" id="syncBtn" title="从 DSH 桌面配置同步并发现新通道">同步桌面配置</button>
+            <button class="btn btn--sm" type="button" id="checkConnBtn">检查更新</button>
+          </div>
+        </div>
+        <div class="checkin-status-list" id="checkinStatusList" aria-live="polite"></div>
+
+        <details class="disclosure conn-details">
+          <summary>连接器插件</summary>
+          <div class="conn-list" id="connList">
+            <div class="empty">点击「检查更新」查看各连接器插件版本</div>
+          </div>
+          <div class="conn-ft">
+            <span class="hint" id="connSub">未检查</span>
+            <span class="sp"></span>
+            <button class="btn btn--primary btn--sm" type="button" id="updateAllConnBtn" hidden>更新全部</button>
+          </div>
+        </details>
+
+        <!-- 第三方 API 接入 / 编辑（内联折叠卡片） -->
+        <div class="card" id="customApiCard" hidden>
+          <div class="card-hd">
+            <h2 class="card-title" id="cpTitle">接入第三方 API</h2>
+            <span class="sp"></span>
+            <button class="btn btn--ghost btn--xs" type="button" id="cpCloseBtn">收起</button>
+          </div>
+          <div class="card-bd">
+            <div class="field">
+              <div class="field-label">协议格式</div>
+              <div class="seg seg--compact" role="radiogroup" aria-label="协议格式" id="cpApiSeg"></div>
+              <p class="hint" id="cpApiHint"></p>
+            </div>
+            <div class="field">
+              <label class="field-label" for="cpRoute">通道 ID</label>
+              <input class="input input--sm input--mono" id="cpRoute" type="text" placeholder="openrouter" autocomplete="off" spellcheck="false">
+              <p class="hint" id="cpRouteHint"></p>
+            </div>
+            <div class="field">
+              <label class="field-label" for="cpName">显示名称</label>
+              <input class="input input--sm" id="cpName" type="text" placeholder="OpenRouter" autocomplete="off">
+            </div>
+            <div class="field">
+              <label class="field-label" for="cpBaseURL">Base URL</label>
+              <input class="input input--sm input--mono" id="cpBaseURL" type="text" placeholder="https://api.openai.com/v1" autocomplete="off" spellcheck="false">
+            </div>
+            <div class="field">
+              <label class="field-label" for="cpApiKey">API Key</label>
+              <input class="input input--sm input--mono" id="cpApiKey" type="password" placeholder="sk-..." autocomplete="off">
+              <p class="hint" id="cpKeyHint"></p>
+            </div>
+            <div class="acct-actions">
+              <button class="btn btn--sm" type="button" id="cpScanBtn">自动扫描可用模型</button>
+              <span class="hint" id="cpScanStatus"></span>
+            </div>
+            <div class="cp-models">
+              <div class="cp-toolbar">
+                <span class="cp-count" id="cpCount">候选 0 · 已选 0</span>
+                <span class="sp"></span>
+                <button class="btn btn--xs" type="button" id="cpAllBtn">全选</button>
+                <button class="btn btn--xs" type="button" id="cpNoneBtn">清空</button>
+              </div>
+              <input class="input input--sm input--mono" id="cpSearch" type="search" placeholder="搜索候选模型 id / 名称…" autocomplete="off">
+              <div class="model-list" id="cpModelList"></div>
+              <div class="input-row">
+                <input class="input input--sm input--mono" id="cpAddInput" type="text" placeholder="手动补充模型 ID（如 gpt-4o-mini）" autocomplete="off" spellcheck="false">
+                <button class="btn btn--sm" type="button" id="cpAddBtn">手动补模型</button>
+              </div>
+            </div>
+          </div>
+          <div class="card-ft model-ft">
+            <span class="hint" id="cpFootHint">保存后该通道会出现在路由胶囊中。</span>
+            <span class="sp"></span>
+            <button class="btn btn--sm" type="button" id="cpCancelBtn">取消</button>
+            <button class="btn btn--primary btn--sm" type="button" id="cpSaveBtn">保存并接入</button>
+          </div>
+        </div>
+
+        <section class="sec" aria-label="通道">
+          <div class="sec-hd">
+            <h2 class="sec-title">通道</h2>
+            <span class="sp"></span>
+            <button class="btn btn--xs" type="button" id="cpOpenBtn" title="接入 OpenAI / Anthropic / Gemini 兼容的第三方 API">接入第三方 API</button>
+          </div>
+          <div class="seg" role="radiogroup" aria-label="通道" id="mgrRoutePills">
+            <span class="seg-empty">加载中…</span>
+          </div>
+        </section>
+
+        <div class="card" id="accountSection">
+          <div class="card-hd"><h2 class="card-title">账号</h2></div>
+          <div class="card-bd">
+            <div class="acct-guide">
+              <div class="acct-status">
+                <span class="dot" aria-hidden="true"></span>
+                <span class="acct-status-text">选择通道后显示账号状态与登录指引</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-hd">
+            <h2 class="card-title">模型目录</h2>
+            <span class="sp"></span>
+            <span class="section-count" id="mgrCount">已启用 0 / 0</span>
+          </div>
+          <div class="card-bd">
+            <div class="sticky-search">
+              <input class="input input--sm input--mono" id="mgrSearch" type="search" placeholder="搜索模型 id / 名称…" autocomplete="off">
+            </div>
+            <div class="model-list" id="mgrList">
+              <div class="empty">无匹配模型</div>
+            </div>
+            <div class="input-row" id="mgrAddRow" hidden>
+              <input class="input input--sm input--mono" id="mgrAddInput" type="text" placeholder="手动补充模型 ID（如 gpt-4o-mini）" autocomplete="off" spellcheck="false">
+              <button class="btn btn--sm" type="button" id="mgrAddBtn">手动添加模型</button>
+            </div>
+          </div>
+          <div class="card-ft model-ft">
+            <button class="btn btn--xs" type="button" id="mgrAllBtn">全部启用</button>
+            <button class="btn btn--xs" type="button" id="mgrInvertBtn">反选</button>
+            <span class="sp"></span>
+            <button class="btn btn--primary btn--sm" type="button" id="mgrSaveBtn">保存模型配置</button>
+          </div>
+        </div>
+      </section>
+
+    </main>
+  </div>
+
+  <!-- ===== 固定 Footer：面板内执行 ===== -->
+  <footer class="dispatch-footer" id="dispatchFooter">
+    <span class="hint">任务在后台运行，进度显示在上方「运行中」。</span>
+    <button class="btn btn--primary" type="button" id="runBtn">在面板直接执行</button>
+  </footer>
+
+  <!-- ===== 全局轻量提示条 ===== -->
+  <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+</div>
+
+<!-- INLINE:scripts -->
+</body>
+</html>

@@ -7,6 +7,52 @@ export function createTools({
   CUSTOM_API_PROTOCOLS,
   APP_ONLY_META,
 }) {
+  // Worker watchdog / host-verification knobs. Shared by deepseek_code, deepseek_parallel (as
+  // top-level defaults and per-task overrides) and multimodel_pipeline stages, so the wording and
+  // the bounds can never drift apart between the three tools.
+  const watchdogPropertySchemas = {
+    stallTimeoutMs: {
+      type: 'integer',
+      minimum: 0,
+      description: '0 toolCalls 静默空转熔断毫秒数：这段时间内既没有工具调用也没有任何进展就判定 worker 卡死并立即中止，归为 stall_timeout 进入通道冷却并自动故障切换（默认 60000，传 0 禁用）。',
+    },
+    softDeadlineMs: {
+      type: 'integer',
+      minimum: 0,
+      description: '软截止提前量（ms）：硬超时前多久先给出「即将超时」警告，最多为 timeoutMs/3（默认 30000）。',
+    },
+    graceExtensionMs: {
+      type: 'integer',
+      minimum: 0,
+      description: '活跃宽限总量（ms）：worker 仍在持续输出时，硬超时每次延后 15s，累计不超过这个值（默认 60000，0 表示不宽限）。',
+    },
+    maxToolCalls: {
+      type: 'integer',
+      minimum: 0,
+      description: '单任务工具调用次数预算：达到后判定 budget_exceeded 并中止，防止 agent 死循环（默认 0 不限）。',
+    },
+  }
+  const verifyPropertySchemas = {
+    verifyCmd: {
+      description: '宿主侧验证命令（在宿主进程执行，绕开 worker 沙箱的 spawn EPERM）：runHostVerification 的入参，字符串或字符串数组。',
+      anyOf: [
+        { type: 'string' },
+        { type: 'array', items: { type: 'string' }, minItems: 1 },
+      ],
+    },
+    verifyTimeoutMs: {
+      type: 'integer',
+      minimum: 0,
+      description: '单条验证命令的超时（ms，默认 120000）。',
+    },
+    autoFixRounds: {
+      type: 'integer',
+      minimum: 0,
+      maximum: 3,
+      description: '验证失败后自动带 sessionId 返工的最大轮数（0..3，默认 0 不返工）。',
+    },
+  }
+
   return [
     {
       name: 'multimodel_panel',
@@ -124,6 +170,8 @@ export function createTools({
             },
           },
           autoFallback: { type: 'boolean', description: 'Automatically switch to another non-official channel with an equivalent model on 402/429/5xx before any tool call (default true).' },
+          ...watchdogPropertySchemas,
+          ...verifyPropertySchemas,
         },
         required: ['workDir'],
         additionalProperties: false,
@@ -144,6 +192,9 @@ export function createTools({
             enum: ['shared', 'worktree'],
             description: 'Workspace isolation mode for parallel subagents: shared (default, smart allowPaths attribution) or worktree (isolated git worktree per subagent).',
           },
+          // Top-level defaults for every subagent; a per-task value always wins.
+          ...watchdogPropertySchemas,
+          ...verifyPropertySchemas,
           tasks: {
             type: 'array',
             minItems: 1,
@@ -186,12 +237,95 @@ export function createTools({
                   },
                 },
                 autoFallback: { type: 'boolean', description: 'Automatically switch to another non-official channel with an equivalent model on 402/429/5xx (default true).' },
+                ...watchdogPropertySchemas,
+                ...verifyPropertySchemas,
               },
               additionalProperties: false,
             },
           },
         },
         required: ['tasks'],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: 'multimodel_pipeline',
+      description:
+        'Run a multi-stage pipeline (single worker dispatch -> parallel batch -> host-side verification) inside ONE background job, so the main model does not have to babysit a sequence of dispatches. Each stage is kind=single (one worker, full fallback/watchdog/verification support), kind=parallel (a concurrent batch across subagents) or kind=verify (commands executed in the host process, bypassing the worker sandbox spawn EPERM). Later stages can reference earlier results with {{prev.final}} / {{prev.changed}} / {{stages.<id>.final}} placeholders. With async=true it returns a jobId immediately and the run is tracked by multimodel_jobs (status/result/wait/cancel).',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          name: { type: 'string', description: '流水线名称（默认 pipeline），写进 job 摘要与报告。' },
+          defaultWorkDir: { type: 'string', description: '阶段未指定 workDir 时使用的默认项目目录。' },
+          stopOnFailure: { type: 'boolean', description: '任一阶段失败后是否短路后续阶段（默认 true）。' },
+          async: { type: 'boolean', description: 'true：立即返回 jobId，用 multimodel_jobs action=wait/status/result/cancel 跟进；false（默认）：同步等待全部阶段结束并返回汇总。' },
+          stages: {
+            type: 'array',
+            minItems: 1,
+            maxItems: 12,
+            description: '按顺序执行的阶段列表（1..12 项）。可用 {{prev.final}} / {{prev.changed}} / {{prev.ok}} / {{prev.error}} 或 {{stages.<id>.final}} 引用前面阶段的结果。',
+            items: {
+              type: 'object',
+              properties: {
+                id: { type: 'string', description: '阶段 id（默认 stage-N），供 {{stages.<id>.*}} 占位符引用。' },
+                name: { type: 'string', description: '阶段名（默认与 id 相同）。' },
+                kind: {
+                  type: 'string',
+                  enum: ['single', 'parallel', 'verify'],
+                  description: 'single：派一个 worker；parallel：并发派多个子任务；verify：在宿主进程执行验证命令（不派 worker，绕开沙箱 spawn EPERM）。',
+                },
+                workDir: { type: 'string', description: '该阶段的工作目录（默认继承 defaultWorkDir）。' },
+                task: { type: 'string', description: 'kind=single 的任务描述（支持占位符）；kind=verify 时可留空。' },
+                taskFile: { type: 'string', description: 'kind=single：任务文件路径（覆盖 task）。' },
+                role: { type: 'string', description: 'kind=single：报告/历史里显示的角色名。' },
+                tasks: {
+                  type: 'array',
+                  minItems: 1,
+                  maxItems: 8,
+                  description: 'kind=parallel 的子任务列表：每项是任务字符串，或带 task / route / model / allowPaths 等字段的对象。',
+                  items: {
+                    anyOf: [
+                      { type: 'string' },
+                      { type: 'object', additionalProperties: true },
+                    ],
+                  },
+                },
+                maxConcurrency: { type: 'integer', description: 'kind=parallel：并发上限（1-8，默认 4）。' },
+                isolate: { type: 'string', enum: ['shared', 'worktree'], description: 'kind=parallel：工作区隔离方式（默认 shared）。' },
+                continueOnFailure: { type: 'boolean', description: '该阶段失败后是否仍继续后续阶段（默认 false）。' },
+                route: { type: 'string', description: 'kind=single：通道 route id（或 auto）。' },
+                model: { type: 'string', description: 'kind=single：模型 id。' },
+                thinkingEffort: { type: 'string', description: 'kind=single：思考强度。' },
+                contextWindow: { type: 'integer', description: 'kind=single：上下文窗口覆盖（tokens）。' },
+                sessionId: { type: 'string', description: 'kind=single：续跑已有 session。' },
+                dryRun: { type: 'boolean', description: 'kind=single：只校验配置，不调用模型。' },
+                noContract: { type: 'boolean', description: 'kind=single：不追加 worker 契约。' },
+                timeoutMs: { type: 'integer', description: 'kind=single：worker 硬超时（默认 600000，最大 7200000）。' },
+                fallback: {
+                  type: 'array',
+                  description: 'kind=single：故障切换候选通道（402/429/5xx，零工具调用时生效）。',
+                  items: {
+                    type: 'object',
+                    properties: {
+                      route: { type: 'string' },
+                      model: { type: 'string' },
+                      thinkingEffort: { type: 'string' },
+                      contextWindow: { type: 'integer' },
+                    },
+                    required: ['route'],
+                    additionalProperties: true,
+                  },
+                },
+                autoFallback: { type: 'boolean', description: 'kind=single：是否自动切换同模型的其他通道（默认 true）。' },
+                ...watchdogPropertySchemas,
+                ...verifyPropertySchemas,
+              },
+              required: ['kind'],
+              additionalProperties: false,
+            },
+          },
+        },
+        required: ['stages'],
         additionalProperties: false,
       },
     },

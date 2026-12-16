@@ -85,6 +85,20 @@ import {
   writeWorkbuddyVaultEntry,
 } from './src/accounts/connector-auth.mjs'
 import { createTools } from './src/mcp/tools-schema.mjs'
+// Two self-contained subsystems, extracted to keep this file focused on the MCP surface:
+// quota providers (src/quota/providers.mjs) and the route model manager
+// (src/routes/model-manager.mjs). Both are factories fed with the server-scope state below.
+import { createQuotaProviders } from './src/quota/providers.mjs'
+import { createRouteModelManager } from './src/routes/model-manager.mjs'
+// Worker-run hardening + orchestration modules, all zero-dependency and individually tested:
+//   src/worker/watchdog.mjs     - soft deadline, silent-stall breaker, tool-call budget
+//   src/worker/verifier.mjs     - host-side verification with bounded auto-repair
+//   src/jobs/pipeline-runner.mjs - multi-stage pipeline engine (single / parallel / verify)
+//   src/ui/panel-loader.mjs     - assembles resources/panel/ into the self-contained panel HTML
+import { createWorkerWatchdog, classifyWatchdogKill } from './src/worker/watchdog.mjs'
+import { runHostVerification, runVerifyAndAutoFix } from './src/worker/verifier.mjs'
+import { normalizePipelineSpec, runPipeline } from './src/jobs/pipeline-runner.mjs'
+import { loadPanelHtml } from './src/ui/panel-loader.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 function resolveEnvPath(val, fallback) {
@@ -125,7 +139,9 @@ const SYNC_SCRIPT = SYNC_RUNNER.script
 const SYNC_MODE = SYNC_RUNNER.mode
 
 const PROTOCOL_VERSION = '2025-06-18'
-const PANEL_PATH = resolveEnvPath(process.env.NEON_DSH_PANEL_HTML, path.join(__dirname, 'resources', 'panel.html'))
+const BASE_DIR = __dirname
+const PANEL_DIR = path.join(BASE_DIR, 'resources', 'panel')
+const PANEL_PATH = resolveEnvPath(process.env.NEON_DSH_PANEL_HTML, path.join(BASE_DIR, 'resources', 'panel.html'))
 const UI_RESOURCE_URI = 'ui://antigravity-connect-multimodel/panel.html'
 const RESOURCE_MIME = 'text/html;profile=mcp-app'
 const SERVER_INFO = { name: 'antigravity-connect-multimodel', version: '1.7.0' }
@@ -135,6 +151,23 @@ const MAX_HISTORY = 30
 const MAX_RECENT_JOBS = 10
 const MAX_JOB_RESULTS = 50
 const JOB_POLL_INTERVAL_MS = 800
+// ---------- worker watchdog / verification defaults ----------
+// A worker that logged NO tool call and produced no progress for this long is dead, not slow:
+// killing it fast (`reason: 'stall_timeout'`) spends a fraction of the hard timeout and frees the
+// dispatch for the automatic failover. 0 disables the breaker.
+const WATCHDOG_DEFAULT_STALL_TIMEOUT_MS = 60_000
+// Warning lead time before the hard deadline (clamped by the watchdog to timeout/3).
+const WATCHDOG_DEFAULT_SOFT_DEADLINE_MS = 30_000
+// Total extra budget granted, 15s at a time, to a run that is still producing output.
+const WATCHDOG_DEFAULT_GRACE_EXTENSION_MS = 60_000
+// Tool-call budget for one task; 0 = unlimited.
+const WATCHDOG_DEFAULT_MAX_TOOL_CALLS = 0
+// Window between the SIGINT that asks a killed worker to flush its recovered report and the hard
+// process-tree kill.
+const WATCHDOG_KILL_GRACE_MS = 3_000
+// Host-side verification: per-command deadline and the hard cap on auto-repair rounds.
+const VERIFY_DEFAULT_TIMEOUT_MS = 120_000
+const VERIFY_MAX_AUTO_FIX_ROUNDS = 3
 const QUOTA_SAMPLE_TIMEOUT_MS = 4000
 // Per-account deadline for a real-time WorkBuddy meter query. One slow account must not
 // hold the whole quota panel (the panel caches for 15s and probes with a 4s budget).
@@ -313,6 +346,22 @@ function registerJob(job) {
 // still takes the whole worker process tree down.
 function cancelJob(jobId, killer) {
   return cancelStoredJob(jobId, typeof killer === 'function' ? killer : killProcessTree)
+}
+
+// A pipeline job owns no child process: the worker it is waiting on lives in a `single`/`parallel`
+// sub-job. Cancelling the pipeline therefore has to cancel the sub-jobs first, or the in-flight
+// stage would keep running (and keep burning quota) after the user asked it to stop.
+function cancelJobDeep(jobId) {
+  const job = ACTIVE_JOBS.get(String(jobId || '').trim())
+  if (job && job.kind === 'pipeline' && Array.isArray(job.subJobIds)) {
+    for (const subId of job.subJobIds) {
+      const sub = ACTIVE_JOBS.get(subId)
+      if (sub && sub.status === 'running') {
+        try { cancelJob(subId) } catch {}
+      }
+    }
+  }
+  return cancelJob(jobId)
 }
 
 // ---------- per-route health / cooldown breaker (src/routes/health-cooldown.mjs) ----------
@@ -1009,847 +1058,43 @@ function listRoutes() {
 }
 
 // ---------- quota ----------
-
-function readCredentialFile() {
-  const file = path.join(effectiveDshHome(), '.credentials.yaml')
-  if (!fs.existsSync(file)) return null
-  const yaml = loadYaml()
-  if (!yaml) return null
-  try { return yaml.parse(fs.readFileSync(file, 'utf8')) } catch { return null }
-}
-
-async function withTimeout(fn, ms = 8000) {
-  const ctl = new AbortController()
-  const timer = setTimeout(() => ctl.abort(), ms)
-  try { return await fn(ctl.signal) } finally { clearTimeout(timer) }
-}
-
-// Resolve with the promise value, or null once `ms` elapses (never rejects).
-function withDeadline(promise, ms) {
-  return new Promise((resolve) => {
-    let settled = false
-    const timer = setTimeout(() => {
-      if (settled) return
-      settled = true
-      resolve(null)
-    }, ms)
-    Promise.resolve(promise).then(
-      (value) => {
-        if (settled) return
-        settled = true
-        clearTimeout(timer)
-        resolve(value === undefined ? null : value)
-      },
-      () => {
-        if (settled) return
-        settled = true
-        clearTimeout(timer)
-        resolve(null)
-      },
-    )
-  })
-}
-
-/** Every DSH home a WorkBuddy vault / account file may live in, desktop home first. */
-function workbuddyHomeList() {
-  const homes = []
-  for (const home of [DESKTOP_HOME, STANDALONE_DSH_HOME]) {
-    if (typeof home === 'string' && home !== '' && !homes.includes(home)) homes.push(home)
-  }
-  return homes
-}
-
-/**
- * Canonical identity of one WorkBuddy account across every source that can describe it
- * (vault entry, pool account, `.workbuddy-accounts.json` row, desktop / CLI live row).
- *
- * The vault account id is the shared key when the row carries an identity (`uin` / `uid` /
- * `nickname`), because the same account is named differently by each store (pool
- * `wb_…` id, vault 24-hex id, desktop numeric id). A row without any identity falls back
- * to its own accountId.
- */
-function workbuddyIdentityKey(account) {
-  const src = account && typeof account === 'object' ? account : {}
-  const hasIdentity = ['uin', 'uid', 'nickname'].some((key) => {
-    const value = src[key]
-    return (typeof value === 'string' && value.trim() !== '') || (typeof value === 'number' && Number.isFinite(value))
-  })
-  if (hasIdentity) return 'vault:' + workbuddyVaultAccountId(src)
-  const id = src.accountId === undefined || src.accountId === null ? '' : String(src.accountId).trim()
-  return id === '' ? 'vault:' + workbuddyVaultAccountId(src) : 'id:' + id
-}
-
-function workbuddyRegionKey(value) {
-  return normalizeWorkbuddyRegion(value) || 'cn'
-}
-
-/** The pool's `accounts` may be a map or an array; normalise to a map keyed by account id. */
-function workbuddyPoolAccountMap(pool) {
-  const out = {}
-  if (!pool || typeof pool !== 'object') return out
-  if (Array.isArray(pool.accounts)) {
-    for (const [index, row] of pool.accounts.entries()) {
-      if (!row || typeof row !== 'object') continue
-      out[String(row.accountId || row.uid || `index-${index}`)] = row
-    }
-    return out
-  }
-  if (pool.accounts && typeof pool.accounts === 'object') {
-    for (const [id, row] of Object.entries(pool.accounts)) {
-      if (row && typeof row === 'object') out[id] = row
-    }
-  }
-  return out
-}
-
-/** Identity fields of an account, as the display rows carry them. */
-function workbuddyIdentityFields(account) {
-  const src = account && typeof account === 'object' ? account : {}
-  const out = {}
-  for (const key of ['uid', 'nickname', 'uin']) {
-    if (typeof src[key] === 'string' && src[key] !== '') out[key] = src[key]
-    else if (typeof src[key] === 'number' && Number.isFinite(src[key])) out[key] = String(src[key])
-  }
-  return out
-}
-
-/** Package rows from the pool cache, in the shape the panel already renders. */
-function workbuddyCachedPackages(cached) {
-  return (Array.isArray(cached.packages) ? cached.packages : []).map((p) => ({
-    name: p.packageName, remain: p.remain, size: p.size, monthly: !!p.monthly,
-    expiresAtMs: p.expiresAtMs || null, refreshAtMs: p.refreshAtMs || null,
-  }))
-}
-
-/**
- * Remaining quota for the WorkBuddy pool, measured against the upstream billing meter.
- *
- * Sources, in precedence order:
- *   1. the shared credential vault (`<DSH home>/workbuddy-vault/<region>/*.json`) — the same
- *      store `dsh-connect-workbuddy` and `dsh` dispatch read, and the only one that holds the
- *      tokens a real-time query needs;
- *   2. the DSH desktop HTTP endpoint, then the connector CLI (`status --json`) — a running
- *      desktop answers without us re-querying the meter;
- *   3. the pool file's cached `credits` (`<DSH home>/.workbuddy-pool.cn.json`), which only
- *      describes the moment of the last sign-in.
- *
- * Accounts recorded by a native login but missing from the vault are written back into it
- * (`backfilled`) so the connector stops ignoring an account this server already knows.
- * Per-account query failures are reported, never fatal.
- */
-async function quotaWorkbuddy() {
-  // Effective-home resolution so app-only imported credentials are readable in standalone mode.
-  const file = connectorCredentialFile('workbuddy')
-  const poolExists = !!file && fs.existsSync(file)
-  let j = {}
-  if (poolExists) {
-    try {
-      const parsed = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''))
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) j = parsed
-    } catch { j = {} }
-  }
-  const credits = j.credits && typeof j.credits === 'object' && !Array.isArray(j.credits) ? j.credits : {}
-  const poolAccounts = workbuddyPoolAccountMap(j)
-
-  // -- 1) cached credit rows from the pool file (pre-vault source, kept as the last resort) --
-  const cachedRows = Object.entries(credits).map(([id, v]) => {
-    const account = poolAccounts[id] || {}
-    const cached = v && typeof v === 'object' && v.credits && typeof v.credits === 'object' ? v.credits : {}
-    return {
-      accountId: id,
-      accountName: account.accountName || account.nickname || null,
-      ...workbuddyIdentityFields(account),
-      region: workbuddyRegionKey(account.region),
-      total: typeof cached.total === 'number' ? cached.total : null,
-      atMs: (v && v.atMs) || null,
-      expiringSoon: cached.expiringSoon ?? null,
-      nearestExpiryMs: cached.nearestExpiryMs ?? null,
-      packages: workbuddyCachedPackages(cached),
-      source: 'pool-cache',
-      cached: true,
-    }
-  })
-
-  // -- 2) the shared credential vault, read from every home (newer local write wins) --
-  const vaultAccounts = []
-  const vaultFiles = []
-  const vaultErrors = []
-  const vaultById = new Map()
-  for (const dshHome of workbuddyHomeList()) {
-    const read = readWorkbuddyVaultAccounts({ dshHome })
-    for (const entry of read.accounts) {
-      const previous = vaultById.get(entry.accountId)
-      if (previous && (previous.refreshedAtMs || 0) >= (entry.refreshedAtMs || 0)) continue
-      vaultById.set(entry.accountId, { ...entry, dshHome })
-    }
-    for (const error of read.errors || []) vaultErrors.push(error)
-  }
-  for (const entry of vaultById.values()) {
-    vaultAccounts.push(entry)
-    if (entry.vaultFile) vaultFiles.push(entry.vaultFile)
-  }
-
-  // -- 3) accounts a native login recorded in `.workbuddy-accounts.json` only --
-  const accountsFile = workbuddyAccountsFile()
-  const accountsDoc = readConnectorCredentialJson(accountsFile)
-  const recordedAccounts = Array.isArray(accountsDoc && accountsDoc.accounts)
-    ? accountsDoc.accounts.filter((row) => row && typeof row === 'object')
-    : []
-  const backfilled = []
-  const vaultKeys = new Set(vaultAccounts.map((account) => workbuddyIdentityKey(account)))
-  for (const row of recordedAccounts) {
-    if (String(row.accessToken || '') === '') continue
-    const key = workbuddyIdentityKey(row)
-    if (vaultKeys.has(key)) continue
-    // The vault is what the connector scans: an account known only to this file has to be
-    // written there or the connector keeps reporting an empty pool.
-    try {
-      const written = writeWorkbuddyVaultEntry({
-        dshHome: path.dirname(accountsFile),
-        region: workbuddyRegionKey(row.region),
-        account: row,
-      })
-      vaultAccounts.push({
-        ...row,
-        route: 'workbuddy',
-        accountId: written.accountId,
-        region: written.region,
-        source: 'backfill',
-        vaultFile: written.file,
-      })
-      vaultKeys.add(key)
-      backfilled.push(written.file)
-    } catch (error) {
-      vaultErrors.push({ path: accountsFile, accountId: row.accountId || null, error: String((error && error.message) || error) })
-    }
-  }
-
-  // -- 4) probe the meter for every account we hold a token for (one failure is not fatal) --
-  const candidates = new Map()
-  const addCandidate = (row) => {
-    if (!row || typeof row !== 'object') return
-    const accessToken = typeof row.accessToken === 'string' ? row.accessToken.trim() : ''
-    if (accessToken === '') return
-    const key = workbuddyIdentityKey(row)
-    const existing = candidates.get(key)
-    if (!existing) {
-      candidates.set(key, {
-        key,
-        accountId: row.accountId === undefined || row.accountId === null ? null : String(row.accountId),
-        accountName: row.accountName || row.nickname || row.uin || row.uid || null,
-        ...workbuddyIdentityFields(row),
-        region: workbuddyRegionKey(row.region),
-        ...typeof row.domain === 'string' && row.domain !== '' ? { domain: row.domain } : {},
-        accessToken,
-      })
-      return
-    }
-    // The vault copy is the refreshed one: its token, domain and region win, while a
-    // human-facing accountId from the pool / account file is kept for display.
-    if (row.source === 'vault' || row.source === 'backfill' || row.vaultFile) {
-      existing.accessToken = accessToken
-      existing.region = workbuddyRegionKey(row.region)
-      if (existing.domain === undefined && typeof row.domain === 'string' && row.domain !== '') existing.domain = row.domain
-    }
-    if (!existing.accountId && row.accountId) existing.accountId = String(row.accountId)
-    if (!existing.accountName && (row.accountName || row.nickname)) existing.accountName = row.accountName || row.nickname
-    for (const [field, value] of Object.entries(workbuddyIdentityFields(row))) {
-      if (existing[field] === undefined) existing[field] = value
-    }
-  }
-  for (const row of Object.values(poolAccounts)) addCandidate(row)
-  for (const row of recordedAccounts) addCandidate(row)
-  for (const row of vaultAccounts) addCandidate(row)
-
-  const probes = await Promise.all([...candidates.values()].map(async (candidate) => {
-    const result = await withDeadline(
-      fetchWorkbuddyAccountCredits({
-        accountId: candidate.accountId,
-        accessToken: candidate.accessToken,
-        region: candidate.region,
-        ...candidate.domain === undefined ? {} : { domain: candidate.domain },
-      }),
-      QUOTA_WORKBUDDY_ACCOUNT_TIMEOUT_MS,
-    )
-    return { candidate, result }
-  }))
-  const measuredRows = []
-  // Accounts we hold a token for but could not measure: still real accounts, so they are
-  // listed (with `total: null`) instead of vanishing from the pool count.
-  const unmeasuredRows = []
-  const fetchErrors = vaultErrors.slice()
-  for (const { candidate, result } of probes) {
-    const failure = !result ? '实时额度查询超时' : (result.ok !== true ? (result.error || '实时额度查询失败') : null)
-    if (failure !== null) {
-      fetchErrors.push({ accountId: candidate.accountId, accountName: candidate.accountName, error: failure })
-      unmeasuredRows.push({
-        accountId: candidate.accountId,
-        accountName: candidate.accountName,
-        ...workbuddyIdentityFields(candidate),
-        region: candidate.region,
-        total: null,
-        packages: [],
-        expiringSoon: null,
-        nearestExpiryMs: null,
-        atMs: null,
-        measured: false,
-        selected: false,
-        source: 'vault',
-        key: candidate.key,
-        error: failure,
-      })
-      continue
-    }
-    measuredRows.push({
-      accountId: candidate.accountId,
-      accountName: candidate.accountName,
-      ...workbuddyIdentityFields(candidate),
-      region: result.region || candidate.region,
-      total: result.total,
-      packages: (Array.isArray(result.packages) ? result.packages : []).map((p) => ({
-        name: p.packageName, remain: p.remain, size: p.size, monthly: !!p.monthly,
-        expiresAtMs: p.expiresAtMs || null, refreshAtMs: p.refreshAtMs || null,
-      })),
-      expiringSoon: result.expiringSoon,
-      nearestExpiryMs: result.nearestExpiryMs ?? null,
-      atMs: result.atMs,
-      measured: true,
-      selected: false,
-      source: 'vault',
-      key: candidate.key,
-    })
-  }
-
-  // -- 5) a running desktop (or its connector CLI) as a second opinion / fallback answer --
-  let live = null
-  let liveSource = 'local'
-  try {
-    live = await withTimeout(async (signal) => {
-      const r = await fetch(WEB_BASE + '/plugins/dsh-connect-workbuddy/account-credits', { signal })
-      if (!r.ok) return null
-      const lj = await r.json()
-      if (!Array.isArray(lj.accounts)) return null
-      return lj.accounts.map((a) => ({ accountId: a.id, accountName: a.accountName, total: a.credits, selected: !!a.selected, nearestExpiryMs: a.nearestExpiryMs, expiringSoon: a.expiringSoon }))
-    }, 2000)
-    if (live && live.length) liveSource = 'desktop'
-  } catch { live = null }
-
-  // Desktop not running? Query upstream directly via dsh-connect-workbuddy CLI (no GUI needed).
-  const wbBin = getWorkbuddyBin()
-  if (!live && fs.existsSync(wbBin)) {
-    try {
-      const cliData = await new Promise((resolve) => {
-        const child = spawn(process.execPath, [wbBin, 'status', '--json'], {
-          windowsHide: true,
-          stdio: ['ignore', 'pipe', 'pipe'],
-          env: { ...process.env, DSH_HOME: DESKTOP_HOME },
-        })
-        let out = ''
-        const t = setTimeout(() => { killProcessTree(child); resolve(null) }, 8000)
-        child.stdout.on('data', (d) => { out += d.toString('utf8') })
-        child.on('error', () => { clearTimeout(t); resolve(null) })
-        child.on('close', () => {
-          clearTimeout(t)
-          try { resolve(JSON.parse(out.trim())) } catch { resolve(null) }
-        })
-      })
-      if (cliData && cliData.status === 'signed-in') {
-        const reg = (cliData.regions && (cliData.regions.cn && cliData.regions.cn.status === 'signed-in' ? cliData.regions.cn : cliData.regions.global)) || cliData
-        if (typeof reg.credits === 'number') {
-          live = [{
-            accountId: reg.accountId || cliData.accountId || null,
-            accountName: reg.accountName || reg.nickname || cliData.accountName || null,
-            total: reg.credits,
-            selected: true,
-            accessTokenExpires: reg.accessTokenExpires || cliData.accessTokenExpires || null,
-          }]
-          liveSource = 'cli'
-        }
-      }
-    } catch {}
-  }
-
-  const liveRows = Array.isArray(live) ? live : []
-  if (!poolExists && !measuredRows.length && !liveRows.length && !vaultAccounts.length) {
-    return { ok: false, error: '未找到 WorkBuddy 池文件' }
-  }
-
-  // -- 6) merge by identity, realtime meter first, live desktop/CLI next, cache last --
-  const merged = []
-  const byKey = new Map()
-  const byId = new Map()
-  const byName = new Map()
-  const findRow = (row) => {
-    if (row.key && byKey.has(row.key)) return byKey.get(row.key)
-    const id = row.accountId === undefined || row.accountId === null ? '' : String(row.accountId).trim()
-    if (id !== '' && byId.has(id)) return byId.get(id)
-    const name = row.accountName ? String(row.accountName) : ''
-    if (name !== '' && byName.has(name)) return byName.get(name)
-    return null
-  }
-  const putRow = (row) => {
-    const existing = findRow(row)
-    if (!existing) {
-      const copy = { ...row }
-      merged.push(copy)
-      if (copy.key) byKey.set(copy.key, copy)
-      const id = copy.accountId === undefined || copy.accountId === null ? '' : String(copy.accountId).trim()
-      if (id !== '') byId.set(id, copy)
-      if (copy.accountName) byName.set(String(copy.accountName), copy)
-      return copy
-    }
-    // A later (weaker) layer may only fill gaps: a measured number is never overwritten.
-    for (const field of ['accountId', 'accountName', 'uid', 'nickname', 'uin', 'region']) {
-      const value = row[field]
-      if ((existing[field] === null || existing[field] === undefined || existing[field] === '')
-        && value !== null && value !== undefined && value !== '') existing[field] = value
-    }
-    if (row.selected) existing.selected = true
-    if (!existing.measured && existing.cached && row.cached !== true) {
-      existing.total = row.total
-      existing.atMs = row.atMs ?? null
-      existing.expiringSoon = row.expiringSoon ?? null
-      existing.nearestExpiryMs = row.nearestExpiryMs ?? null
-      existing.packages = row.packages || []
-      existing.source = row.source
-      existing.cached = false
-    } else if (typeof existing.total !== 'number' && typeof row.total === 'number') {
-      existing.total = row.total
-      existing.atMs = row.atMs ?? existing.atMs ?? null
-      existing.expiringSoon = row.expiringSoon ?? existing.expiringSoon ?? null
-      existing.nearestExpiryMs = row.nearestExpiryMs ?? existing.nearestExpiryMs ?? null
-      if (Array.isArray(row.packages) && row.packages.length) existing.packages = row.packages
-    } else if ((!existing.packages || !existing.packages.length) && Array.isArray(row.packages) && row.packages.length) {
-      existing.packages = row.packages
-    }
-    if (!existing.key && row.key) {
-      existing.key = row.key
-      byKey.set(row.key, existing)
-    }
-    return existing
-  }
-  for (const row of measuredRows) putRow(row)
-  for (const row of liveRows) putRow({ ...row, source: liveSource })
-  for (const row of unmeasuredRows) putRow(row)
-  for (const row of cachedRows) putRow(row)
-
-  // What counts towards accountCount / totalCredits: everything when the meter answered;
-  // otherwise the live answer (a cached row that the live answer did not mention cannot be
-  // proven to be another account, so it must not inflate the sum); else the cache itself.
-  let counted = merged
-  if (!measuredRows.length && liveRows.length) counted = merged.filter((row) => !row.cached)
-  if (!counted.length) counted = merged
-  const totalCredits = counted.reduce((sum, a) => sum + (typeof a.total === 'number' ? a.total : 0), 0)
-  const source = measuredRows.length ? 'vault' : liveSource
-  // Internal merge plumbing, not part of the tool contract.
-  for (const row of merged) { delete row.key; delete row.cached }
-  for (const row of measuredRows) { delete row.key; delete row.cached }
-
-  const result = {
-    ok: true,
-    accountCount: counted.length,
-    totalCredits,
-    accounts: counted,
-    allAccounts: merged,
-    rotation: j.rotation || null,
-    live: measuredRows.length ? counted : (liveRows.length ? counted : live),
-    liveSource: source,
-    credentialFile: file,
-    measuredCount: measuredRows.length,
-    measured: measuredRows,
-    backfilled,
-    vaultFiles,
-    vaultAccountCount: vaultAccounts.length,
-    errors: fetchErrors,
-  }
-  if (typeof totalCredits === 'number' && totalCredits > 0) clearRouteCooldown('workbuddy')
-  return result
-}
-
-async function quotaTrae() {
-  // Effective-home resolution so app-only imported credentials are readable in standalone mode.
-  const file = connectorCredentialFile('trae')
-  if (!fs.existsSync(file)) return { ok: false, error: '未找到 Trae 凭据' }
-  const j = JSON.parse(fs.readFileSync(file, 'utf8'))
-  // History may hold several rows for one account (one per token refresh): collapse them first,
-  // otherwise every stale copy adds its quota to the total.
-  const creds = dedupeTraeCredentials(traeCredentialList(j)).filter((c) => c && c.accessToken)
-  if (!creds.length) return { ok: false, error: 'Trae 凭据为空' }
-
-  const perAccount = await Promise.all(creds.map(async (c, idx) => {
-    const host = (c.host || 'https://api.trae.cn').replace(/\/$/, '')
-    const name = c.accountName || c.userId || `账号 ${idx + 1}`
-    return await withTimeout(async (signal) => {
-      const r = await fetch(host + '/trae/api/v2/pay/web_user_ent_usage', {
-        method: 'POST',
-        signal,
-        headers: {
-          Authorization: 'Cloud-IDE-JWT ' + c.accessToken,
-          'Content-Type': 'application/json',
-          'User-Agent': 'Mozilla/5.0',
-          Origin: 'https://www.trae.cn',
-          Referer: 'https://www.trae.cn/',
-        },
-        body: JSON.stringify({ require_usage: true }),
-      })
-      if (!r.ok) return { ok: false, accountName: name, error: 'HTTP ' + r.status }
-      const d = await r.json()
-      const categories = (d.credit_category_summaries || []).map((x) => ({
-        remaining: x.remaining_credits, quota: x.quota_credits,
-        earliestExpireMs: x.earliest_expire_time_ms, earliestExpiring: x.earliest_expiring_credits,
-      }))
-      return {
-        ok: true,
-        accountName: name,
-        totalBalance: d.total_balance ?? null,
-        totalQuota: d.total_quota ?? null,
-        used: d.usage_summary ? d.usage_summary.consumed_amount : null,
-        ratio: d.usage_summary ? d.usage_summary.consumption_ratio : null,
-        earliestExpireMs: (categories[0] && categories[0].earliestExpireMs) || null,
-        categories,
-        packs: (d.user_entitlement_pack_list || []).slice(0, 8).map((x) => ({
-          name: x.display_desc || x.pack_name || x.name || null,
-          remain: x.remaining_credits ?? x.remain ?? null,
-          total: x.total_credits ?? x.total ?? null,
-          expireAtMs: x.expire_time ?? x.expire_at_ms ?? null,
-        })),
-      }
-    }, 8000).catch((err) => ({ ok: false, accountName: name, error: String(err && err.message || err) }))
-  }))
-
-  const okList = perAccount.filter((a) => a.ok)
-  if (!okList.length) {
-    return { ok: false, accountCount: perAccount.length, accounts: perAccount, error: perAccount[0].error || 'Trae 查询失败' }
-  }
-  const totalBalance = okList.reduce((s, a) => s + (typeof a.totalBalance === 'number' ? a.totalBalance : 0), 0)
-  const totalQuota = okList.reduce((s, a) => s + (typeof a.totalQuota === 'number' ? a.totalQuota : 0), 0)
-  const used = okList.reduce((s, a) => s + (typeof a.used === 'number' ? a.used : 0), 0)
-  const first = okList[0]
-  const result = {
-    ok: true,
-    accountCount: perAccount.length,
-    accountName: first.accountName,
-    totalBalance,
-    totalQuota,
-    used,
-    ratio: totalQuota > 0 ? used / totalQuota : first.ratio,
-    categories: first.categories,
-    packs: first.packs,
-    accounts: perAccount,
-  }
-  if (typeof totalBalance === 'number' && totalBalance > 0) clearRouteCooldown('trae')
-  return result
-}
-
-async function quotaApikey() {
-  let key = process.env.DEEPSEEK_API_KEY
-  if (!key) {
-    const cred = readCredentialFile()
-    key = cred && cred.refs && cred.refs.DEEPSEEK_API_KEY
-  }
-  if (!key) return { ok: false, error: '没有 DEEPSEEK_API_KEY' }
-  return await withTimeout(async (signal) => {
-    const r = await fetch('https://api.deepseek.com/user/balance', {
-      headers: { Authorization: 'Bearer ' + key }, signal,
-    })
-    if (!r.ok) return { ok: false, error: 'HTTP ' + r.status }
-    const d = await r.json()
-    return { ok: true, isAvailable: !!d.is_available, balances: d.balance_infos || [] }
-  }, 8000).catch((err) => ({ ok: false, error: String(err && err.message || err) }))
-}
-
-async function quotaAccount() {
-  const cred = readCredentialFile()
-  const token = cred && cred.records && cred.records['deepseek-account-platform/default']
-    && cred.records['deepseek-account-platform/default'].payload
-    && cred.records['deepseek-account-platform/default'].payload.token
-  if (!token) return { ok: false, error: '没有官方账号登录令牌' }
-  return await withTimeout(async (signal) => {
-    const r = await fetch('https://platform.deepseek.com/api/v0/users/get_user_summary', {
-      headers: { 'x-dsh-auth-token': token }, signal,
-    })
-    if (!r.ok) return { ok: false, error: 'HTTP ' + r.status }
-    const d = await r.json()
-    const biz = (d && d.data && d.data.biz_data) || {}
-    return {
-      ok: true,
-      normalWallets: biz.normal_wallets || [],
-      bonusWallets: biz.bonus_wallets || [],
-      totalCosts: biz.total_costs || [],
-    }
-  }, 8000).catch((err) => ({ ok: false, error: String(err && err.message || err) }))
-}
-
-async function quotaDoubao() {
-  try {
-    const dbLibDir = getDoubaoLibDir()
-    if (!fs.existsSync(dbLibDir)) return { ok: false, error: '未安装 dsh-connect-doubao' }
-    const probeFile = path.join(dbLibDir, 'cli-probe.js')
-    if (!fs.existsSync(probeFile)) return { ok: false, error: '未找到豆包 cli-probe.js' }
-    const head = fs.readFileSync(probeFile, 'utf8').slice(0, 1200)
-    const mImport = /import\s*\{([^}]+)\}\s*from\s*["']\.\/(doubao-quota-[^"']+\.js)["']/.exec(head)
-    if (!mImport) return { ok: false, error: '无法解析豆包额度模块' }
-    const map = {}
-    for (const part of mImport[1].split(',')) {
-      const m = /^\s*([A-Za-z0-9_$]+)\s+as\s+([A-Za-z0-9_$]+)\s*$/.exec(part)
-      if (m) map[m[2]] = m[1]
-    }
-    const mod = await import(pathToFileURL(path.join(dbLibDir, mImport[2])).href)
-    const loadCreds = mod[map.loadDoubaoCredentials]
-    const fetchQ = mod[map.fetchQuota]
-    if (typeof loadCreds !== 'function' || typeof fetchQ !== 'function') {
-      return { ok: false, error: '豆包额度函数不可用' }
-    }
-    const creds = loadCreds()
-    if (!creds || !creds.ok) return { ok: false, error: (creds && creds.reason) || '未登录豆包' }
-    const q = await fetchQ(creds)
-    const windows = Array.isArray(q && q.windows) ? q.windows.map((w) => ({
-      type: w.type || null,
-      label: w.label || null,
-      usedPercent: w.usedPercent ?? null,
-      remainingPercent: w.remainingPercent ?? null,
-      usedAmount: w.usedAmount ?? null,
-      totalAmount: w.totalAmount ?? null,
-      resetsAt: w.resetsAt || null,
-    })) : []
-    return {
-      ok: true,
-      plan: (q && q.plan) || null,
-      planActive: !!(q && q.planActive),
-      exhausted: !!(q && q.exhausted),
-      windows,
-    }
-  } catch (err) {
-    return { ok: false, error: String(err && err.message || err) }
-  }
-}
-
-/** The gateway a QwenWork site talks to (the same constant the device flow uses). */
-function qwenworkGateway(siteId) {
-  const site = normalizeQwenworkSiteId(siteId)
-  const entry = site === '' ? null : QWENWORK_SITES[site]
-  return entry ? entry.gateway : null
-}
-
-// Every QwenWork account this machine knows about: the one `.credentials.yaml` currently holds per
-// site, plus every account archived in `.qwenwork-pool.json`. On a duplicate the credentials
-// payload wins (that token is the one a dispatch would actually use), while the pool supplies the
-// cached plan / remaining of accounts that are not in the active slot.
-function mergedQwenworkAccounts() {
-  const home = effectiveDshHome()
-  const pool = readQwenworkPool({ dshHome: home })
-  const cred = readCredentialFile()
-  const merged = new Map()
-  for (const row of pool.accounts) {
-    merged.set(qwenworkAccountKey(row.siteId, row.accountId), { ...row, ok: null, error: null, source: 'pool' })
-  }
-  const activeKeys = {}
-  for (const site of ['cn', 'intl']) {
-    const rec = cred && cred.records && typeof cred.records === 'object' ? cred.records[`llm-qwenwork/${site}`] : null
-    const payload = rec && typeof rec === 'object' ? rec.payload : null
-    const token = payload && typeof payload.token === 'string' ? payload.token.trim() : ''
-    if (token === '') continue
-    const accountId = qwenworkAccountIdOf(payload)
-    if (accountId === '') continue
-    const key = qwenworkAccountKey(site, accountId)
-    activeKeys[site] = key
-    const prior = merged.get(key) || {}
-    merged.set(key, {
-      ...prior,
-      accountId,
-      siteId: site,
-      accountName: prior.accountName ?? null,
-      plan: prior.plan ?? null,
-      remaining: typeof prior.remaining === 'number' ? prior.remaining : null,
-      expiresAt: (payload.expiresAt || payload.expires_at) || prior.expiresAt || null,
-      payload,
-      ok: null,
-      error: null,
-      source: 'credentials',
-    })
-  }
-  return { home, pool, accounts: [...merged.values()], activeKeys }
-}
-
-// Shape the measured pool into one quota answer. `accounts` is the flat multi-account list the
-// panels render; `sites` keeps the pre-pool per-site view (the account each slot holds) so old
-// consumers keep working; `totalRemaining` sums every account, not just the active ones.
-function qwenworkQuotaResult({ accounts, activeKeys, poolFile, error = null, totalError = null }) {
-  const list = accounts.map((row) => ({
-    accountId: row.accountId,
-    accountName: row.accountName ?? null,
-    siteId: row.siteId,
-    plan: row.plan ?? null,
-    remaining: typeof row.remaining === 'number' ? row.remaining : null,
-    selected: activeKeys[row.siteId] === qwenworkAccountKey(row.siteId, row.accountId),
-    expiresAt: row.expiresAt ?? null,
-    source: row.source || null,
-    ok: row.ok !== false,
-    ...(row.ok === false && row.error ? { error: row.error } : {}),
-  }))
-  const totalRemaining = list.reduce((sum, row) => sum + (typeof row.remaining === 'number' ? row.remaining : 0), 0)
-  const sites = ['cn', 'intl'].map((siteId) => {
-    const siteRows = accounts.filter((row) => row.siteId === siteId)
-    const endpoint = qwenworkGateway(siteId)
-    if (!siteRows.length) {
-      return {
-        siteId,
-        loggedIn: false,
-        endpoint,
-        tokenExpiresAt: null,
-        accountId: null,
-        accountName: null,
-        plan: null,
-        remaining: null,
-        expiresAt: null,
-        accountCount: 0,
-      }
-    }
-    const active = siteRows.find((row) => activeKeys[siteId] === qwenworkAccountKey(siteId, row.accountId)) || siteRows[0]
-    return {
-      siteId,
-      loggedIn: true,
-      endpoint,
-      tokenExpiresAt: active.expiresAt ?? null,
-      accountId: active.accountId,
-      accountName: active.accountName ?? null,
-      plan: active.plan ?? null,
-      remaining: typeof active.remaining === 'number' ? active.remaining : null,
-      expiresAt: active.expiresAt ?? null,
-      accountCount: siteRows.length,
-      ok: active.ok !== false,
-      ...(active.ok === false && active.error ? { error: active.error } : {}),
-    }
-  })
-
-  const measured = accounts.filter((row) => row.ok === true)
-  const first = measured[0] || accounts[0] || null
-  const activeSite = first ? first.siteId : 'cn'
-  const result = {
-    ok: !totalError,
-    siteCount: new Set(list.map((row) => row.siteId)).size,
-    siteId: activeSite,
-    accountId: first ? first.accountId : null,
-    accountName: first ? first.accountName ?? null : null,
-    plan: first ? first.plan ?? null : null,
-    nextDueDate: first ? first.nextDueDate ?? null : null,
-    remaining: totalRemaining,
-    totalRemaining,
-    wallets: first ? first.wallets ?? null : null,
-    accountCount: list.length,
-    accounts: list,
-    sites,
-    poolFile,
-  }
-  if (error) result.poolError = error
-  if (totalError) result.error = totalError
-  return result
-}
-
-async function quotaQwenwork() {
-  try {
-    const { home, pool, accounts, activeKeys } = mergedQwenworkAccounts()
-    const poolFile = pool.poolFile
-    if (!accounts.length) {
-      return qwenworkQuotaResult({ accounts: [], activeKeys, poolFile, totalError: '未登录千问办公' })
-    }
-    const qwCore = getQwenworkCore()
-    if (!fs.existsSync(qwCore)) {
-      return qwenworkQuotaResult({ accounts, activeKeys, poolFile, totalError: '未安装 dsh-qwenwork-connect' })
-    }
-    const mod = await import(pathToFileURL(qwCore).href)
-    if (typeof mod.fetchAccountOverview !== 'function') {
-      return qwenworkQuotaResult({ accounts, activeKeys, poolFile, totalError: 'fetchAccountOverview 不可用' })
-    }
-
-    // Every pooled account is measured in parallel: the point of the pool is that a spent account
-    // is VISIBLE next to a healthy one, so the dispatcher can pick (and rotate to) the right one.
-    const measured = await Promise.all(accounts.map(async (row) => {
-      const endpoint = qwenworkGateway(row.siteId)
-      try {
-        const ov = await withTimeout(
-          (signal) => mod.fetchAccountOverview({ siteId: row.siteId, endpoint, token: row.payload.token, signal }),
-          8000,
-        )
-        const quota = ov && ov.quota ? ov.quota : null
-        return {
-          ...row,
-          ok: true,
-          error: null,
-          accountName: (ov && ov.user && (ov.user.name || ov.user.username)) || row.accountName || null,
-          plan: (ov && ov.plan && ov.plan.name) || row.plan || null,
-          nextDueDate: (ov && ov.plan && ov.plan.nextDueDate) || null,
-          remaining: quota && typeof quota.remaining === 'number' ? quota.remaining : row.remaining,
-          wallets: (ov && ov.wallets) || null,
-        }
-      } catch (err) {
-        return { ...row, ok: false, error: String(err && err.message || err) }
-      }
-    }))
-
-    // Write the fresh measurements back into the pool (rotation kept as-is; a site that never got a
-    // rotation entry is bootstrapped to the account its credentials slot holds, never switched).
-    try {
-      const rotation = { ...pool.rotation }
-      const rows = []
-      for (const row of measured) {
-        const next = qwenworkPoolAccountRow({
-          siteId: row.siteId,
-          payload: row.payload,
-          accountName: row.accountName,
-          remaining: typeof row.remaining === 'number' ? row.remaining : null,
-          plan: row.plan,
-          previous: pool.accounts.find((x) => x.siteId === row.siteId && x.accountId === row.accountId) || null,
-        })
-        if (next) rows.push(next)
-      }
-      for (const [site, key] of Object.entries(activeKeys)) {
-        if (!rotation[site]) rotation[site] = key
-      }
-      writeQwenworkPool({ dshHome: home, pool: { rotation, accounts: rows } })
-    } catch (err) {
-      // A failed pool refresh must not hide the measurements: report it next to them.
-      pool.writeError = String(err && err.message || err)
-    }
-
-    const failed = measured.filter((row) => row.ok !== true)
-    const totalError = measured.some((row) => row.ok === true)
-      ? null
-      : (failed[0] && failed[0].error) || '千问办公查询失败'
-    const result = qwenworkQuotaResult({ accounts: measured, activeKeys, poolFile, totalError })
-    if (pool.writeError) result.poolError = pool.writeError
-    if (result.ok && typeof result.totalRemaining === 'number' && result.totalRemaining > 0) {
-      clearRouteCooldown('qwenwork')
-    }
-    return result
-  } catch (err) {
-    return { ok: false, error: String(err && err.message || err), accounts: [], totalRemaining: 0 }
-  }
-}
-
-let QUOTA_CACHE = { at: 0, data: null }
-async function getQuota(force) {
-  if (!force && QUOTA_CACHE.data && Date.now() - QUOTA_CACHE.at < 15000) return QUOTA_CACHE.data
-  const [workbuddy, qwenwork, trae, doubao, apikey, account] = await Promise.all([
-    quotaWorkbuddy().catch((err) => ({ ok: false, error: String(err && err.message || err) })),
-    quotaQwenwork(),
-    quotaTrae(),
-    quotaDoubao(),
-    quotaApikey(),
-    quotaAccount(),
-  ])
-  const data = { fetchedAt: new Date().toISOString(), workbuddy, qwenwork, trae, doubao, apikey, account }
-  QUOTA_CACHE = { at: Date.now(), data }
-  return data
-}
-
-function doubaoRemainingAmount(q) {
-  return extractRouteQuotaNumber('doubao', q)
-}
-
-function apikeyCnyBalance(q) {
-  return extractRouteQuotaNumber('apikey', q)
-}
+//
+// The providers themselves (WorkBuddy / Trae / official API key / official account / Doubao /
+// QwenWork) live in src/quota/providers.mjs. The 15 s QUOTA_CACHE memo is module state there
+// now, so every site that used to reset it calls invalidateQuotaCache() instead.
+const {
+  readCredentialFile,
+  withTimeout,
+  workbuddyHomeList,
+  workbuddyRegionKey,
+  workbuddyPoolAccountMap,
+  quotaWorkbuddy,
+  quotaTrae,
+  quotaApikey,
+  quotaDoubao,
+  quotaQwenwork,
+  getQuota,
+  doubaoRemainingAmount,
+  apikeyCnyBalance,
+  invalidateQuotaCache,
+  quotaCacheData,
+} = createQuotaProviders({
+  DESKTOP_HOME,
+  STANDALONE_DSH_HOME,
+  WEB_BASE,
+  QUOTA_WORKBUDDY_ACCOUNT_TIMEOUT_MS,
+  connectorCredentialFile,
+  readConnectorCredentialJson,
+  workbuddyAccountsFile,
+  effectiveDshHome,
+  loadYaml,
+  getWorkbuddyBin,
+  getDoubaoLibDir,
+  getQwenworkCore,
+  killProcessTree,
+  dedupeTraeCredentials,
+  traeCredentialList,
+})
 
 // Quick single-number quota probe used to measure per-dispatch consumption.
 // Returns null (silently) when the channel is unavailable or slower than `timeoutMs`.
@@ -1950,7 +1195,7 @@ function saveApiKey(apiKey) {
     target = homeEnvFile
   }
   const wrote = upsertEnvFileVar(target, 'DEEPSEEK_API_KEY', raw)
-  QUOTA_CACHE = { at: 0, data: null }
+  invalidateQuotaCache()
   return { ok: true, path: target, replaced: wrote.replaced, created: wrote.created, masked: maskSecret(raw) }
 }
 
@@ -2022,7 +1267,7 @@ async function qwenworkLogin({ siteId, pat } = {}) {
   const pool = { archived: archivedBefore.archived, registered: null, error: archivedBefore.error }
   if (ok) {
     clearRouteCooldown('qwenwork')
-    QUOTA_CACHE = { at: 0, data: null }
+    invalidateQuotaCache()
     try {
       const cred = readCredentialFile()
       const rec = cred && cred.records && typeof cred.records === 'object' ? cred.records[`llm-qwenwork/${site}`] : null
@@ -2502,7 +1747,7 @@ function saveConnectorCredential({ route, credential } = {}) {
 
   const backupFile = writeConnectorCredentialJson(target, payload)
   clearRouteCooldown(key)
-  QUOTA_CACHE = { at: 0, data: null }
+  invalidateQuotaCache()
   return {
     ok: true,
     route: key,
@@ -2697,7 +1942,7 @@ async function accountsOAuthStart({ route, region, siteId, openBrowser } = {}) {
 
 // Connector browser sign-in step 2: poll once.
 //   - workbuddy: a completed login is persisted through the same code path as a manual
-//     import, so the pool / account files and QUOTA_CACHE agree;
+//     import, so the pool / account files and the quota cache (invalidateQuotaCache) agree;
 //   - qwenwork: a `qwo_` session (or an explicit route) polls the device token endpoint and
 //     writes the credential record into .credentials.yaml.
 async function accountsOAuthPoll({ route, loginId, region, siteId } = {}) {
@@ -2715,7 +1960,7 @@ async function accountsOAuthPoll({ route, loginId, region, siteId } = {}) {
         clearRouteCooldown('qwenwork')
         // The quota panel read .credentials.yaml earlier: drop its 15s cache so the new
         // account shows up on the very next read.
-        QUOTA_CACHE = { at: 0, data: null }
+        invalidateQuotaCache()
       },
     })
     const out = { action: 'accountsOAuthPoll', route: 'qwenwork', ...res }
@@ -2737,7 +1982,7 @@ async function accountsOAuthPoll({ route, loginId, region, siteId } = {}) {
     onAccount: (account) => {
       saved = saveConnectorCredential({ route: 'workbuddy', credential: JSON.stringify(account) })
       clearRouteCooldown('workbuddy')
-      QUOTA_CACHE = { at: 0, data: null }
+      invalidateQuotaCache()
     },
   })
   const out = { action: 'accountsOAuthPoll', route: workbuddyKey, ...res }
@@ -2775,7 +2020,7 @@ async function accountsSyncDesktop({ route } = {}) {
       if (account.tenantId) entry.tenantId = account.tenantId
       const saved = saveConnectorCredential({ route: 'trae', credential: JSON.stringify({ credentials: [entry] }) })
       clearRouteCooldown('trae')
-      QUOTA_CACHE = { at: 0, data: null }
+      invalidateQuotaCache()
       lastSaved = saved
       return { credentialFile: saved.credentialFile, accountCount: saved.accountCount }
     },
@@ -2934,7 +2179,7 @@ async function runAllCheckins({ routes, force = false } = {}) {
   }
 
   // A granted reward moves the account's balance: any cached quota is now a lie.
-  if (claimed > 0) QUOTA_CACHE = { at: 0, data: null }
+  if (claimed > 0) invalidateQuotaCache()
   const status = getCheckinStatus({ dshHome })
   return {
     ok: failed === 0,
@@ -2959,7 +2204,8 @@ function poolRowUsable(row, nowMs = Date.now()) {
 /** Measured credit totals by account id, from the last quota sweep (may be empty). */
 function measuredWorkbuddyTotals() {
   const totals = new Map()
-  const cached = QUOTA_CACHE.data && QUOTA_CACHE.data.workbuddy
+  const quotaCache = quotaCacheData()
+  const cached = quotaCache && quotaCache.workbuddy
   const rows = cached && Array.isArray(cached.allAccounts) ? cached.allAccounts : []
   for (const row of rows) {
     if (!row || typeof row.accountId !== 'string' || row.accountId === '') continue
@@ -3122,7 +2368,7 @@ function rotateSameRouteAccount(route, triedAccountIds) {
   if (!rotated.switched) return null
   tried.add(rotated.accountId)
   // The cached quota belongs to the account we just left.
-  QUOTA_CACHE = { at: 0, data: null }
+  invalidateQuotaCache()
   return rotated
 }
 
@@ -3182,7 +2428,7 @@ async function ensureHealthyQwenworkRotation() {
     })
     attempts.push({ fromAccountId: account.accountId, reason: expired ? 'expired' : 'quota-exhausted', ...rotated })
     if (rotated.switched) {
-      QUOTA_CACHE = { at: 0, data: null }
+      invalidateQuotaCache()
       return { ok: true, switched: true, attempts }
     }
   }
@@ -3217,7 +2463,7 @@ async function rotateSameRouteQwenworkAccount(triedAccountIds) {
     if (!rotated.switched) continue
     tried.add(rotated.accountId)
     // The cached quota belongs to the account we just left.
-    QUOTA_CACHE = { at: 0, data: null }
+    invalidateQuotaCache()
     return rotated
   }
   return null
@@ -3257,7 +2503,7 @@ async function switchQwenworkAccount({ siteId, accountId } = {}) {
   }
   const previous = activeQwenworkAccounts().find((account) => account.siteId === site) || null
   const saved = saveQwenworkCredentialPayload(site, target.payload)
-  QUOTA_CACHE = { at: 0, data: null }
+  invalidateQuotaCache()
   return {
     ok: true,
     action: 'qwenworkSwitchAccount',
@@ -3734,374 +2980,39 @@ function runSyncRoutes({ dryRun, discover = true } = {}) {
 }
 
 // ---------- manage route enabled models (without desktop GUI) ----------
-
-function resolveConnectorMeta(route) {
-  const { byRoute } = loadChannelRegistry()
-  const key = String(route || '').trim().toLowerCase()
-  const meta = byRoute.get(key)
-  return { key, meta, pluginId: (meta && meta.pluginId) || `dsh-connect-${key}` }
-}
-
-function readChannelsDocRaw() {
-  if (!fs.existsSync(CHANNELS_FILE)) return { version: 1, channels: [] }
-  const raw = fs.readFileSync(CHANNELS_FILE, 'utf8').replace(/^\uFEFF/, '')
-  return JSON.parse(raw)
-}
-
-function backupRoutesFile(file, baseName) {
-  try {
-    const backupDir = path.join(ROUTES_DIR, '.backups')
-    fs.mkdirSync(backupDir, { recursive: true })
-    const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14)
-    const target = path.join(backupDir, `${baseName}.${stamp}.bak`)
-    fs.copyFileSync(file, target)
-    const baks = fs.readdirSync(backupDir)
-      .filter((f) => f.startsWith(`${baseName}.`) && f.endsWith('.bak'))
-      .sort()
-      .reverse()
-    for (const old of baks.slice(10)) { try { fs.unlinkSync(path.join(backupDir, old)) } catch {} }
-    return target
-  } catch { return null }
-}
-
-function writeChannelsFileAtomic(doc) {
-  const text = JSON.stringify(doc, null, 2) + '\n'
-  const tmp = `${CHANNELS_FILE}.tmp-${process.pid}-${Date.now()}`
-  fs.writeFileSync(tmp, text, 'utf8')
-  fs.renameSync(tmp, CHANNELS_FILE)
-  return text
-}
-
-function getDefaultModelsCatalog(key, meta) {
-  const disabled = disabledModelSet(meta)
-  const customApi = !!meta && meta.kind === CUSTOM_API_KIND
-  const models = defaultModelEntries(meta).map((m) => {
-    // custom-api: the effective window may come from modelSettings, so the selectable
-    // context tiers are recomputed from it instead of the scanned default.
-    const effectiveWindow = typeof m.currentBudget === 'number' ? m.currentBudget : m.contextWindow
-    return {
-      ...m,
-      ...(customApi ? { contextOptions: computeContextOptions('custom', effectiveWindow, m.maxContextWindow) } : {}),
-      enabled: !disabled.has(m.id),
-    }
-  })
-  return {
-    ok: true,
-    route: key,
-    source: 'channels.json',
-    manager: 'defaultModels',
-    ...(customApi ? { kind: CUSTOM_API_KIND, api: normalizeCustomApi(meta.api), baseURL: meta.baseURL || null } : {}),
-    region: null,
-    enabledModelIds: models.filter((m) => m.enabled).map((m) => m.id),
-    disabledModelIds: models.filter((m) => !m.enabled).map((m) => m.id),
-    modelSettings: normalizeStoredModelSettings(meta && meta.modelSettings),
-    totalCatalog: models.length,
-    models,
-  }
-}
-
-// Merge incoming per-model overrides into a channels.json channel's `modelSettings` map.
-// Returns the effective map that was applied (or null when nothing was supplied).
-function mergeChannelModelSettings(channel, incoming, known) {
-  if (!incoming) return null
-  const current = normalizeStoredModelSettings(channel.modelSettings)
-  const applied = {}
-  for (const [id, entry] of Object.entries(incoming)) {
-    if (known && known.size && !known.has(id)) continue
-    const merged = { ...(current[id] || {}) }
-    if (Object.prototype.hasOwnProperty.call(entry, 'contextWindow')) {
-      if (typeof entry.contextWindow === 'number') merged.contextWindow = entry.contextWindow
-      else delete merged.contextWindow
-    }
-    if (Object.prototype.hasOwnProperty.call(entry, 'thinkingEffort')) {
-      if (entry.thinkingEffort) merged.thinkingEffort = entry.thinkingEffort
-      else delete merged.thinkingEffort
-    }
-    if (Object.keys(merged).length) current[id] = merged
-    else delete current[id]
-    applied[id] = { ...merged }
-  }
-  if (Object.keys(current).length) channel.modelSettings = current
-  else delete channel.modelSettings
-  return applied
-}
-
-// qwenwork keeps a single generation.contextWindowTier in its route yml (per-dispatch budget
-// overlay target). Mirror the chosen model's context window there so the saved setting survives.
-function syncQwenworkGenerationTier(route, channel) {
-  try {
-    const settings = normalizeStoredModelSettings(channel && channel.modelSettings)
-    let target = typeof (channel && channel.defaultModel) === 'string' && settings[channel.defaultModel]
-      ? settings[channel.defaultModel]
-      : null
-    if (!target) {
-      const withBudget = Object.values(settings).filter((s) => typeof s.contextWindow === 'number')
-      if (withBudget.length === 1) target = withBudget[0]
-    }
-    if (!target || typeof target.contextWindow !== 'number') return false
-    const yaml = loadYaml()
-    if (!yaml) return false
-    const file = path.join(ROUTES_DIR, `${route}.yml`)
-    if (!fs.existsSync(file)) return false
-    const doc = yaml.parseDocument(fs.readFileSync(file, 'utf8'))
-    const pluginId = (channel && channel.pluginId) || `dsh-connect-${route}`
-    const entry = findRouteEntryAst(doc, pluginId)
-    if (!entry) return false
-    entry.setIn(['config', 'generation', 'contextWindowTier'], target.contextWindow)
-    fs.writeFileSync(file, doc.toString(), 'utf8')
-    return true
-  } catch {
-    return false
-  }
-}
-
-// channels.json defaultModels channels: enable/disable is persisted as `disabledModels`, per-model
-// context/effort overrides as `modelSettings` ({ [modelId]: { contextWindow?, thinkingEffort? } }).
-function setDefaultModelsEnabled(route, enabledModelIds, modelSettings) {
-  const { key, meta } = resolveConnectorMeta(route)
-  if (!isDefaultModelsChannel(meta)) {
-    throw new Error(`route '${key}' has no defaultModels in channels.json`)
-  }
-  const requested = normalizeEnabledModelIds(enabledModelIds)
-  const incoming = normalizeIncomingModelSettings(modelSettings)
-  if (!requested.length && !incoming) {
-    throw new Error('enabledModelIds must be a non-empty array of model IDs')
-  }
-  const entries = defaultModelEntries(meta)
-  const known = new Set(entries.map((m) => m.id))
-  const cleanIds = requested.filter((id) => known.has(id))
-  const ignoredModelIds = requested.filter((id) => !known.has(id))
-  if (requested.length && !cleanIds.length) {
-    throw new Error(`enabledModelIds does not match any known model of route '${key}' (known: ${[...known].join(', ')})`)
-  }
-
-  if (!fs.existsSync(CHANNELS_FILE)) throw new Error(`channels.json not found: ${CHANNELS_FILE}`)
-  const doc = readChannelsDocRaw()
-  const list = doc && Array.isArray(doc.channels) ? doc.channels : null
-  if (!list) throw new Error('channels.json has no channels array')
-  const channel = list.find((c) => c && String(c.route || '').trim().toLowerCase() === key)
-  if (!channel) throw new Error(`route '${key}' not registered in channels.json`)
-
-  const keep = new Set(cleanIds)
-  const disabledModels = entries.filter((m) => !keep.has(m.id)).map((m) => m.id)
-  // No enabledModelIds supplied => keep the currently persisted enabled/disabled split untouched.
-  const nextDisabled = cleanIds.length
-    ? disabledModels
-    : (Array.isArray(channel.disabledModels) ? channel.disabledModels.map((x) => String(x || '').trim()).filter(Boolean) : [])
-
-  const appliedSettings = mergeChannelModelSettings(channel, incoming, known)
-  if (cleanIds.length || Array.isArray(channel.disabledModels)) channel.disabledModels = nextDisabled
-  if (incoming && key === 'qwenwork') syncQwenworkGenerationTier(key, channel)
-  if (String(channel.kind || '') === CUSTOM_API_KIND) sanitizeCustomModelSettings(channel)
-  if (String(channel.kind || '') === CUSTOM_API_KIND && entries.length && nextDisabled.length >= entries.length) {
-    throw new Error('至少要启用 1 个模型，否则该通道无法派单')
-  }
-  const backup = backupRoutesFile(CHANNELS_FILE, 'channels.json')
-  writeChannelsFileAtomic(doc)
-
-  // custom-api: routes/<route>.yml is generated from channels.json, so any enabled-model /
-  // modelSettings change has to be mirrored into the pi-ai provider block right away —
-  // otherwise DSH keeps offering a model the user just disabled.
-  const routeFile = String(channel.kind || '') === CUSTOM_API_KIND ? writeCustomRouteFile(channel) : null
-
-  const next = resolveConnectorMeta(key)
-  return {
-    ok: true,
-    route: key,
-    source: 'channels.json',
-    manager: 'defaultModels',
-    enabledModelIds: entries.filter((m) => !nextDisabled.includes(m.id)).map((m) => m.id),
-    disabledModelIds: nextDisabled,
-    ignoredModelIds,
-    ...(appliedSettings ? { modelSettings: appliedSettings } : {}),
-    backup,
-    ...(routeFile ? { routeFile } : {}),
-    routes: listRoutes(),
-    catalog: getDefaultModelsCatalog(key, next.meta),
-  }
-}
-
-function getRouteCatalog(route) {
-  const { key, meta, pluginId } = resolveConnectorMeta(route)
-  if (meta && !supportsModelManagerFor(meta)) {
-    throw new Error(`Model catalog management is not supported for route '${key}'`)
-  }
-  if (isDefaultModelsChannel(meta)) return getDefaultModelsCatalog(key, meta)
-  const yaml = loadYaml()
-  if (!yaml) throw new Error('yaml package not found')
-  const file = path.join(ROUTES_DIR, `${key}.yml`)
-  if (!fs.existsSync(file)) throw new Error(`route file not found: ${file}`)
-  const doc = yaml.parse(fs.readFileSync(file, 'utf8'))
-  const entry = findRouteEntryPlain(doc, pluginId)
-  const regions = (entry && entry.config && entry.config.regions) || {}
-  const regionName = regions.cn ? 'cn' : Object.keys(regions)[0]
-  const region = regionName ? regions[regionName] : null
-  if (!region) throw new Error(`region not found in ${key}.yml`)
-  const enabledSet = new Set(Array.isArray(region.enabledModelIds) ? region.enabledModelIds : [])
-  const catalogList = Array.isArray(region.lastCatalog) ? region.lastCatalog : []
-  const budgets = region.contextBudgets && typeof region.contextBudgets === 'object' ? region.contextBudgets : {}
-  const efforts = (region.thinkingEfforts && typeof region.thinkingEfforts === 'object' ? region.thinkingEfforts : null)
-    || (region.defaultThinkingEfforts && typeof region.defaultThinkingEfforts === 'object' ? region.defaultThinkingEfforts : {})
-  const seen = new Set()
-  const models = catalogList.map((m) => {
-    seen.add(m.id)
-    const reasoning = m.reasoning || {}
-    const supported = Array.isArray(reasoning.supportedEfforts)
-      ? reasoning.supportedEfforts
-      : Array.isArray(reasoning.supported) ? reasoning.supported : []
-    const multiplier = typeof m.creditMultiplier === 'number' ? m.creditMultiplier : null
-    const native = typeof m.contextWindow === 'number' ? m.contextWindow : null
-    const max = typeof m.maxContextWindow === 'number' ? m.maxContextWindow : null
-    return {
-      id: m.id,
-      name: m.name || m.id,
-      enabled: enabledSet.has(m.id),
-      multiplier,
-      free: multiplier === 0,
-      contextWindow: native,
-      maxContextWindow: max,
-      contextOptions: computeContextOptions(key, native, max),
-      currentBudget: typeof budgets[m.id] === 'number' ? budgets[m.id] : null,
-      supportedEfforts: supported,
-      defaultEffort: reasoning.defaultEffort || null,
-      currentEffort: typeof efforts[m.id] === 'string' ? efforts[m.id] : null,
-    }
-  })
-  // Include any enabled IDs not present in lastCatalog
-  for (const id of enabledSet) {
-    if (!seen.has(id)) {
-      models.unshift({
-        id,
-        name: id,
-        enabled: true,
-        multiplier: null,
-        free: false,
-        contextWindow: null,
-        maxContextWindow: null,
-        contextOptions: [],
-        currentBudget: typeof budgets[id] === 'number' ? budgets[id] : null,
-        supportedEfforts: [],
-        defaultEffort: null,
-        currentEffort: typeof efforts[id] === 'string' ? efforts[id] : null,
-      })
-    }
-  }
-  return {
-    ok: true,
-    route,
-    region: regionName,
-    manager: 'enabledModelIds',
-    enabledModelIds: [...enabledSet],
-    totalCatalog: models.length,
-    models,
-  }
-}
-
-function normalizeEnabledModelIds(raw) {
-  if (!Array.isArray(raw)) return []
-  return [...new Set(raw.map((x) => String(x || '').trim()).filter(Boolean))]
-}
-
-// Write per-model context/effort overrides into a route yml's region node.
-// `contextWindow: null` / `thinkingEffort: ''` remove the corresponding key.
-function applyYmlModelSettings(doc, region, settings) {
-  if (!settings) return null
-  const ensureMap = (parent, key) => {
-    const existing = parent.get(key, true)
-    if (existing && typeof existing.set === 'function') return existing
-    const node = doc.createNode({})
-    node.flow = false
-    parent.set(key, node)
-    return node
-  }
-  const applied = {}
-  for (const [id, entry] of Object.entries(settings)) {
-    const effective = {}
-    if (Object.prototype.hasOwnProperty.call(entry, 'contextWindow')) {
-      if (typeof entry.contextWindow === 'number') {
-        ensureMap(region, 'contextBudgets').set(id, doc.createNode(entry.contextWindow))
-        effective.contextWindow = entry.contextWindow
-      } else {
-        const node = region.get('contextBudgets', true)
-        if (node && typeof node.delete === 'function') node.delete(id)
-        effective.contextWindow = null
-      }
-    }
-    if (Object.prototype.hasOwnProperty.call(entry, 'thinkingEffort')) {
-      if (entry.thinkingEffort) {
-        ensureMap(region, 'thinkingEfforts').set(id, doc.createNode(entry.thinkingEffort))
-        effective.thinkingEffort = entry.thinkingEffort
-      } else {
-        for (const k of ['thinkingEfforts', 'defaultThinkingEfforts']) {
-          const node = region.get(k, true)
-          if (node && typeof node.delete === 'function') node.delete(id)
-        }
-        effective.thinkingEffort = null
-      }
-    }
-    applied[id] = effective
-  }
-  return applied
-}
-
-// Persist the enabled-model list and (optionally) per-model settings
-// (`{ [modelId]: { contextWindow?, thinkingEffort? } }`). Passing only modelSettings is allowed:
-// the enabled list is then left untouched.
-function setRouteEnabledModels(route, enabledModelIds, modelSettings) {
-  const { key, meta, pluginId } = resolveConnectorMeta(route)
-  if (meta && !supportsModelManagerFor(meta)) {
-    throw new Error(`Model catalog management is not supported for route '${key}'`)
-  }
-  const settings = normalizeIncomingModelSettings(modelSettings)
-  if (isDefaultModelsChannel(meta)) return setDefaultModelsEnabled(key, enabledModelIds, modelSettings)
-  const requested = normalizeEnabledModelIds(enabledModelIds)
-  if (!requested.length && !settings) {
-    throw new Error('enabledModelIds must be a non-empty array of model IDs')
-  }
-  const yaml = loadYaml()
-  if (!yaml) throw new Error('yaml package not found')
-  const file = path.join(ROUTES_DIR, `${key}.yml`)
-  if (!fs.existsSync(file)) throw new Error(`route file not found: ${file}`)
-
-  // Backup before writing (keep last 10)
-  const backupDir = path.join(ROUTES_DIR, '.backups')
-  fs.mkdirSync(backupDir, { recursive: true })
-  const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14)
-  fs.copyFileSync(file, path.join(backupDir, `${key}.yml.${stamp}.bak`))
-  try {
-    const baks = fs.readdirSync(backupDir)
-      .filter((f) => f.startsWith(`${key}.yml.`) && f.endsWith('.bak'))
-      .sort()
-      .reverse()
-    for (const old of baks.slice(10)) { try { fs.unlinkSync(path.join(backupDir, old)) } catch {} }
-  } catch {}
-
-  const doc = yaml.parseDocument(fs.readFileSync(file, 'utf8'))
-  const entry = findRouteEntryAst(doc, pluginId)
-  if (!entry) throw new Error(`entry ${pluginId} not found in ${key}.yml`)
-  const cfg = entry.get('config')
-  const regions = cfg && cfg.get('regions', true)
-  const region = (regions && regions.get && regions.get('cn')) || (regions && regions.items && regions.items[0] && regions.items[0].value)
-  if (!region) throw new Error(`region not found in ${pluginId}`)
-  let cleanIds = requested
-  if (cleanIds.length) {
-    region.set('enabledModelIds', doc.createNode(cleanIds))
-  } else {
-    const current = region.get('enabledModelIds')
-    cleanIds = current && Array.isArray(current.items) ? current.items.map((n) => n && n.value).filter(Boolean) : []
-  }
-  const appliedSettings = applyYmlModelSettings(doc, region, settings)
-  fs.writeFileSync(file, doc.toString(), 'utf8')
-  return {
-    ok: true,
-    route: key,
-    manager: 'enabledModelIds',
-    enabledModelIds: cleanIds,
-    ...(appliedSettings ? { modelSettings: appliedSettings } : {}),
-    routes: listRoutes(),
-    catalog: getRouteCatalog(key),
-  }
-}
+//
+// The catalog read/write logic lives in src/routes/model-manager.mjs. The two custom-api helpers
+// it needs (sanitizeCustomModelSettings / writeCustomRouteFile) stay further down this file and
+// are injected as deps: they are function declarations, so they are already hoisted here.
+const {
+  resolveConnectorMeta,
+  readChannelsDocRaw,
+  backupRoutesFile,
+  writeChannelsFileAtomic,
+  getDefaultModelsCatalog,
+  mergeChannelModelSettings,
+  getRouteCatalog,
+  normalizeEnabledModelIds,
+  setRouteEnabledModels,
+} = createRouteModelManager({
+  ROUTES_DIR,
+  CHANNELS_FILE,
+  CUSTOM_API_KIND,
+  loadChannelRegistry,
+  loadYaml,
+  listRoutes,
+  computeContextOptions,
+  findRouteEntryPlain,
+  findRouteEntryAst,
+  isDefaultModelsChannel,
+  disabledModelSet,
+  defaultModelEntries,
+  supportsModelManagerFor,
+  normalizeStoredModelSettings,
+  normalizeIncomingModelSettings,
+  sanitizeCustomModelSettings,
+  writeCustomRouteFile,
+})
 
 // ---------- third-party (custom-api) providers ----------
 //
@@ -4633,6 +3544,71 @@ function toFiniteNumber(v) {
   return null
 }
 
+/** Non-negative integer (floored), or `fallback` when absent / unusable. */
+function toNonNegativeInt(v, fallback = null) {
+  if (v === undefined || v === null || v === '') return fallback
+  const n = Number(v)
+  if (!Number.isFinite(n) || n < 0) return fallback
+  return Math.floor(n)
+}
+
+/**
+ * Watchdog knobs of one dispatch. `0` keeps its meaning all the way down: it disables the
+ * stall breaker / tool-call budget instead of falling back to the default.
+ */
+function watchdogOptionsOf(input) {
+  const inp = input && typeof input === 'object' ? input : {}
+  return {
+    stallTimeoutMs: toNonNegativeInt(inp.stallTimeoutMs, WATCHDOG_DEFAULT_STALL_TIMEOUT_MS),
+    softDeadlineMs: toNonNegativeInt(inp.softDeadlineMs, WATCHDOG_DEFAULT_SOFT_DEADLINE_MS),
+    graceExtensionMs: toNonNegativeInt(inp.graceExtensionMs, WATCHDOG_DEFAULT_GRACE_EXTENSION_MS),
+    maxToolCalls: toNonNegativeInt(inp.maxToolCalls, WATCHDOG_DEFAULT_MAX_TOOL_CALLS),
+  }
+}
+
+/** True when a verify command was actually supplied (string, array, or { cmd } group). */
+function hasVerifyCommand(verifyCmd) {
+  if (verifyCmd === undefined || verifyCmd === null) return false
+  if (Array.isArray(verifyCmd)) return verifyCmd.length > 0
+  if (typeof verifyCmd === 'string') return verifyCmd.trim() !== ''
+  if (typeof verifyCmd === 'object') return typeof verifyCmd.cmd === 'string' && verifyCmd.cmd.trim() !== ''
+  return false
+}
+
+/**
+ * Validate the watchdog / verification knobs so a typo fails the dispatch up front instead of
+ * silently disabling the breaker it was supposed to arm.
+ *
+ * @param {object} input
+ * @returns {string|null} the error message, or null when everything is usable
+ */
+function validateWorkerOptions(input) {
+  const inp = input && typeof input === 'object' ? input : {}
+  for (const key of ['stallTimeoutMs', 'softDeadlineMs', 'graceExtensionMs', 'maxToolCalls', 'verifyTimeoutMs']) {
+    const raw = inp[key]
+    if (raw === undefined || raw === null || raw === '') continue
+    const n = Number(raw)
+    if (!Number.isFinite(n) || n < 0) {
+      return `${key} must be a non-negative integer in milliseconds / ${key} 必须是大于等于 0 的整数`
+    }
+  }
+  const rawRounds = inp.autoFixRounds
+  if (rawRounds !== undefined && rawRounds !== null && rawRounds !== '') {
+    const rounds = Number(rawRounds)
+    if (!Number.isFinite(rounds) || rounds < 0 || rounds > VERIFY_MAX_AUTO_FIX_ROUNDS) {
+      return `autoFixRounds must be an integer between 0 and ${VERIFY_MAX_AUTO_FIX_ROUNDS} / autoFixRounds 必须是 0..${VERIFY_MAX_AUTO_FIX_ROUNDS} 的整数`
+    }
+  }
+  if (inp.verifyCmd !== undefined && inp.verifyCmd !== null) {
+    const list = Array.isArray(inp.verifyCmd) ? inp.verifyCmd : [inp.verifyCmd]
+    for (const item of list) {
+      const cmd = typeof item === 'string' ? item : (item && typeof item.cmd === 'string' ? item.cmd : null)
+      if (cmd === null) return 'verifyCmd must be a string or a list of strings / verifyCmd 必须是字符串或字符串数组'
+    }
+  }
+  return null
+}
+
 // Normalize a fallback list (array / JSON string / single route string / object) into
 // [{ route, model?, thinkingEffort?, contextWindow? }, ...].
 function normalizeFallbackInput(raw) {
@@ -4772,6 +3748,14 @@ function normalizeParallelTasks(rawTasks, defaultWorkDir) {
       timeoutMs: timeoutMs !== null ? timeoutMs : undefined,
       fallback,
       autoFallback: t.autoFallback,
+      // Per-subagent watchdog / verification knobs; undefined means "use the server default".
+      stallTimeoutMs: toNonNegativeInt(t.stallTimeoutMs, undefined),
+      softDeadlineMs: toNonNegativeInt(t.softDeadlineMs, undefined),
+      graceExtensionMs: toNonNegativeInt(t.graceExtensionMs, undefined),
+      maxToolCalls: toNonNegativeInt(t.maxToolCalls, undefined),
+      verifyCmd: t.verifyCmd,
+      verifyTimeoutMs: toNonNegativeInt(t.verifyTimeoutMs, undefined),
+      autoFixRounds: toNonNegativeInt(t.autoFixRounds, undefined),
     })
   }
   if (errors.length) return { ok: false, error: errors.join('；'), errors, tasks }
@@ -4782,6 +3766,8 @@ function validateWorkerInput(input) {
   const inp = input || {}
   if (!inp.workDir) return 'workDir is required'
   if (!inp.task && !inp.taskFile) return 'Provide task or taskFile'
+  const optionError = validateWorkerOptions(inp)
+  if (optionError) return optionError
   if (typeof inp.contextWindow === 'number' && inp.contextWindow > 0) {
     if (!inp.model) return 'contextWindow requires model'
     const route = inp.route
@@ -4840,8 +3826,15 @@ function failureTextOf(report) {
 }
 
 function classifyFailoverError(report) {
+  // A watchdog kill says nothing about the model's quality — the run was dead or over budget — so
+  // it must fail over exactly like an upstream 402/429/503 (the route is parked in ROUTE_HEALTH).
+  if (report && typeof report === 'object') {
+    if (report.killReason === 'stall_timeout' || report.killClass === 'stall_timeout') return 'stall_timeout'
+  }
   const text = failureTextOf(report)
   if (!text) return null
+  // The worker reports its own stall kill in `reason` / `error`, which only survives here as text.
+  if (/stall_timeout/i.test(text)) return 'stall_timeout'
   if (/(?:^|[^\d])402(?:[^\d]|$)|hard_credit|insufficient_credit|insufficient credit|quota_exceeded|insufficient_quota|余额不足|积分不足/i.test(text)) return 'credit_402'
   if (/(?:^|[^\d])429(?:[^\d]|$)|soft_rate|rate_limit|rate limit|too many requests|throttl/i.test(text)) return 'rate_limit_429'
   if (/(?:^|[^\d])503(?:[^\d]|$)|(?:^|[^\d])502(?:[^\d]|$)|service unavailable|overloaded/i.test(text)) return 'service_503'
@@ -5155,6 +4148,63 @@ async function runWorkerWithFallback(input, opts = {}) {
   finalReport.jobId = jobId
   if (!finalReport.route) finalReport.route = currentInput.route || 'auto'
   if (!finalReport.model && currentInput.model) finalReport.model = currentInput.model
+
+  // ---------- host-side verification (+ bounded auto-repair) ----------
+  // The worker runs inside a restricted sandbox where `spawn` is refused (EPERM), so a test
+  // command has to run HERE, in the host process. Only a run that actually succeeded is verified
+  // (there is nothing to check after a failure), and never in dryRun (nothing was built).
+  if (!baseInput.dryRun && finalReport.ok !== false && hasVerifyCommand(baseInput.verifyCmd)) {
+    const verifyTimeoutMs = toNonNegativeInt(baseInput.verifyTimeoutMs, VERIFY_DEFAULT_TIMEOUT_MS) || VERIFY_DEFAULT_TIMEOUT_MS
+    const autoFixRounds = Math.min(
+      VERIFY_MAX_AUTO_FIX_ROUNDS,
+      toNonNegativeInt(baseInput.autoFixRounds, 0) || 0,
+    )
+    const liveForVerify = ACTIVE_JOBS.get(jobId)
+    if (liveForVerify) liveForVerify.lastEvent = '宿主侧验证中（host verification）'
+    let verified = null
+    try {
+      verified = await runVerifyAndAutoFix({
+        workDir: baseInput.workDir,
+        verifyCmd: baseInput.verifyCmd,
+        verifyTimeoutMs,
+        autoFixRounds,
+        initialReport: finalReport,
+        // Auto-repair resumes the SAME worker session, so the fix prompt only has to describe what
+        // broke — the agent already holds the context of what it just wrote.
+        resumeWorker: async ({ sessionId, task }) => {
+          const fixInput = { ...baseInput, task, sessionId }
+          delete fixInput.taskFile
+          const liveForFix = ACTIVE_JOBS.get(jobId)
+          if (liveForFix) liveForFix.lastEvent = '验证未通过，自动返工中（auto-fix round）'
+          return runWorker(fixInput, {
+            jobId,
+            reuseJob: true,
+            keepActiveOnRetry: true,
+            kind: options.kind || 'single',
+          })
+        },
+      })
+    } catch (err) {
+      verified = {
+        report: finalReport,
+        verification: { ok: false, error: String(err && err.message || err), commands: [] },
+        fixRounds: 0,
+      }
+    }
+    if (verified && verified.report && typeof verified.report === 'object') {
+      Object.assign(finalReport, verified.report)
+    }
+    finalReport.verification = verified ? verified.verification : null
+    finalReport.fixRounds = verified ? verified.fixRounds : 0
+    if (verified && verified.verification && verified.verification.ok === false) {
+      finalReport.ok = false
+      finalReport.error = finalReport.error || 'host verification failed'
+    }
+    // The merge above may carry the resumed worker's own jobId/route; this dispatch keeps both.
+    finalReport.jobId = jobId
+    if (!finalReport.route) finalReport.route = currentInput.route || 'auto'
+  }
+
   storeJobResult(jobId, finalReport)
   const liveJob = ACTIVE_JOBS.get(jobId)
   if (liveJob) finishJob(jobId, reportFinalStatus(finalReport), finalReport)
@@ -5250,6 +4300,7 @@ async function runWorker(input, opts = {}) {
   const {
     task, taskFile, workDir, sessionId, route, model, thinkingEffort, contextWindow,
     dryRun, noContract, timeoutMs,
+    stallTimeoutMs, softDeadlineMs, graceExtensionMs, maxToolCalls,
   } = input || {}
   // Context-window clamp warnings are collected here and merged into whatever report this
   // dispatch ends up returning (success, cancellation or spawn failure), never blocking the run.
@@ -5261,7 +4312,7 @@ async function runWorker(input, opts = {}) {
   if (!dryRun && (route === 'workbuddy' || route === 'trae')) {
     try {
       const rotation = ensureHealthyPoolRotation(route)
-      if (rotation && rotation.rotated) QUOTA_CACHE = { at: 0, data: null }
+      if (rotation && rotation.rotated) invalidateQuotaCache()
     } catch {}
   }
   // QwenWork keeps its active account in `.credentials.yaml` and its rotation in the pool file, so
@@ -5270,10 +4321,14 @@ async function runWorker(input, opts = {}) {
   if (!dryRun && route === 'qwenwork') {
     try {
       const rotation = await ensureHealthyQwenworkRotation()
-      if (rotation && rotation.switched) QUOTA_CACHE = { at: 0, data: null }
+      if (rotation && rotation.switched) invalidateQuotaCache()
     } catch {}
   }
   const clampedTimeout = Math.min(7200000, Math.max(10000, Number(timeoutMs) || 600000))
+  const wd = watchdogOptionsOf(input)
+  // `dryRun` never reaches a model, so neither the host watchdog nor the worker's stall breaker is
+  // armed: a hard timeout there could only fight the worker's own dry-run validation.
+  const watchdogEnabled = !dryRun
   // WORKER_MODE === 'node' runs the bundled cross-platform dsh-worker.mjs on process.execPath,
   // which needs no PowerShell (Windows/macOS/Linux). An explicit NEON_DSH_WORKER=*.ps1 keeps
   // the original PowerShell invocation so existing DSH desktop setups are unaffected.
@@ -5312,6 +4367,18 @@ async function runWorker(input, opts = {}) {
   if (thinkingEffort) pushValueArg('ThinkingEffort', thinkingEffort)
   if (noContract) pushSwitchArg('NoContract')
   if (dryRun) pushSwitchArg('DryRun')
+  // The watchdog flags only exist on the bundled .mjs runner; dsh-worker.ps1 has no equivalents and
+  // would reject them as unknown parameters, so they are sent only in node mode.
+  if (nodeWorker) {
+    pushValueArg('TimeoutMs', clampedTimeout)
+    if (!dryRun) {
+      // 0 is a legal, deliberate "disabled" value for the stall breaker and the tool-call budget.
+      pushValueArg('StallTimeoutMs', wd.stallTimeoutMs)
+      pushValueArg('SoftDeadlineMs', wd.softDeadlineMs)
+      pushValueArg('GraceExtensionMs', wd.graceExtensionMs)
+      pushValueArg('MaxToolCalls', wd.maxToolCalls)
+    }
+  }
 
   if (typeof contextWindow === 'number' && contextWindow > 0) {
     if (!model) {
@@ -5473,9 +4540,41 @@ async function runWorker(input, opts = {}) {
   job.child = child
   job.lastEvent = 'worker 已启动'
 
+  // ---------- watchdog (src/worker/watchdog.mjs) ----------
+  // The worker reports its own progress through the status file, but a run that never emits
+  // anything at all cannot report itself dead. The host-side watchdog covers exactly that plus the
+  // two budget failures: 0 tool calls with no progress (`stall_timeout`), a tool loop that runs
+  // past `maxToolCalls` (`budget_exceeded`), and the blind hard-timeout guillotine (grace).
+  // `requestWorkerKill` is assigned inside the run promise, where the kill escalation lives.
+  let requestWorkerKill = null
+  const watchdog = watchdogEnabled
+    ? createWorkerWatchdog({
+        timeoutMs: clampedTimeout,
+        softDeadlineMs: wd.softDeadlineMs,
+        graceExtensionMs: wd.graceExtensionMs,
+        stallTimeoutMs: wd.stallTimeoutMs,
+        maxToolCalls: wd.maxToolCalls,
+        onSoftDeadline: (info) => {
+          job.lastEvent = `接近硬超时，剩余约 ${info.remainingMs}ms${info.active ? '（仍在输出，已自动宽限）' : ''}`
+        },
+        onKill: (info) => {
+          job.lastEvent = `watchdog 中止 worker：${info.reason}`
+          if (typeof requestWorkerKill === 'function') requestWorkerKill(info.reason)
+        },
+      })
+    : null
+
   let pollTimer = null
   if (job.statusFile) {
-    pollTimer = setInterval(() => { readJobStatusFile(job) }, JOB_POLL_INTERVAL_MS)
+    pollTimer = setInterval(() => {
+      readJobStatusFile(job)
+      // Feed the watchdog the worker's own counters: a growing tool-call total or a new phase label
+      // is real progress, so an agent that keeps calling tools is never mistaken for a dead run.
+      if (watchdog) {
+        watchdog.recordActivity({ toolCalls: job.toolCalls || 0, lastEvent: job.lastEvent || '' })
+        watchdog.check()
+      }
+    }, JOB_POLL_INTERVAL_MS)
     if (pollTimer && typeof pollTimer.unref === 'function') pollTimer.unref()
   }
 
@@ -5483,28 +4582,89 @@ async function runWorker(input, opts = {}) {
     let stdout = ''
     let stderr = ''
     let killed = false
-    const timer = setTimeout(() => {
-      killed = true
-      killProcessTree(child)
-    }, clampedTimeout)
+    let killReason = ''
+    let escalateTimer = null
+    let settled = false
 
-    child.stdout.on('data', (d) => { stdout += d.toString('utf8') })
-    child.stderr.on('data', (d) => { stderr += d.toString('utf8') })
-    child.on('error', (err) => {
-      clearTimeout(timer)
+    // Ask a killed worker to flush its recovered report before the process tree is torn down:
+    // dsh-worker.mjs turns SIGINT into an `interrupted` report carrying the partial work
+    // (`partialWorkRecovered`), which beats a bare "produced no JSON output" failure every time.
+    requestWorkerKill = (reason) => {
+      if (killed) return
+      killed = true
+      killReason = String(reason || 'hard_timeout')
+      if (!nodeWorker) {
+        // PowerShell worker: no graceful report on the way out, kill the tree directly.
+        killProcessTree(child)
+        return
+      }
+      try { child.kill('SIGINT') } catch {}
+      escalateTimer = setTimeout(() => { killProcessTree(child) }, WATCHDOG_KILL_GRACE_MS)
+      if (escalateTimer && typeof escalateTimer.unref === 'function') escalateTimer.unref()
+    }
+
+    // Last-resort backstop: without a watchdog (dryRun) it is the plain hard timeout; with one it
+    // sits behind the watchdog's own deadline + the maximum grace it can ever grant.
+    const backstop = setTimeout(
+      () => requestWorkerKill('hard_timeout'),
+      watchdogEnabled ? clampedTimeout + wd.graceExtensionMs + 10_000 : clampedTimeout,
+    )
+    if (backstop && typeof backstop.unref === 'function') backstop.unref()
+
+    if (watchdog) watchdog.start()
+
+    // Attach the kill/park bookkeeping to whatever report this run produces.
+    const finish = (payload) => {
+      if (settled) return
+      settled = true
+      clearTimeout(backstop)
+      if (escalateTimer) clearTimeout(escalateTimer)
+      const snapshot = watchdog ? watchdog.stop() : null
       cleanup()
-      resolve({ ok: false, error: String(err), stderr })
+      const reason = killReason || (snapshot && snapshot.killReason) || ''
+      const killClass = classifyWatchdogKill(reason)
+      resolve({
+        ...payload,
+        killed: !!(killed || (snapshot && snapshot.killed)),
+        killReason: reason || null,
+        killClass: killClass || null,
+        stallDetected: killClass === 'stall_timeout',
+        budgetExceeded: killClass === 'budget_exceeded',
+        ...(snapshot === null ? {} : {
+          watchdog: {
+            timeoutMs: snapshot.timeoutMs,
+            softDeadlineMs: snapshot.softDeadlineMs,
+            graceExtensionMs: snapshot.graceExtensionMs,
+            stallTimeoutMs: snapshot.stallTimeoutMs,
+            maxToolCalls: snapshot.maxToolCalls,
+            toolCalls: snapshot.toolCalls,
+            elapsedMs: snapshot.elapsedMs,
+            graceUsedMs: snapshot.graceUsedMs,
+            killReason: snapshot.killReason,
+          },
+        }),
+      })
+    }
+
+    child.stdout.on('data', (d) => {
+      stdout += d.toString('utf8')
+      if (watchdog) watchdog.recordActivity({ bytes: d.length })
+    })
+    child.stderr.on('data', (d) => {
+      stderr += d.toString('utf8')
+      if (watchdog) watchdog.recordActivity({ bytes: d.length })
+    })
+    child.on('error', (err) => {
+      finish({ ok: false, error: String(err), stderr })
     })
     child.on('close', (code) => {
-      clearTimeout(timer)
-      cleanup()
       if (stderr) process.stderr.write(stderr)
       const trimmed = stdout.trim()
       const parsed = parseWorkerJsonOutput(stdout)
       if (parsed) {
-        resolve({ ...parsed, killed, exitCode: parsed.exitCode ?? code })
+        finish({ ...parsed, killed, exitCode: parsed.exitCode ?? code })
       } else {
-        resolve({
+        finish({
           ok: false,
           exitCode: code,
           killed,
@@ -5619,6 +4779,13 @@ async function runParallelTasks({ tasks, defaultWorkDir, maxConcurrency, batchJo
           timeoutMs: t.timeoutMs,
           fallback: (t.fallback !== undefined && t.fallback !== null) ? t.fallback : undefined,
           autoFallback: t.autoFallback,
+          stallTimeoutMs: t.stallTimeoutMs,
+          softDeadlineMs: t.softDeadlineMs,
+          graceExtensionMs: t.graceExtensionMs,
+          maxToolCalls: t.maxToolCalls,
+          verifyCmd: t.verifyCmd,
+          verifyTimeoutMs: t.verifyTimeoutMs,
+          autoFixRounds: t.autoFixRounds,
         }
         const subJobId = newJobId()
         if (batchJob) {
@@ -5730,6 +4897,139 @@ async function runParallelTasks({ tasks, defaultWorkDir, maxConcurrency, batchJo
     conflicts,
     violations,
     results,
+  }
+}
+
+// ---------- multi-stage pipelines (src/jobs/pipeline-runner.mjs) ----------
+//
+// A pipeline chains single / parallel / verify stages inside ONE background job, so the main model
+// does not have to babysit a sequence of dispatches. The engine itself is pure; the three callbacks
+// below are the wiring back into this server (worker dispatch, parallel batch, host verification).
+
+/** Compact single-line `final` for a pipeline stage that returns a structured summary. */
+function pipelineSummaryText(text, limit = 1200) {
+  const flat = String(text === undefined || text === null ? '' : text).replace(/\s+/g, ' ').trim()
+  return flat.length > limit ? flat.slice(0, limit) + '…' : flat
+}
+
+/** `kind: 'single'` stage -> one worker dispatch through the normal fallback path. */
+async function runPipelineSingleStage({ stage, task, workDir, job } = {}) {
+  const input = {
+    role: stage.role || stage.name || stage.id,
+    task,
+    taskFile: stage.taskFile,
+    workDir,
+    sessionId: stage.sessionId,
+    route: stage.route,
+    model: stage.model,
+    thinkingEffort: stage.thinkingEffort,
+    contextWindow: typeof stage.contextWindow === 'number' ? stage.contextWindow : undefined,
+    dryRun: stage.dryRun,
+    noContract: stage.noContract,
+    timeoutMs: stage.timeoutMs,
+    fallback: stage.fallback,
+    autoFallback: stage.autoFallback,
+    stallTimeoutMs: toNonNegativeInt(stage.stallTimeoutMs, undefined),
+    softDeadlineMs: toNonNegativeInt(stage.softDeadlineMs, undefined),
+    graceExtensionMs: toNonNegativeInt(stage.graceExtensionMs, undefined),
+    maxToolCalls: toNonNegativeInt(stage.maxToolCalls, undefined),
+    verifyCmd: stage.verifyCmd,
+    verifyTimeoutMs: toNonNegativeInt(stage.verifyTimeoutMs, undefined),
+    autoFixRounds: toNonNegativeInt(stage.autoFixRounds, undefined),
+  }
+  const validationError = validateWorkerInput(input)
+  if (validationError) return { ok: false, error: validationError, toolCalls: 0, changed: [], durationMs: 0 }
+  const subJobId = newJobId()
+  if (job && typeof job === 'object') {
+    if (!Array.isArray(job.subJobIds)) job.subJobIds = []
+    job.subJobIds.push(subJobId)
+    job.lastEvent = `阶段「${stage.name}」派单 ${input.route || 'auto'}/${input.model || 'default'}`
+  }
+  const report = await runWorkerWithFallback(input, { jobId: subJobId, kind: 'single' })
+  try { recordDispatchHistory(input, report) } catch {}
+  return report
+}
+
+/** `kind: 'parallel'` stage -> one parallel batch across the stage's tasks. */
+async function runPipelineParallelStage({ stage, tasks, workDir, job } = {}) {
+  const stageWorkDir = workDir
+  const rawTasks = (Array.isArray(tasks) ? tasks : []).map((item, index) => {
+    const fallbackId = `${stage.id}-${index + 1}`
+    if (typeof item === 'string') {
+      return { id: fallbackId, role: fallbackId, task: item, workDir: stageWorkDir }
+    }
+    const entry = item && typeof item === 'object' ? item : {}
+    return {
+      ...entry,
+      id: entry.id || fallbackId,
+      role: entry.role || entry.id || fallbackId,
+      workDir: entry.workDir || stageWorkDir,
+    }
+  })
+  const normalized = normalizeParallelTasks(rawTasks, stageWorkDir)
+  if (!normalized.ok) return { ok: false, error: normalized.error, toolCalls: 0, changed: [], durationMs: 0 }
+
+  const summary = await runParallelTasks({
+    tasks: normalized.tasks,
+    defaultWorkDir: stageWorkDir,
+    maxConcurrency: toNonNegativeInt(stage.maxConcurrency, undefined),
+    batchJob: job && typeof job === 'object' ? job : undefined,
+    isolate: stage.isolate,
+  })
+
+  const changed = []
+  const seen = new Set()
+  let toolCalls = 0
+  const lines = []
+  for (const result of summary.results || []) {
+    if (!result || typeof result !== 'object') continue
+    toolCalls += typeof result.toolCalls === 'number' ? result.toolCalls : 0
+    for (const file of Array.isArray(result.changed) ? result.changed : []) {
+      if (seen.has(file)) continue
+      seen.add(file)
+      changed.push(file)
+    }
+    lines.push(`${result.ok ? '✓' : '✗'} ${result.id || 'task'}${result.ok ? '' : `：${result.error || '失败'}`}`)
+  }
+
+  return {
+    ok: summary.ok,
+    final: pipelineSummaryText(lines.join(' | ')),
+    changed,
+    toolCalls,
+    durationMs: summary.totalDurationMs,
+    error: summary.ok ? undefined : `parallel 阶段 ${summary.failed}/${summary.total} 个子任务失败`,
+    results: summary.results,
+  }
+}
+
+/** `kind: 'verify'` stage -> verify commands executed in the HOST process (no worker sandbox). */
+async function runPipelineVerifyStage({ stage, workDir } = {}) {
+  if (!hasVerifyCommand(stage.verifyCmd)) {
+    return {
+      ok: false,
+      error: 'verify 阶段缺少 verifyCmd（stage.verifyCmd is required for kind=verify）',
+      toolCalls: 0,
+      changed: [],
+      durationMs: 0,
+    }
+  }
+  const verification = await runHostVerification({
+    workDir,
+    verifyCmd: stage.verifyCmd,
+    timeoutMs: toNonNegativeInt(stage.verifyTimeoutMs, VERIFY_DEFAULT_TIMEOUT_MS) || VERIFY_DEFAULT_TIMEOUT_MS,
+  })
+  const lines = (verification.commands || []).map(
+    (command) => `${command.ok ? 'PASS' : 'FAIL'} (exit ${command.exitCode === null ? 'n/a' : command.exitCode}) ${command.cmd}`,
+  )
+  return {
+    ok: verification.ok,
+    final: pipelineSummaryText(lines.join(' | ')),
+    changed: [],
+    toolCalls: 0,
+    durationMs: verification.totalDurationMs,
+    error: verification.ok ? undefined : '宿主侧验证未通过（host verification failed）',
+    verification,
   }
 }
 
@@ -6177,6 +5477,16 @@ async function callTool(name, args) {
       timeoutMs: args.timeoutMs,
       fallback,
       autoFallback: args.autoFallback,
+      // Watchdog: kill a 0-toolCall silent stall fast, cap a runaway tool loop, and turn the hard
+      // timeout into a soft-deadline warning + grace instead of a blind guillotine.
+      stallTimeoutMs: args.stallTimeoutMs,
+      softDeadlineMs: args.softDeadlineMs,
+      graceExtensionMs: args.graceExtensionMs,
+      maxToolCalls: args.maxToolCalls,
+      // Host-side verification (+ bounded auto-repair) once the worker reports success.
+      verifyCmd: args.verifyCmd,
+      verifyTimeoutMs: args.verifyTimeoutMs,
+      autoFixRounds: args.autoFixRounds,
     }
     const validationError = validateWorkerInput(input)
     if (validationError) {
@@ -6252,6 +5562,23 @@ async function callTool(name, args) {
       return { content: [{ type: 'text', text: normalized.error || 'tasks must be a non-empty array' }], isError: true }
     }
     const tasks = normalized.tasks
+    // Top-level watchdog / verification knobs are defaults for every subagent that does not carry
+    // its own; a per-task value always wins.
+    const inheritedOptionKeys = [
+      'stallTimeoutMs', 'softDeadlineMs', 'graceExtensionMs', 'maxToolCalls',
+      'verifyCmd', 'verifyTimeoutMs', 'autoFixRounds',
+    ]
+    const inherited = {}
+    for (const key of inheritedOptionKeys) {
+      if (args[key] !== undefined && args[key] !== null) inherited[key] = args[key]
+    }
+    if (Object.keys(inherited).length) {
+      for (const task of tasks) {
+        for (const [key, value] of Object.entries(inherited)) {
+          if (task[key] === undefined) task[key] = value
+        }
+      }
+    }
     // Same "only an enabled model may be dispatched" gate as deepseek_code, per subagent.
     const taskErrors = []
     tasks.forEach((task, i) => {
@@ -6330,6 +5657,118 @@ async function callTool(name, args) {
       content: [{ type: 'text', text: JSON.stringify(summary, null, 2) }],
       structuredContent: summary,
       isError: !summary.ok,
+    }
+  }
+  if (name === 'multimodel_pipeline') {
+    let spec = null
+    try {
+      spec = normalizePipelineSpec(args)
+    } catch (err) {
+      return { content: [{ type: 'text', text: String(err && err.message || err) }], isError: true }
+    }
+    const jobId = newJobId()
+    // A pipeline is a live job of its own kind: it has no child process (its stages spawn worker
+    // sub-jobs, tracked in `subJobIds`), and its progress is reported through `lastEvent` /
+    // `stageIndex` / `stageResults` so multimodel_jobs can follow it like any other job.
+    const job = registerJob({
+      jobId,
+      kind: 'pipeline',
+      role: null,
+      route: 'pipeline',
+      model: null,
+      workDir: spec.defaultWorkDir || null,
+      taskSummary: `流水线「${spec.name}」 (${spec.stages.length} 个阶段)`,
+      startedAtMs: Date.now(),
+      startedAt: new Date().toISOString(),
+      status: 'running',
+      toolCalls: 0,
+      lastEvent: '流水线已提交',
+      sessionId: null,
+      child: null,
+      statusFile: null,
+      pipelineName: spec.name,
+      stageIndex: 0,
+      stageTotal: spec.stages.length,
+      stageResults: [],
+      subJobIds: [],
+    })
+    const runPipelineJob = async () => {
+      try {
+        const summary = await runPipeline({
+          spec,
+          job,
+          isCancelled: () => {
+            const live = ACTIVE_JOBS.get(jobId)
+            return !!(live && (live.cancelled || live.status === 'cancelled'))
+          },
+          runSingle: (stageArgs) => runPipelineSingleStage({ ...stageArgs, job }),
+          runParallel: (stageArgs) => runPipelineParallelStage({ ...stageArgs, job }),
+          runVerify: (stageArgs) => runPipelineVerifyStage(stageArgs),
+        })
+        const report = { ...summary, jobId, kind: 'pipeline', route: 'pipeline' }
+        // Surface WHICH stage failed at the top level: the caller should not have to walk the stage
+        // graph to find out why the whole pipeline came back ok:false.
+        if (summary.ok !== true && !report.error) {
+          const failedStage = (Array.isArray(summary.stages) ? summary.stages : [])
+            .find((stage) => stage && stage.ok === false)
+          if (failedStage) {
+            report.error = `流水线阶段「${failedStage.name || failedStage.id}」失败：${failedStage.error || 'unknown error'}`
+          } else {
+            report.error = summary.cancelled ? 'pipeline cancelled' : 'pipeline failed'
+          }
+        }
+        storeJobResult(jobId, report)
+        finishJob(jobId, summary.cancelled ? 'cancelled' : (summary.ok ? 'done' : 'failed'), report)
+        // finishJob() persists the finished snapshot already; persist again so the report carries
+        // the completed stage graph even when the job had been closed by an earlier attempt.
+        try { persistJob(job, report) } catch {}
+        return report
+      } catch (err) {
+        const errorReport = {
+          ok: false,
+          cancelled: false,
+          jobId,
+          kind: 'pipeline',
+          route: 'pipeline',
+          pipelineName: spec.name,
+          stagesTotal: spec.stages.length,
+          stagesCompleted: 0,
+          failedStageId: null,
+          durationMs: 0,
+          toolCalls: 0,
+          changed: [],
+          stages: [],
+          error: String(err && err.message || err),
+        }
+        try { storeJobResult(jobId, errorReport) } catch {}
+        try { finishJob(jobId, 'failed', errorReport) } catch {}
+        try { persistJob(job, errorReport) } catch {}
+        return errorReport
+      }
+    }
+    if (args.async === true) {
+      runPipelineJob().catch(() => {})
+      const res = {
+        ok: true,
+        async: true,
+        jobId,
+        kind: 'pipeline',
+        name: spec.name,
+        stagesTotal: spec.stages.length,
+        status: 'running',
+        hint: `流水线已在后台异步启动（jobId=${jobId}，共 ${spec.stages.length} 个阶段）。请使用 multimodel_jobs action=wait（分段等待，默认 120s，最大 150s）或 action=status/result 获取阶段进度与最终汇总。`,
+      }
+      return {
+        content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
+        structuredContent: res,
+        isError: false,
+      }
+    }
+    const report = await runPipelineJob()
+    return {
+      content: [{ type: 'text', text: JSON.stringify(report, null, 2) }],
+      structuredContent: report,
+      isError: report.ok === false,
     }
   }
   if (name === 'deepseek_manage_models') {
@@ -6412,7 +5851,7 @@ async function callTool(name, args) {
     const action = String(args.action || 'list')
     try {
       if (action === 'cancel') {
-        const res = { action, ...cancelJob(args.jobId), ...jobsSnapshot() }
+        const res = { action, ...cancelJobDeep(args.jobId), ...jobsSnapshot() }
         return {
           content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
           structuredContent: res,
@@ -6535,7 +5974,15 @@ function readResource(uri) {
   if (uri !== UI_RESOURCE_URI) {
     throw new Error(`Unknown resource: ${uri}`)
   }
-  const text = fs.readFileSync(PANEL_PATH, 'utf8')
+  // The panel is assembled at runtime from `resources/panel/` (shell.html + styles.css + js/*.js)
+  // by src/ui/panel-loader.mjs, which falls back to the monolithic `resources/panel.html` when the
+  // modular directory is incomplete. Re-assembling on every read keeps the panel editable without
+  // a restart; the loader only touches a handful of small files.
+  const text = loadPanelHtml({
+    baseDir: BASE_DIR,
+    panelDir: PANEL_DIR,
+    fallbackHtmlPath: PANEL_PATH,
+  })
   return {
     contents: [
       {
