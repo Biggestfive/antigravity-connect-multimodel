@@ -127,6 +127,77 @@ export function createWorkerDispatcher(deps = {}) {
     return doc.toString()
   }
 
+  // ---------- per-dispatch overlay (thinking effort) ----------
+
+  // Adjacent efforts tried, in order, when the requested one is not supported by the model. Same
+  // spirit as the context-window clamp above: never fail a dispatch over a knob that a fallback
+  // candidate or a stale panel setting carried in; pick the nearest supported value and report it.
+  const THINKING_EFFORT_NEIGHBORS = Object.freeze({
+    minimal: Object.freeze(['low', 'medium']),
+    low: Object.freeze(['medium', 'high']),
+    medium: Object.freeze(['high', 'low']),
+    high: Object.freeze(['xhigh', 'medium', 'max']),
+    xhigh: Object.freeze(['high', 'max']),
+    max: Object.freeze(['xhigh', 'high']),
+  })
+
+  /**
+   * Clamp a requested thinking effort to the target route/model's declared support.
+   *
+   * Real failures this prevents: a panel/CLI default of `medium` sent to a model that only
+   * declares `low|high|max` (the worker rejects the effort and the whole dispatch dies with zero
+   * tool calls), and an automatic failover that carries the first channel's effort onto
+   * `trae/mimo-v2.6-flash`, which supports a different ladder.
+   *
+   * Returns `{ thinkingEffort, clamped, warning }`; never throws, never blocks the dispatch.
+   * `thinkingEffort: null` means "the model has no thinking-effort axis — drop the flag".
+   */
+  function clampThinkingEffortForRoute(route, model, thinkingEffort) {
+    const unchanged = { thinkingEffort, clamped: false, warning: null }
+    const requested = typeof thinkingEffort === 'string' ? thinkingEffort.trim() : ''
+    if (!requested) return unchanged
+    const routeKey = String(route || '').trim().toLowerCase()
+    const modelId = String(model || '').trim()
+    if (!routeKey || routeKey === 'auto' || !modelId) return unchanged
+    if (typeof listRoutes !== 'function') return unchanged
+    let routes = []
+    try { routes = listRoutes() } catch { routes = [] }
+    if (!Array.isArray(routes) || !routes.length) return unchanged
+    const target = routes.find((r) => r && String(r.route || '').trim().toLowerCase() === routeKey)
+    if (!target || !Array.isArray(target.models)) return unchanged
+    const entry = target.models.find((m) => m && String(m.id || '').trim().toLowerCase() === modelId.toLowerCase())
+    // No metadata for this model (degraded route, custom channel, or the model list is stale):
+    // the worker stays the authority and the effort is forwarded untouched.
+    if (!entry || !Array.isArray(entry.supportedEfforts)) return unchanged
+    const supported = entry.supportedEfforts
+      .map((value) => (typeof value === 'string' ? value.trim() : ''))
+      .filter(Boolean)
+    if (!supported.length) {
+      return {
+        thinkingEffort: null,
+        clamped: true,
+        warning: `模型 '${modelId}'（${routeKey}）不支持思考强度，已忽略 thinkingEffort '${requested}'`,
+      }
+    }
+    const wanted = requested.toLowerCase()
+    if (supported.some((value) => value.toLowerCase() === wanted)) return unchanged
+    let picked = null
+    for (const neighbor of THINKING_EFFORT_NEIGHBORS[wanted] || []) {
+      const hit = supported.find((value) => value.toLowerCase() === neighbor)
+      if (hit) { picked = hit; break }
+    }
+    if (!picked) {
+      const declaredDefault = typeof entry.defaultEffort === 'string' ? entry.defaultEffort.trim() : ''
+      picked = (declaredDefault && supported.find((value) => value.toLowerCase() === declaredDefault.toLowerCase()))
+        || supported[0]
+    }
+    return {
+      thinkingEffort: picked,
+      clamped: true,
+      warning: `thinkingEffort '${requested}' 不在模型 '${modelId}'（${routeKey}）的支持列表 [${supported.join(', ')}] 中，已自动调整为 '${picked}'`,
+    }
+  }
+
   // ---------- input normalization & failover helpers ----------
 
   function toFiniteNumber(v) {
@@ -433,14 +504,19 @@ export function createWorkerDispatcher(deps = {}) {
     if (hasExplicit) {
       let list = []
       try { list = normalizeFallbackInput(inp.fallback) } catch { list = [] }
-      return list.filter((c) => c && c.route).map((c) => ({
-        route: c.route,
-        model: c.model || null,
-        thinkingEffort: c.thinkingEffort || inp.thinkingEffort || null,
-        contextWindow: typeof c.contextWindow === 'number'
-          ? c.contextWindow
-          : (typeof inp.contextWindow === 'number' ? inp.contextWindow : null),
-      }))
+      return list.filter((c) => c && c.route).map((c) => {
+        // A fallback channel may declare a different effort ladder than the primary one, so the
+        // effort is clamped against the CANDIDATE's own metadata instead of being carried over.
+        const effort = clampThinkingEffortForRoute(c.route, c.model || null, c.thinkingEffort || inp.thinkingEffort || null)
+        return {
+          route: c.route,
+          model: c.model || null,
+          thinkingEffort: effort.thinkingEffort || null,
+          contextWindow: typeof c.contextWindow === 'number'
+            ? c.contextWindow
+            : (typeof inp.contextWindow === 'number' ? inp.contextWindow : null),
+        }
+      })
     }
     if (inp.autoFallback === false) return []
     const currentRoute = String(inp.route || '').trim().toLowerCase()
@@ -478,7 +554,7 @@ export function createWorkerDispatcher(deps = {}) {
       candidates.push({
         route: r.route,
         model: matched ? matched.id : null,
-        thinkingEffort: inp.thinkingEffort || null,
+        thinkingEffort: clampThinkingEffortForRoute(r.route, matched ? matched.id : null, inp.thinkingEffort || null).thinkingEffort || null,
         contextWindow: typeof inp.contextWindow === 'number' ? inp.contextWindow : null,
       })
     }
@@ -563,12 +639,22 @@ export function createWorkerDispatcher(deps = {}) {
     kind = 'single',
     getLiveJob,
   } = {}) {
-    const budget = clampAutoResumeRounds(input && input.autoResumeOnTimeout)
+    const inp = (input && typeof input === 'object') ? input : {}
+    const requestedRounds = inp.autoResumeOnTimeout
+    const roundsUnset = requestedRounds === undefined || requestedRounds === null || requestedRounds === ''
+    // Long dispatches get ONE bounded hand-off by default: a run that burned its whole hard
+    // timeout (default 10 min) usually died mid-wrap-up, and replaying the same session once
+    // recovers far more than it costs. Explicit `0` still means "never resume", and short / dry
+    // runs stay off so a quick validation dispatch is never replayed.
+    const defaultOneRound = roundsUnset
+      && !inp.dryRun
+      && Number(inp.timeoutMs || 600000) >= 300000
+    const budget = clampAutoResumeRounds(defaultOneRound ? 1 : requestedRounds)
     if (budget <= 0 || !report || report.ok !== false) {
-      return { report, resumeRounds: 0, resumeHistory: [] }
+      return { report, resumeRounds: 0, resumeHistory: [], maxRounds: budget }
     }
-    return runTimeoutAutoResume({
-      input,
+    const resumed = await runTimeoutAutoResume({
+      input: inp,
       initialReport: report,
       maxRounds: budget,
       onResume: ({ round, maxRounds }) => {
@@ -576,7 +662,7 @@ export function createWorkerDispatcher(deps = {}) {
         if (liveJob) liveJob.lastEvent = `硬超时自动接力收尾 (${round}/${maxRounds})`
       },
       resumeWorker: ({ sessionId, task }) => {
-        const nextInput = { ...(input || {}), task, sessionId }
+        const nextInput = { ...inp, task, sessionId }
         delete nextInput.taskFile
         return runWorker(nextInput, {
           jobId,
@@ -586,6 +672,7 @@ export function createWorkerDispatcher(deps = {}) {
         })
       },
     })
+    return { ...resumed, maxRounds: budget }
   }
 
   function reportFinalStatus(report) {
@@ -657,6 +744,9 @@ export function createWorkerDispatcher(deps = {}) {
   }
 
   // ---------- parallel multi-route / multi-model subagents ----------
+
+  /** Upper bound of the aggregated `error` digest returned by `runParallelTasks`. */
+  const PARALLEL_ERROR_DIGEST_LIMIT = 400
 
   async function runParallelTasks({ tasks, defaultWorkDir, maxConcurrency, batchJob, isolate }) {
     const startedAt = Date.now()
@@ -806,10 +896,22 @@ export function createWorkerDispatcher(deps = {}) {
     const conflicts = attribution.conflicts
     const violations = attribution.violations
     const succeeded = results.filter((r) => r && r.ok).length
+    // Top-level failure digest: an MCP caller / pipeline stage sees WHY a batch failed without
+    // walking every `results[]` entry. Capped so an 8-way batch can never flood the report.
+    let error
+    if (succeeded < results.length) {
+      const digest = results
+        .filter((r) => !(r && r.ok))
+        .map((r) => `${(r && r.id) || 'subagent'}: ${(r && (r.error || r.killReason)) || 'failed'}`)
+        .join('; ')
+      error = digest.length > PARALLEL_ERROR_DIGEST_LIMIT ? digest.slice(0, PARALLEL_ERROR_DIGEST_LIMIT) + '…' : digest
+    }
     if (batchJob) {
       batchJob.lastEvent = batchJob.cancelled
         ? `批次已取消：已完成 ${succeeded}/${results.length}`
-        : `批次完成：成功 ${succeeded}/${results.length}`
+        : (error
+          ? `批次完成：成功 ${succeeded}/${results.length}；失败 ${results.length - succeeded} 个：${error.length > 200 ? error.slice(0, 200) + '…' : error}`
+          : `批次完成：成功 ${succeeded}/${results.length}`)
     }
 
     // Aggregate measured quota consumption (per-route window: first sample before → last sample after).
@@ -831,7 +933,7 @@ export function createWorkerDispatcher(deps = {}) {
     const quotaAfter = sumOrNull(quotaByRoute.filter((r) => typeof r.after === 'number').map((r) => r.after))
     const quotaDelta = sumOrNull(quotaByRoute.filter((r) => typeof r.delta === 'number').map((r) => r.delta))
 
-    return {
+    const summary = {
       ok: succeeded === results.length,
       total: results.length,
       succeeded,
@@ -845,6 +947,8 @@ export function createWorkerDispatcher(deps = {}) {
       violations,
       results,
     }
+    if (error) summary.error = error
+    return summary
   }
 
   // ---------- multi-stage pipelines (src/jobs/pipeline-runner.mjs) ----------
@@ -984,6 +1088,7 @@ export function createWorkerDispatcher(deps = {}) {
 
   return {
     clampContextWindowForRoute,
+    clampThinkingEffortForRoute,
     buildBudgetOverlay,
     normalizeFallbackInput,
     normalizeParallelTasks,

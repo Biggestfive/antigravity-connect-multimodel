@@ -1490,6 +1490,7 @@ function classifyAccountExhaustion(report) {
 // `runWorkerWithFallback` back through deps so every stage still dispatches through it.
 const {
   clampContextWindowForRoute,
+  clampThinkingEffortForRoute,
   buildBudgetOverlay,
   normalizeFallbackInput,
   normalizeParallelTasks,
@@ -1566,6 +1567,9 @@ async function runWorkerWithFallback(input, opts = {}) {
   const attempts = []
   let didFallback = false
   let currentInput = { ...baseInput }
+  // Clamp warnings produced while switching candidate channels (a fallback route may support a
+  // different effort ladder than the primary one); merged into the final report's warnings.
+  const fallbackWarnings = []
   let report = await runWorker(currentInput, {
     jobId,
     reuseJob: !!options.reuseJob,
@@ -1661,7 +1665,13 @@ async function runWorkerWithFallback(input, opts = {}) {
       retryInput.route = cand.route
       if (cand.model) {
         retryInput.model = cand.model
-        if (cand.thinkingEffort) retryInput.thinkingEffort = cand.thinkingEffort
+        // Never carry the primary channel's effort onto a candidate that does not declare it
+        // (e.g. fallback to trae/mimo-v2.6-flash): clamp against the candidate's own metadata,
+        // and drop the flag entirely when that model has no thinking-effort axis at all.
+        const effort = clampThinkingEffortForRoute(cand.route, cand.model, cand.thinkingEffort || baseInput.thinkingEffort)
+        if (effort.clamped && effort.warning) fallbackWarnings.push(effort.warning)
+        if (effort.thinkingEffort) retryInput.thinkingEffort = effort.thinkingEffort
+        else delete retryInput.thinkingEffort
       } else {
         delete retryInput.model
         delete retryInput.thinkingEffort
@@ -1708,11 +1718,12 @@ async function runWorkerWithFallback(input, opts = {}) {
   })
   const resumeRounds = resumed.resumeRounds
   const resumeHistory = resumed.resumeHistory
+  const resumeMaxRounds = resumed.maxRounds || resumeRounds
   report = resumed.report
   if (resumeRounds > 0) {
     const liveForResume = ACTIVE_JOBS.get(jobId)
     if (liveForResume) {
-      liveForResume.lastEvent = `硬超时自动接力收尾 (${resumeRounds}/${clampAutoResumeRounds(baseInput.autoResumeOnTimeout)})`
+      liveForResume.lastEvent = `硬超时自动接力收尾 (${resumeRounds}/${resumeMaxRounds})`
     }
   }
   const finalReport = { ...report }
@@ -1728,6 +1739,10 @@ async function runWorkerWithFallback(input, opts = {}) {
   finalReport.jobId = jobId
   if (!finalReport.route) finalReport.route = currentInput.route || 'auto'
   if (!finalReport.model && currentInput.model) finalReport.model = currentInput.model
+  if (fallbackWarnings.length) {
+    const existingWarnings = Array.isArray(finalReport.warnings) ? finalReport.warnings : []
+    finalReport.warnings = [...existingWarnings, ...fallbackWarnings]
+  }
 
   // ---------- host-side verification (+ bounded auto-repair) ----------
   // The worker runs inside a restricted sandbox where `spawn` is refused (EPERM), so a test
@@ -1831,6 +1846,12 @@ async function runWorker(input, opts = {}) {
   // Context-window clamp warnings are collected here and merged into whatever report this
   // dispatch ends up returning (success, cancellation or spawn failure), never blocking the run.
   const contextWindowWarnings = []
+  // The requested thinking effort may exceed what the target model declares (`medium` on a
+  // low|high|max model, or an effort inherited from a fallback candidate). Clamp it locally —
+  // the worker would otherwise reject the flag and kill the run with zero tool calls.
+  const effortClamp = clampThinkingEffortForRoute(route, model, thinkingEffort)
+  const effectiveEffort = effortClamp.thinkingEffort
+  if (effortClamp.clamped && effortClamp.warning) contextWindowWarnings.push(effortClamp.warning)
   // Same-channel account failover, step 1: point the pool's rotation at a usable account
   // BEFORE the worker reads it. A pool whose current account expired or ran dry would
   // otherwise be selected again and fail exactly like the previous attempt. A healthy (or
@@ -1890,7 +1911,7 @@ async function runWorker(input, opts = {}) {
   if (sessionId) pushValueArg('SessionId', sessionId)
   if (route) pushValueArg('Route', route)
   if (model) pushValueArg('Model', model)
-  if (thinkingEffort) pushValueArg('ThinkingEffort', thinkingEffort)
+  if (effectiveEffort) pushValueArg('ThinkingEffort', effectiveEffort)
   if (noContract) pushSwitchArg('NoContract')
   if (dryRun) pushSwitchArg('DryRun')
   // The watchdog flags only exist on the bundled .mjs runner; dsh-worker.ps1 has no equivalents and
@@ -2680,5 +2701,6 @@ rl.on('close', () => {})
 
 // Test hook: scripts/test-v17.mjs imports this module (stdin closed, so the JSON-RPC loop
 // exits immediately) to exercise the worker-output parser against real noise fixtures and the
-// per-channel context-window clamp.
-export { parseWorkerJsonOutput, clampContextWindowForRoute }
+// per-channel context-window clamp; scripts/test-v19.mjs does the same for the thinking-effort
+// clamp.
+export { parseWorkerJsonOutput, clampContextWindowForRoute, clampThinkingEffortForRoute }

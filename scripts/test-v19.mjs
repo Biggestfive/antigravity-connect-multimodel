@@ -16,6 +16,9 @@
 //   5. multimodel_pipeline end to end: a pure `verify` pipeline runs synchronously, a failing
 //      verify command fails the pipeline, an invalid spec is rejected, and an async pipeline is
 //      registered as a live `kind: 'pipeline'` job that multimodel_jobs can wait on.
+//   6. dispatcher hardening (unit, no MCP session needed): the per-route thinking-effort clamp,
+//      the top-level `error` digest of a failed parallel batch, and the "long task gets one
+//      automatic timeout resume by default" rule.
 //
 // The MCP session is driven through FILES (requests written up front, answers written to an output
 // file) exactly like scripts/test-accounts-auth.mjs: a sandbox that refuses piped child stdio is
@@ -25,6 +28,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { createWorkerDispatcher } from '../src/worker/dispatcher.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const pluginRoot = path.resolve(__dirname, '..')
@@ -133,10 +137,266 @@ function staticChecks() {
   for (const name of ['test:watchdog', 'test:verifier', 'test:pipeline', 'test:panel', 'test:v19']) {
     check(typeof pkg.scripts?.[name] === 'string' && pkg.scripts[name].startsWith('node scripts/'), 'package.json 提供 npm run ' + name)
   }
+
+  // -- dispatcher hardening: thinking-effort clamp wiring --
+  const runWorkerStart = src.indexOf('async function runWorker(')
+  const runWorkerEnd = src.indexOf('// ---------- tools ----------')
+  const runWorkerBody = runWorkerStart >= 0 && runWorkerEnd > runWorkerStart
+    ? src.slice(runWorkerStart, runWorkerEnd)
+    : ''
+  check(
+    runWorkerBody.includes('clampThinkingEffortForRoute(route, model, thinkingEffort)'),
+    'runWorker 在派单前调用 clampThinkingEffortForRoute',
+  )
+  check(
+    runWorkerBody.includes("pushValueArg('ThinkingEffort', effectiveEffort)"),
+    'worker 只收到钳制后的 effectiveEffort',
+  )
+  check(
+    src.includes('clampThinkingEffortForRoute(cand.route, cand.model'),
+    'fallback 切换候选通道时重新钳制 thinkingEffort',
+  )
+  check(
+    /export \{[^}]*clampThinkingEffortForRoute[^}]*\}/.test(src),
+    'server.mjs 导出 clampThinkingEffortForRoute',
+  )
 }
 
 // ---------------------------------------------------------------------------
-// 2. MCP session (file-backed stdio)
+// 2. dispatcher hardening (unit): effort clamp / parallel digest / timeout resume default
+// ---------------------------------------------------------------------------
+
+/** Minimal route catalogue mirroring the shape server.mjs `listRoutes()` returns. */
+function fakeRouteCatalog() {
+  return [
+    {
+      route: 'qwenwork',
+      models: [
+        { id: 'deepseek-flash', supportedEfforts: ['low', 'high', 'max'], defaultEffort: 'high' },
+        { id: 'no-effort-model', supportedEfforts: [], defaultEffort: null },
+        { id: 'no-meta-model' },
+      ],
+    },
+    {
+      route: 'trae',
+      models: [
+        { id: 'mimo-v2.6-flash', supportedEfforts: ['low', 'medium', 'high', 'xhigh'], defaultEffort: 'medium' },
+      ],
+    },
+  ]
+}
+
+function makeDispatcher(overrides = {}) {
+  return createWorkerDispatcher({
+    listRoutes: () => fakeRouteCatalog(),
+    newJobId: () => 'job-test-' + Math.random().toString(36).slice(2),
+    recordDispatchHistory: () => {},
+    shouldSkipRoute: () => ({ skip: false }),
+    selectHealthyCandidate: (candidates) => ({ candidate: candidates[0] || null, index: 0, skipped: false, skippedCandidates: [] }),
+    attributeParallelChanges: () => ({ conflicts: [], violations: [] }),
+    quotaDeltaOf: (before, after) => (typeof before === 'number' && typeof after === 'number'
+      ? Number((after - before).toFixed(4))
+      : null),
+    ...overrides,
+  })
+}
+
+async function dispatcherChecks() {
+  step('2a. clampThinkingEffortForRoute：思考强度前置钳制')
+  const { clampThinkingEffortForRoute, buildFallbackCandidates, runParallelTasks, maybeResumeTimeout } = makeDispatcher()
+
+  const medium = clampThinkingEffortForRoute('qwenwork', 'deepseek-flash', 'medium')
+  check(
+    medium.thinkingEffort === 'high' && medium.clamped === true,
+    '不支持的 medium 自动钳制为相邻档 high',
+    JSON.stringify(medium),
+  )
+  check(
+    typeof medium.warning === 'string' && medium.warning.includes('medium') && medium.warning.includes('high'),
+    '钳制结果附带可读 warning',
+    String(medium.warning),
+  )
+  const upperCase = clampThinkingEffortForRoute('qwenwork', 'deepseek-flash', 'MEDIUM')
+  check(upperCase.thinkingEffort === 'high' && upperCase.clamped === true, 'effort 匹配大小写不敏感', JSON.stringify(upperCase))
+  const supported = clampThinkingEffortForRoute('qwenwork', 'deepseek-flash', 'max')
+  check(
+    supported.thinkingEffort === 'max' && supported.clamped === false && supported.warning === null,
+    '受支持的 effort 原样保留',
+    JSON.stringify(supported),
+  )
+  const stripped = clampThinkingEffortForRoute('qwenwork', 'no-effort-model', 'high')
+  check(
+    stripped.thinkingEffort === null && stripped.clamped === true && typeof stripped.warning === 'string',
+    '空 supportedEfforts 列表 → 剥离 thinkingEffort',
+    JSON.stringify(stripped),
+  )
+  const unknownModel = clampThinkingEffortForRoute('qwenwork', 'unknown-model', 'high')
+  check(
+    unknownModel.thinkingEffort === 'high' && unknownModel.clamped === false,
+    '找不到模型元数据 → 原样透传',
+    JSON.stringify(unknownModel),
+  )
+  const absent = clampThinkingEffortForRoute('qwenwork', 'deepseek-flash', undefined)
+  check(
+    absent.thinkingEffort === undefined && absent.clamped === false,
+    '未传 thinkingEffort → 不做钳制',
+    JSON.stringify(absent),
+  )
+  const unknownEffort = clampThinkingEffortForRoute('qwenwork', 'deepseek-flash', 'ultra')
+  check(unknownEffort.thinkingEffort === 'high' && unknownEffort.clamped === true, '未知档位回退 defaultEffort（high）', JSON.stringify(unknownEffort))
+  const traeMax = clampThinkingEffortForRoute('trae', 'mimo-v2.6-flash', 'max')
+  check(traeMax.thinkingEffort === 'xhigh' && traeMax.clamped === true, 'trae/mimo-v2.6-flash 不接受 max → xhigh', JSON.stringify(traeMax))
+  const traeMedium = clampThinkingEffortForRoute('trae', 'mimo-v2.6-flash', 'medium')
+  check(traeMedium.thinkingEffort === 'medium' && traeMedium.clamped === false, 'trae 支持的 medium 原样保留')
+
+  step('2b. buildFallbackCandidates：候选通道按自身元数据钳制')
+  const candidates = buildFallbackCandidates({
+    fallback: [{ route: 'trae', model: 'mimo-v2.6-flash' }],
+    thinkingEffort: 'max',
+  })
+  check(
+    candidates.length === 1 && candidates[0].route === 'trae' && candidates[0].thinkingEffort === 'xhigh',
+    'fallback 候选带入不支持的 max → 钳制为 xhigh',
+    JSON.stringify(candidates),
+  )
+  const strippedCandidate = buildFallbackCandidates({
+    fallback: [{ route: 'qwenwork', model: 'no-effort-model' }],
+    thinkingEffort: 'high',
+  })
+  check(
+    strippedCandidate.length === 1 && strippedCandidate[0].thinkingEffort === null,
+    '候选模型无思考强度轴 → 候选不再携带 thinkingEffort',
+    JSON.stringify(strippedCandidate),
+  )
+
+  step('2c. runParallelTasks：失败子任务的顶层 error 摘要')
+  const failing = makeDispatcher({
+    runWorkerWithFallback: async (input) => (input.role === 'a'
+      ? { ok: true, toolCalls: 1, changed: [] }
+      : { ok: false, error: 'boom: model rejected', toolCalls: 0, changed: [] }),
+  })
+  const batchJob = { jobId: 'batch-1' }
+  const failedSummary = await failing.runParallelTasks({
+    tasks: [
+      { id: 'a', role: 'a', workDir: pluginRoot, task: 'task a' },
+      { id: 'b', role: 'b', workDir: pluginRoot, task: 'task b' },
+    ],
+    defaultWorkDir: pluginRoot,
+    maxConcurrency: 2,
+    batchJob,
+  })
+  check(
+    failedSummary.ok === false && failedSummary.succeeded === 1 && failedSummary.failed === 1,
+    '批次统计成功 1 / 失败 1',
+    JSON.stringify({ ok: failedSummary.ok, succeeded: failedSummary.succeeded, failed: failedSummary.failed }),
+  )
+  check(
+    typeof failedSummary.error === 'string' && failedSummary.error.includes('b: boom'),
+    '失败批次在返回值顶层聚合 error（id: error）',
+    String(failedSummary.error),
+  )
+  check(!String(failedSummary.error).includes('a:'), '成功的子任务不出现在 error 摘要中', String(failedSummary.error))
+  check(
+    typeof batchJob.lastEvent === 'string' && batchJob.lastEvent.includes('失败 1') && batchJob.lastEvent.includes('b: boom'),
+    'batchJob.lastEvent 保留进度与失败摘要',
+    String(batchJob.lastEvent),
+  )
+
+  const allOk = makeDispatcher({ runWorkerWithFallback: async () => ({ ok: true, toolCalls: 1, changed: [] }) })
+  const okBatchJob = { jobId: 'batch-2' }
+  const okSummary = await allOk.runParallelTasks({
+    tasks: [{ id: 'a', role: 'a', workDir: pluginRoot, task: 'task a' }],
+    defaultWorkDir: pluginRoot,
+    batchJob: okBatchJob,
+  })
+  check(okSummary.ok === true && !Object.prototype.hasOwnProperty.call(okSummary, 'error'), '全部成功时顶层不含 error')
+  check(
+    typeof okBatchJob.lastEvent === 'string' && /批次完成：成功 1\/1/.test(okBatchJob.lastEvent),
+    '全部成功时 lastEvent 仍报告成功进度',
+    String(okBatchJob.lastEvent),
+  )
+
+  const longError = makeDispatcher({
+    runWorkerWithFallback: async () => ({ ok: false, error: 'x'.repeat(300), toolCalls: 0, changed: [] }),
+  })
+  const longSummary = await longError.runParallelTasks({
+    tasks: [
+      { id: 'a', role: 'a', workDir: pluginRoot, task: 'task a' },
+      { id: 'b', role: 'b', workDir: pluginRoot, task: 'task b' },
+    ],
+    defaultWorkDir: pluginRoot,
+    maxConcurrency: 2,
+  })
+  check(
+    typeof longSummary.error === 'string' && longSummary.error.endsWith('…') && longSummary.error.length <= 401,
+    'error 摘要超过 400 字符时截断并追加省略号',
+    String(longSummary.error && longSummary.error.length),
+  )
+
+  step('2d. maybeResumeTimeout：长任务默认 1 轮超时接力')
+  const hardTimeoutReport = {
+    ok: false,
+    killed: true,
+    killReason: 'hard_timeout',
+    sessionId: 'sess-test',
+    toolCalls: 5,
+    changed: ['src/a.mjs'],
+    durationMs: 10,
+  }
+  let resumeCalls = 0
+  const resumeOnce = async () => {
+    resumeCalls += 1
+    return { ok: true, toolCalls: 2, changed: ['src/b.mjs'] }
+  }
+
+  const byDefault = await maybeResumeTimeout({ input: { timeoutMs: 600000 }, report: hardTimeoutReport, runWorker: resumeOnce })
+  check(
+    byDefault.resumeRounds === 1 && resumeCalls === 1 && byDefault.report && byDefault.report.ok === true,
+    '未显式配置 + 长任务 → 默认接力 1 轮并合并成功报告',
+    JSON.stringify({ rounds: byDefault.resumeRounds, calls: resumeCalls, ok: byDefault.report && byDefault.report.ok }),
+  )
+  check(byDefault.maxRounds === 1, '默认接力预算为 1 轮', String(byDefault.maxRounds))
+
+  resumeCalls = 0
+  const explicitZero = await maybeResumeTimeout({
+    input: { timeoutMs: 600000, autoResumeOnTimeout: 0 },
+    report: hardTimeoutReport,
+    runWorker: resumeOnce,
+  })
+  check(explicitZero.resumeRounds === 0 && resumeCalls === 0, '显式 autoResumeOnTimeout:0 保持不接力')
+
+  const dryRun = await maybeResumeTimeout({
+    input: { timeoutMs: 600000, dryRun: true },
+    report: hardTimeoutReport,
+    runWorker: resumeOnce,
+  })
+  check(dryRun.resumeRounds === 0, 'dryRun 默认不接力')
+
+  const shortTask = await maybeResumeTimeout({
+    input: { timeoutMs: 60000 },
+    report: hardTimeoutReport,
+    runWorker: resumeOnce,
+  })
+  check(shortTask.resumeRounds === 0, '短任务（timeoutMs < 5 分钟）默认不接力')
+
+  let twoRoundCalls = 0
+  const twoRounds = await maybeResumeTimeout({
+    input: { timeoutMs: 600000, autoResumeOnTimeout: 2 },
+    report: hardTimeoutReport,
+    runWorker: async () => {
+      twoRoundCalls += 1
+      return { ok: false, killed: true, killReason: 'hard_timeout', sessionId: 'sess-test', toolCalls: 3, changed: [] }
+    },
+  })
+  check(
+    twoRounds.resumeRounds === 2 && twoRoundCalls === 2 && twoRounds.maxRounds === 2,
+    '显式 2 轮时接力 2 次（预算不被默认值覆盖）',
+    JSON.stringify({ rounds: twoRounds.resumeRounds, calls: twoRoundCalls, max: twoRounds.maxRounds }),
+  )
+}
+
+// ---------------------------------------------------------------------------
+// 3. MCP session (file-backed stdio)
 // ---------------------------------------------------------------------------
 
 function readJsonLines(file) {
@@ -487,6 +747,7 @@ async function mcpChecks() {
 async function main() {
   console.log('v1.9 接线端到端测试（watchdog / verifier / pipeline / panel-loader）')
   staticChecks()
+  await dispatcherChecks()
   await mcpChecks()
 
   console.log('\n----------------------------------------')
