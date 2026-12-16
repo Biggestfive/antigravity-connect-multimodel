@@ -418,6 +418,138 @@ async function testTraeSync() {
   }
 }
 
+// ---------- 3a. Trae credential de-duplication ----------
+
+// A Trae re-login / token refresh issues a NEW accessToken for the SAME account. Rows used to be
+// keyed by accessToken, so every refresh appended another account and its quota was counted
+// twice. These checks pin the identity to userId: one row per account, carrying the newest token,
+// including for a file that already holds legacy duplicates.
+async function testTraeCredentialDedupe() {
+  step('3a. Trae credentials: one row per userId across token refreshes + legacy duplicates')
+
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'acm-trae-dedupe-'))
+  const routesDir = path.join(root, 'routes')
+  const dataDir = path.join(root, 'data')
+  const dshHome = path.join(root, 'dsh-home')
+  const home = path.join(root, 'user-home')
+  const appData = path.join(root, 'AppData', 'Roaming')
+  for (const dir of [routesDir, dataDir, dshHome, home]) fs.mkdirSync(dir, { recursive: true })
+  for (const file of ['channels.json', 'apikey.yml', 'account.yml']) {
+    fs.copyFileSync(path.join(pluginRoot, 'routes', file), path.join(routesDir, file))
+  }
+
+  const fixtures = { root, routesDir, dataDir, dshHome, home, appData }
+  const traeFile = path.join(dshHome, '.trae-auth.cn.json')
+  const initRequest = {
+    id: 1,
+    method: 'initialize',
+    params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'trae-dedupe-test', version: '1.0' } },
+  }
+  const stateCall = (id, args) => ({ id, method: 'tools/call', params: { name: 'neon_dsh_state', arguments: args } })
+  const importTrae = (payload) => runServerSession({
+    fixtures,
+    requests: [
+      initRequest,
+      stateCall(2, { action: 'accountsSaveCredential', route: 'trae', credential: JSON.stringify(payload) }),
+    ],
+  })
+  const readTraeFile = () => JSON.parse(fs.readFileSync(traeFile, 'utf8'))
+
+  try {
+    // -- the same userId imported twice with two different accessTokens (a refresh) --
+    const firstToken = 'trae-dedupe-token-first-0a1b'
+    const secondToken = 'trae-dedupe-token-second-2c3d'
+    const run1 = await importTrae({
+      accessToken: firstToken, userId: '90002', accountName: 'trae-dup-account',
+      host: 'https://api.trae.cn', edition: 'cn',
+    })
+    assert(run1.exit && run1.exit.code === 0, 'server.mjs (import 1) exited cleanly: ' + JSON.stringify(run1.exit) + '\n' + run1.stderr.slice(-2000))
+    resultOf(run1, 1)
+    const saved1 = resultOf(run1, 2)
+    assert(saved1.isError === false, 'the first Trae credential import did not error: ' + textOf(saved1))
+    assert(saved1.structuredContent.accountCount === 1, 'the first import reports 1 account (got ' + saved1.structuredContent.accountCount + ')')
+    assert(readTraeFile().credentials[0].accessToken === firstToken, 'the first token is on disk')
+
+    const run2 = await importTrae({
+      accessToken: secondToken, userId: '90002', accountName: 'trae-dup-account',
+      host: 'https://api.trae.cn', edition: 'cn',
+    })
+    assert(run2.exit && run2.exit.code === 0, 'server.mjs (import 2) exited cleanly: ' + JSON.stringify(run2.exit) + '\n' + run2.stderr.slice(-2000))
+    resultOf(run2, 1)
+    const saved2 = resultOf(run2, 2)
+    assert(saved2.isError === false, 'the second Trae credential import did not error: ' + textOf(saved2))
+    assert(saved2.structuredContent.accountCount === 1,
+      'a refreshed token for the same userId stays ONE account (got ' + saved2.structuredContent.accountCount + ')')
+    const afterRefresh = readTraeFile()
+    assert(afterRefresh.credentials.length === 1, 'the file holds exactly one credential row: ' + JSON.stringify(afterRefresh.credentials))
+    assert(afterRefresh.credentials[0].accessToken === secondToken, 'the newest accessToken replaced the previous one')
+    assert(!afterRefresh.credentials.some((c) => c.accessToken === firstToken), 'the superseded token is gone')
+    assert(afterRefresh.credentials[0].userId === '90002', 'the surviving row still names its userId')
+    ok('a token refresh for the same userId updates its row instead of appending a duplicate account')
+
+    // -- a legacy file that ALREADY holds two rows for one userId --
+    const now = Date.now()
+    const legacyOld = 'trae-legacy-token-old-4e5f'
+    const legacyNew = 'trae-legacy-token-new-6a7b'
+    fs.writeFileSync(traeFile, JSON.stringify({
+      version: 1,
+      credentials: [
+        { accessToken: legacyOld, userId: '90002', accountName: 'trae-dup-account', host: 'https://api.trae.cn', edition: 'cn', expiresAtMs: now + 60e3 },
+        { accessToken: legacyNew, userId: '90002', accountName: 'trae-dup-account', host: 'https://api.trae.cn', edition: 'cn', expiresAtMs: now + 3600e3 },
+      ],
+    }, null, 2) + '\n', 'utf8')
+
+    const readRun = await runServerSession({
+      fixtures,
+      requests: [
+        initRequest,
+        stateCall(2, { action: 'accountsList' }),
+        { id: 3, method: 'tools/call', params: { name: 'deepseek_quota', arguments: {} } },
+      ],
+    })
+    assert(readRun.exit && readRun.exit.code === 0, 'server.mjs (read) exited cleanly: ' + JSON.stringify(readRun.exit) + '\n' + readRun.stderr.slice(-2000))
+    resultOf(readRun, 1)
+
+    const listed = resultOf(readRun, 2)
+    const traeInfo = ((listed.structuredContent || {}).accounts || {}).trae || {}
+    assert(Array.isArray(traeInfo.accounts) && traeInfo.accounts.length === 1,
+      'accountsList reports the duplicated history as ONE Trae account (got ' + JSON.stringify(traeInfo.accounts) + ')')
+    assert(traeInfo.accounts[0].userId === '90002', 'the single reported account is the real userId')
+    ok('accountsList collapses a legacy duplicated .trae-auth.cn.json to one account')
+
+    const quota = resultOf(readRun, 3)
+    const traeQuota = (quota.structuredContent || {}).trae || {}
+    assert(traeQuota.accountCount === 1,
+      'quotaTrae measures the duplicated history as ONE account (got ' + JSON.stringify({ accountCount: traeQuota.accountCount, error: traeQuota.error }) + ')')
+    assert(Array.isArray(traeQuota.accounts) && traeQuota.accounts.length === 1,
+      'quotaTrae returns a single per-account measurement (got ' + JSON.stringify(traeQuota.accounts) + ')')
+    ok('quotaTrae no longer double-counts a duplicated Trae history')
+
+    // -- the duplicate rows are pruned the next time the file is written (with a backup) --
+    const run3 = await importTrae({
+      accessToken: 'trae-dedupe-token-third-8c9d', userId: '91003', accountName: 'trae-third-account',
+      host: 'https://api.trae.cn', edition: 'cn',
+    })
+    assert(run3.exit && run3.exit.code === 0, 'server.mjs (import 3) exited cleanly: ' + JSON.stringify(run3.exit) + '\n' + run3.stderr.slice(-2000))
+    resultOf(run3, 1)
+    const saved3 = resultOf(run3, 2)
+    assert(saved3.structuredContent.accountCount === 2,
+      'the legacy duplicate pair collapsed next to the new account (got ' + saved3.structuredContent.accountCount + ')')
+    const written = readTraeFile()
+    assert(written.credentials.length === 2, 'the rewritten file holds two rows: ' + JSON.stringify(written.credentials))
+    const dupRow = written.credentials.find((c) => c.userId === '90002') || null
+    assert(dupRow, 'the refreshed account kept its row')
+    assert(dupRow.accessToken === legacyNew, 'the row with the later expiresAtMs won (got ' + dupRow.accessToken + ')')
+    assert(!written.credentials.some((c) => c.accessToken === legacyOld), 'the stale duplicate row is gone')
+    assert(written.credentials.every((c) => c.accessToken), 'no token-less row was written')
+    assert(saved3.structuredContent.backupFile && fs.existsSync(saved3.structuredContent.backupFile),
+      'the pre-dedupe file was backed up before the atomic rewrite')
+    ok('saveConnectorCredential prunes legacy duplicates, keeps the newest row and backs the old file up')
+  } finally {
+    cleanup(root)
+  }
+}
+
 // ---------- 3. server.mjs over stdio ----------
 
 // The MCP session is driven through FILES rather than pipes: every request is written up
@@ -683,6 +815,8 @@ async function testServerStdio() {
     assert(aliasSync.isError === false, 'deepseek_accounts sync_desktop ok: ' + textOf(aliasSync))
     assert(aliasSync.structuredContent.action === 'accountsSyncDesktop', 'sync_desktop maps to accountsSyncDesktop')
     assert(aliasSync.structuredContent.importedCount >= 1, 'sync_desktop imported the account')
+    assert(aliasSync.structuredContent.accountCount === 1,
+      're-syncing the same Trae userId keeps a single credential row (got ' + aliasSync.structuredContent.accountCount + ')')
 
     const aliasPoll = resultOf(second, 4)
     assert(aliasPoll.structuredContent.action === 'accountsOAuthPoll', 'oauth_poll maps to accountsOAuthPoll')
@@ -2127,6 +2261,7 @@ async function main() {
   const cases = [
     ['WorkBuddy browser OAuth', testWorkbuddyOAuth],
     ['Trae local client sync', testTraeSync],
+    ['Trae credential de-duplication', testTraeCredentialDedupe],
     ['server.mjs stdio integration', testServerStdio],
     ['panel / server contract', testPanelAndServerContract],
     ['WorkBuddy vault + live credits', testWorkbuddyVault],

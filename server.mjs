@@ -1496,7 +1496,9 @@ async function quotaTrae() {
   const file = connectorCredentialFile('trae')
   if (!fs.existsSync(file)) return { ok: false, error: '未找到 Trae 凭据' }
   const j = JSON.parse(fs.readFileSync(file, 'utf8'))
-  const creds = (Array.isArray(j.credentials) ? j.credentials : []).filter((c) => c && c.accessToken)
+  // History may hold several rows for one account (one per token refresh): collapse them first,
+  // otherwise every stale copy adds its quota to the total.
+  const creds = dedupeTraeCredentials(traeCredentialList(j)).filter((c) => c && c.accessToken)
   if (!creds.length) return { ok: false, error: 'Trae 凭据为空' }
 
   const perAccount = await Promise.all(creds.map(async (c, idx) => {
@@ -2381,19 +2383,85 @@ function normalizeTraeEntry(value, index) {
   return { ...src, accessToken }
 }
 
-// Merge entries into the file's `credentials` array, de-duplicating by accessToken.
+// Stable identity of a Trae credential row. The accessToken is NOT the identity: the Trae client
+// hands out a fresh token on every re-login / refresh, so keying by token appended a second row
+// for the same account (and its quota got counted twice). userId (scoped by edition) wins, then
+// accountId, and only as a last resort the token itself.
+function traeIdentityKey(entry) {
+  const c = entry && typeof entry === 'object' ? entry : {}
+  const userId = String(c.userId === undefined || c.userId === null ? '' : c.userId).trim()
+  if (userId) {
+    const edition = String(c.edition === undefined || c.edition === null || c.edition === '' ? 'cn' : c.edition)
+      .trim()
+      .toLowerCase()
+    return `uid:${edition}:${userId}`
+  }
+  const accountId = String(c.accountId === undefined || c.accountId === null ? '' : c.accountId).trim()
+  if (accountId) return `aid:${accountId}`
+  return `tok:${String(c.accessToken || c.token || '').trim()}`
+}
+
+// Merge one credential row over another: the newer row wins, but it must not blank out a field
+// the older row already knew (a refresh response is usually only a token).
+function mergeTraeEntry(prev, next) {
+  const merged = { ...(prev && typeof prev === 'object' ? prev : {}) }
+  const source = next && typeof next === 'object' ? next : {}
+  for (const [field, value] of Object.entries(source)) {
+    const empty = value === undefined || value === null || value === ''
+    const kept = merged[field] !== undefined && merged[field] !== null && merged[field] !== ''
+    if (empty && kept) continue
+    merged[field] = value
+  }
+  return merged
+}
+
+// Collapse a Trae credential list to one row per account identity. Rows without a token are
+// dropped; when a key repeats, the row with the larger expiresAtMs wins (ties: the later row).
+function dedupeTraeCredentials(list) {
+  const out = []
+  const slots = new Map()
+  for (const raw of Array.isArray(list) ? list : []) {
+    if (!raw || typeof raw !== 'object') continue
+    const entry = { ...raw }
+    const token = String(entry.accessToken || entry.token || '').trim()
+    if (!token) continue
+    if (!entry.accessToken) entry.accessToken = token
+    const key = traeIdentityKey(entry)
+    const at = slots.get(key)
+    if (at === undefined) {
+      slots.set(key, out.length)
+      out.push(entry)
+      continue
+    }
+    const prev = out[at]
+    const prevExp = typeof prev.expiresAtMs === 'number' ? prev.expiresAtMs : -Infinity
+    const nextExp = typeof entry.expiresAtMs === 'number' ? entry.expiresAtMs : -Infinity
+    const winner = nextExp >= prevExp ? entry : prev
+    const loser = winner === entry ? prev : entry
+    out[at] = mergeTraeEntry(loser, winner)
+  }
+  return out
+}
+
+// Merge entries into the file's `credentials` array, de-duplicating by account identity
+// (traeIdentityKey) and by accessToken, so a re-login updates its row instead of appending one.
 function mergeTraeCredential(existing, entries) {
   const base = existing && typeof existing === 'object' && !Array.isArray(existing) ? { ...existing } : {}
-  const list = traeCredentialList(base).map((c) => ({ ...c }))
+  // De-duplicate whatever the file already holds first: older builds appended one row per token
+  // refresh, and merging on top of that would keep the stale duplicate alive.
+  const list = dedupeTraeCredentials(traeCredentialList(base)).map((c) => ({ ...c }))
   for (const entry of entries) {
-    const token = entry.accessToken
-    const idx = list.findIndex((c) => String((c && c.accessToken) || '').trim() === token)
-    if (idx >= 0) list[idx] = { ...list[idx], ...entry }
+    const key = traeIdentityKey(entry)
+    const token = String(entry.accessToken || '').trim()
+    const idx = list.findIndex((c) => traeIdentityKey(c) === key
+      || (token !== '' && String((c && c.accessToken) || '').trim() === token))
+    if (idx >= 0) list[idx] = mergeTraeEntry(list[idx], entry)
     else list.push({ ...entry })
   }
-  base.credentials = list
+  const deduped = dedupeTraeCredentials(list)
+  base.credentials = deduped
   base.updatedAt = new Date().toISOString()
-  return { file: base, accountCount: list.length }
+  return { file: base, accountCount: deduped.length }
 }
 
 // App-only fallback for connector login: import a WorkBuddy pool / Trae auth credential
@@ -3036,7 +3104,7 @@ function traePoolCandidates() {
   const rows = []
   const seenIds = new Set()
   const seenTokens = new Set()
-  for (const entry of traeCredentialList(document)) {
+  for (const entry of dedupeTraeCredentials(traeCredentialList(document))) {
     const edition = entry && typeof entry.edition === 'string' && entry.edition !== '' ? entry.edition : 'cn'
     const account = normalizeTraeAccount(entry, { edition })
     if (!account || seenIds.has(account.accountId)) continue
@@ -3404,7 +3472,8 @@ async function collectAccounts() {
     if (!info.exists) { info.error = '未找到 Trae 凭据'; return info }
     try {
       const j = JSON.parse(fs.readFileSync(file, 'utf8'))
-      const creds = Array.isArray(j.credentials) ? j.credentials : (j.credentials ? [j.credentials] : [])
+      // Same collapse as quotaTrae(): a duplicated history must not show the account twice.
+      const creds = dedupeTraeCredentials(traeCredentialList(j))
       info.accounts = creds.map((c, i) => ({
         accountName: c.accountName || c.userId || `账号 ${i + 1}`,
         userId: c.userId || null,
