@@ -134,9 +134,10 @@ const SYNC_PS1 = path.join(__dirname, 'scripts', 'sync-routes.ps1')
 // POWER_SHELL, otherwise the bundled .mjs runner wins and runs on process.execPath (standalone mode).
 function pickScriptRunner(envValue, mjsPath, ps1Path) {
   const explicit = resolveEnvPath(envValue, '')
-  if (explicit && /\.ps1$/i.test(explicit)) return { script: explicit, mode: 'powershell' }
+  if (explicit) {
+    return { script: explicit, mode: /\.ps1$/i.test(explicit) ? 'powershell' : 'node' }
+  }
   if (fs.existsSync(mjsPath)) return { script: mjsPath, mode: 'node' }
-  if (explicit) return { script: explicit, mode: 'node' }
   return { script: ps1Path, mode: 'powershell' }
 }
 

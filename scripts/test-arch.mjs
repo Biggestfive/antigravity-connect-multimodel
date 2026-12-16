@@ -22,7 +22,7 @@ const installPs1Path = path.join(pluginRoot, 'scripts', 'install.ps1')
 const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'acm-arch-test-'))
 const tmpRoutesDir = path.join(tmpRoot, 'routes')
 const tmpDataDir = path.join(tmpRoot, 'data')
-const mockWorkerPath = path.join(tmpRoot, 'mock-worker.ps1')
+const mockWorkerPath = path.join(tmpRoot, 'mock-worker.mjs')
 
 function assert(cond, msg) {
   if (!cond) throw new Error('ASSERT FAILED: ' + msg)
@@ -37,19 +37,43 @@ function setupFixtures() {
   fs.writeFileSync(path.join(tmpRoutesDir, 'workbuddy.yml'), '- id: dsh-connect-workbuddy\n  config:\n    regions:\n      cn:\n        enabledModelIds:\n          - deepseek-v4.1-flash\n', 'utf8')
   fs.writeFileSync(path.join(tmpRoutesDir, 'qwenwork.yml'), '- insert:\n    - id: llm-qwenwork\n      config:\n        enabledSites: [cn]\n', 'utf8')
 
+  // Cross-platform mock worker: plain Node.js, no PowerShell dependency. The MCP server
+  // launches a non-`.ps1` NEON_DSH_WORKER on process.execPath, so this runs on Linux CI too.
+  // Accepts both `--route value` and `--route=value` (and the same for `--model`).
   fs.writeFileSync(
     mockWorkerPath,
-    Buffer.from('\uFEFF' + `[CmdletBinding()]
-param([string]$Task,[string]$TaskFile,[string]$WorkDir,[string]$SessionId,[string]$Route='auto',[string]$Model,[string]$ThinkingEffort,[string]$OverlayFile,[string]$StatusFile,[switch]$NoContract,[switch]$DryRun)
-$utf8 = New-Object System.Text.UTF8Encoding $false
-[Console]::OutputEncoding = $utf8; $OutputEncoding = $utf8
-if ($Route -eq 'workbuddy') {
-  [pscustomobject]@{ ok=$false; exitCode=1; route=$Route; model=$Model; toolCalls=0; changed=@(); error='HTTP 402 hard_credit'; errors=@('402 hard_credit') } | ConvertTo-Json -Compress
-  exit 1
+    `#!/usr/bin/env node
+// Mock worker for arch tests — pure Node.js, no PowerShell required.
+function argValue(argv, name) {
+  const prefix = '--' + name
+  for (let i = 0; i < argv.length; i += 1) {
+    const token = argv[i]
+    if (token === prefix) {
+      const next = argv[i + 1]
+      return typeof next === 'string' && !next.startsWith('--') ? next : ''
+    }
+    if (token.startsWith(prefix + '=')) return token.slice(prefix.length + 1)
+  }
+  return ''
 }
-[pscustomobject]@{ ok=$true; exitCode=0; durationMs=50; route=$Route; model=$Model; sessionId='sid-arch'; toolCalls=1; final='ARCH_OK'; errors=@(); changed=@(); warnings=@() } | ConvertTo-Json -Compress
-exit 0
-`, 'utf8'),
+const argv = process.argv.slice(2)
+const route = argValue(argv, 'route')
+const model = argValue(argv, 'model')
+if (route === 'workbuddy') {
+  process.stdout.write(JSON.stringify({
+    ok: false, exitCode: 1, route, model, toolCalls: 0, changed: [],
+    error: 'HTTP 402 hard_credit', errors: ['402 hard_credit'],
+  }) + '\\n')
+  process.exit(1)
+}
+process.stdout.write(JSON.stringify({
+  ok: true, exitCode: 0, durationMs: 50, route, model,
+  sessionId: 'sid-arch', toolCalls: 1, final: 'ARCH_OK',
+  errors: [], changed: [], warnings: [],
+}) + '\\n')
+process.exit(0)
+`,
+    'utf8',
   )
 }
 
