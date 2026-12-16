@@ -2662,7 +2662,11 @@ html[data-theme="dark"] {
     var loginBtn = $('launchLoginBtn');
     if (loginBtn) loginBtn.addEventListener('click', function () { showLoginGuide(route); });
     var openQwenworkBtn = $('openQwenworkBtn');
-    if (openQwenworkBtn) openQwenworkBtn.addEventListener('click', function () { openConnectorBrowser('qwenwork', openQwenworkBtn); });
+    if (openQwenworkBtn) openQwenworkBtn.addEventListener('click', function () {
+      var siteSel = $('qwSiteSel');
+      var siteId = (siteSel && siteSel.value ? siteSel.value : 'cn').toLowerCase();
+      openConnectorBrowser('qwenwork', openQwenworkBtn, siteId === 'intl' ? 'intl' : 'cn');
+    });
   }
 
   async function submitQwenworkPat() {
@@ -3035,8 +3039,12 @@ html[data-theme="dark"] {
     btn.insertAdjacentElement('afterend', box);
   }
 
-  async function openConnectorBrowser(route, btn) {
-    var backendOpen = callAccountsTool('open_browser', 'accountsOpenBrowser', { route: route }).then(function (result) {
+  async function openConnectorBrowser(route, btn, siteId) {
+    // 千问办公分 cn / intl 两个独立站点，登录域名不同：把当前下拉框选中的站点一并传给后端，
+    // 否则后端只能按 cn 打开默认页。
+    var payload = { route: route };
+    if (siteId) payload.siteId = siteId;
+    var backendOpen = callAccountsTool('open_browser', 'accountsOpenBrowser', payload).then(function (result) {
       return result;
     }, function () {
       return null;

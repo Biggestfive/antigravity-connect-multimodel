@@ -773,6 +773,14 @@ async function testPanelAndServerContract() {
   assert(sent[3].args.action === 'oauth_poll', 'dsAction wins over a stray payload.action')
   ok('legacy object form unchanged, dsAction always wins')
 
+  // -- a2) the QwenWork button must hand the selected site to openConnectorBrowser --
+  const qwClickAt = panelSource.indexOf("openConnectorBrowser('qwenwork', openQwenworkBtn")
+  assert(qwClickAt >= 0, 'panel.html wires the 🌐 打开千问办公 button to openConnectorBrowser')
+  const qwClickWindow = panelSource.slice(Math.max(0, qwClickAt - 400), qwClickAt + 200)
+  assert(/qwSiteSel/.test(qwClickWindow), 'the QwenWork button reads the selected site from #qwSiteSel')
+  assert(/,\s*siteId\b/.test(panelSource.slice(qwClickAt, qwClickAt + 200)), 'the QwenWork button passes that siteId as the third argument')
+  ok('panel.html passes the selected QwenWork siteId (cn / intl) into openConnectorBrowser')
+
   dsEnabled = false
   const fallback = await callAccountsTool('open_browser', 'accountsOpenBrowser', { route: 'doubao' })
   const last = sent[sent.length - 1]
@@ -784,14 +792,17 @@ async function testPanelAndServerContract() {
   // -- b) server.mjs accountsOpenBrowser must report a boolean browserOpened --
   const serverSource = fs.readFileSync(serverPath, 'utf8')
   const openSource = extractFunction(serverSource, 'function accountsOpenBrowser(')
+  // The route -> login page map is read back out of server.mjs instead of being re-typed here:
+  // a wrong default (the old C-end https://qianwen.aliyun.com/ for qwenwork) then fails below.
+  const loginUrlsMatch = serverSource.match(/const ACCOUNTS_LOGIN_URLS = \{[\s\S]*?\n\}/)
+  assert(loginUrlsMatch, 'server.mjs still declares the ACCOUNTS_LOGIN_URLS map')
+  const loginUrls = vm.runInNewContext(
+    `(${loginUrlsMatch[0].replace(/^const\s+ACCOUNTS_LOGIN_URLS\s*=\s*/, '')})`,
+  )
+  const launched = []
   const sandboxFor = (opened) => vm.runInNewContext(`(${openSource})`, {
-    openExternalUrl: () => opened,
-    ACCOUNTS_LOGIN_URLS: {
-      doubao: 'https://www.doubao.com/',
-      qwenwork: 'https://qianwen.aliyun.com/',
-      workbuddy: 'https://www.codebuddy.cn/',
-      trae: 'https://www.trae.cn/',
-    },
+    openExternalUrl: (target) => { launched.push(target); return opened },
+    ACCOUNTS_LOGIN_URLS: loginUrls,
   })
 
   const opened = sandboxFor({ ok: true, url: 'https://www.doubao.com/', launcher: 'powershell.exe' })({ route: 'doubao' })
@@ -804,6 +815,22 @@ async function testPanelAndServerContract() {
   try { sandboxFor({ ok: true })({}) } catch (err) { noTarget = err }
   assert(noTarget && /url/.test(noTarget.message), 'no url and no known route still throws')
   ok('accountsOpenBrowser returns browserOpened (boolean) plus browserError on failure')
+
+  // -- c) QwenWork opens its own product site, and follows siteId for the intl site --
+  launched.length = 0
+  const qwCn = sandboxFor({ ok: true, launcher: 'powershell.exe' })({ route: 'qwenwork' })
+  assert(launched[0] === 'https://www.qwenwork.cn/', `qwenwork opens https://www.qwenwork.cn/ (got ${launched[0]})`)
+  assert(qwCn.loginUrl === 'https://www.qwenwork.cn/', 'loginUrl reports the cn QwenWork page')
+  const qwIntl = sandboxFor({ ok: true, launcher: 'powershell.exe' })({ route: 'qwenwork', siteId: 'intl' })
+  assert(launched[1] === 'https://www.qwenwork.ai/', `siteId=intl opens https://www.qwenwork.ai/ (got ${launched[1]})`)
+  assert(qwIntl.loginUrl === 'https://www.qwenwork.ai/', 'loginUrl follows siteId')
+  sandboxFor({ ok: true, launcher: 'powershell.exe' })({ route: 'qwenwork', siteId: 'intl', url: 'https://www.qwenwork.cn/sso' })
+  assert(launched[2] === 'https://www.qwenwork.cn/sso', 'an explicit url still wins over siteId')
+  assert(
+    (serverSource.match(/accountsOpenBrowser\(\{ route: args\.route, url: args\.url, siteId: args\.siteId \}\)/g) || []).length === 2,
+    'both action dispatchers (neon_dsh_state / deepseek_accounts) forward siteId into accountsOpenBrowser',
+  )
+  ok('accountsOpenBrowser maps qwenwork to www.qwenwork.cn / www.qwenwork.ai by siteId')
 }
 
 // ---------- 5. WorkBuddy credential vault + real-time credits ----------

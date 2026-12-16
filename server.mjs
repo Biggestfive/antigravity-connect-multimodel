@@ -2337,7 +2337,10 @@ function saveConnectorCredential({ route, credential } = {}) {
 // caller does not pass an explicit url.
 const ACCOUNTS_LOGIN_URLS = {
   doubao: 'https://www.doubao.com/',
-  qwenwork: 'https://qianwen.aliyun.com/',
+  // QwenWork is an office/B-end product: the C-end https://qianwen.aliyun.com/ page is the
+  // wrong surface entirely, so cn resolves to its own domain. The intl site is a separate
+  // deployment with a separate login domain; accountsOpenBrowser picks it from `siteId`.
+  qwenwork: 'https://www.qwenwork.cn/',
   workbuddy: 'https://www.codebuddy.cn/',
   trae: 'https://www.trae.cn/',
 }
@@ -2436,10 +2439,16 @@ async function accountsSyncDesktop({ route } = {}) {
 }
 
 // Open a login page in the default browser. `url` wins; otherwise the route's own page.
-function accountsOpenBrowser({ route, url } = {}) {
+// QwenWork runs two independent sites (cn / intl) on different domains, so an omitted url for
+// that route follows `siteId` (the panel passes the site selected in its dropdown; cn default).
+function accountsOpenBrowser({ route, url, siteId } = {}) {
   const key = String(route || '').trim().toLowerCase()
   const explicit = typeof url === 'string' ? url.trim() : ''
-  const target = explicit || ACCOUNTS_LOGIN_URLS[key]
+  const site = String(siteId || '').trim().toLowerCase()
+  const routeDefault = key === 'qwenwork' && site === 'intl'
+    ? 'https://www.qwenwork.ai/'
+    : ACCOUNTS_LOGIN_URLS[key]
+  const target = explicit || routeDefault
   if (!target) {
     throw new Error(`accountsOpenBrowser 需要 url，或 route 为 ${Object.keys(ACCOUNTS_LOGIN_URLS).join(' / ')} 之一`)
   }
@@ -2453,7 +2462,7 @@ function accountsOpenBrowser({ route, url } = {}) {
     route: key || null,
     url: opened.url,
     launcher: opened.launcher,
-    loginUrl: ACCOUNTS_LOGIN_URLS[key] || null,
+    loginUrl: routeDefault || null,
   }
   if (!opened.ok) {
     out.browserError = opened.error || null
@@ -5325,7 +5334,7 @@ const TOOLS = [
       properties: {
         action: { type: 'string', enum: ['list', 'add_apikey', 'qwenwork_pat', 'launch_login', 'oauth_start', 'oauth_poll', 'sync_desktop', 'open_browser', 'checkin_status', 'checkin_run'], description: 'list: account status for all channels; add_apikey: store official API key; qwenwork_pat: PAT login; launch_login: login instructions/status for one route; oauth_start: start WorkBuddy browser OAuth; oauth_poll: poll it; sync_desktop: import the local Trae client login; open_browser: open a login page; checkin_status: today`s WorkBuddy/Trae/Doubao check-in progress; checkin_run: claim today`s daily rewards now.' },
         apiKey: { type: 'string', description: 'DeepSeek API key (action=add_apikey). Never echoed back in full.' },
-        siteId: { type: 'string', enum: ['cn', 'intl'], description: 'QwenWork site for action=qwenwork_pat (default cn).' },
+        siteId: { type: 'string', enum: ['cn', 'intl'], description: 'QwenWork site for action=qwenwork_pat / open_browser (default cn).' },
         pat: { type: 'string', description: 'QwenWork Personal Access Token (action=qwenwork_pat). Never echoed back in full.' },
         route: { type: 'string', enum: ['qwenwork', 'doubao', 'workbuddy', 'trae'], description: 'Target route for action=launch_login / oauth_start / oauth_poll (workbuddy) / sync_desktop (trae) / open_browser.' },
         region: { type: 'string', enum: ['cn', 'global'], description: 'WorkBuddy sign-in region for action=oauth_start / oauth_poll (default cn).' },
@@ -5455,7 +5464,7 @@ const TOOLS = [
         },
         discover: { type: 'boolean', description: 'Used by syncRoutes: discover new connector routes while syncing (default true).' },
         dryRun: { type: 'boolean', description: 'Used by syncRoutes: report what would change without writing (default false).' },
-        siteId: { type: 'string', enum: ['cn', 'intl'], description: 'Used by accountsQwenworkPat: which QwenWork site to log in (default cn).' },
+        siteId: { type: 'string', enum: ['cn', 'intl'], description: 'Used by accountsQwenworkPat (which QwenWork site to log in) and accountsOpenBrowser (which site login page to open: cn -> www.qwenwork.cn, intl -> www.qwenwork.ai). Default cn.' },
         pat: { type: 'string', description: 'accountsQwenworkPat: QwenWork Personal Access Token. Written by the connector CLI into <DSH_HOME>/.credentials.yaml; never echoed back.' },
         credential: {
           type: 'string',
@@ -5811,7 +5820,7 @@ async function callTool(name, args) {
     }
     if (action === 'accountsOpenBrowser') {
       try {
-        const res = accountsOpenBrowser({ route: args.route, url: args.url })
+        const res = accountsOpenBrowser({ route: args.route, url: args.url, siteId: args.siteId })
         return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }], structuredContent: res, isError: !res.ok }
       } catch (err) {
         return { content: [{ type: 'text', text: String(err && err.message || err) }], isError: true }
@@ -6069,7 +6078,7 @@ async function callTool(name, args) {
         return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }], structuredContent: res, isError: !res.ok }
       }
       if (action === 'open_browser') {
-        const res = accountsOpenBrowser({ route: args.route, url: args.url })
+        const res = accountsOpenBrowser({ route: args.route, url: args.url, siteId: args.siteId })
         return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }], structuredContent: res, isError: !res.ok }
       }
       if (action === 'checkin_status') {
