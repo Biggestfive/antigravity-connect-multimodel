@@ -25,7 +25,25 @@ import { createRequire } from 'node:module'
 
 // Extracted subsystems (zero-dependency, individually testable modules under src/).
 import { createJobStore } from './src/jobs/job-store.mjs'
-import { createRouteHealthTracker } from './src/routes/health-cooldown.mjs'
+import {
+  SHARED_TRACKER_ID,
+  createRouteHealthTracker,
+  shouldSkipRoute,
+  selectHealthyCandidate,
+  clearRouteCooldown,
+} from './src/routes/health-cooldown.mjs'
+import {
+  firstNumber,
+  quotaDeltaOf,
+  extractRouteQuotaNumber,
+  buildUsageStats,
+  createQuotaSampler,
+} from './src/quota/quota-service.mjs'
+import {
+  attributeParallelChanges,
+  createWorktreeForTask,
+  syncAndCleanupWorktree,
+} from './src/parallel/scope-guard.mjs'
 import {
   normalizeCustomApi,
   trimTrailingSlash,
@@ -299,7 +317,7 @@ function cancelJob(jobId, killer) {
 // ---------- per-route health / cooldown breaker (src/routes/health-cooldown.mjs) ----------
 // A channel that failed with a retryable upstream error (402 / 429 / 503) is parked for a short
 // cooldown and skipped by automatic failover until it expires; a success clears it again.
-const ROUTE_HEALTH = createRouteHealthTracker()
+const ROUTE_HEALTH = createRouteHealthTracker({ trackerId: SHARED_TRACKER_ID })
 
 function ensureDataDir() {
   try { fs.mkdirSync(DATA_DIR, { recursive: true }) } catch {}
@@ -673,52 +691,6 @@ function recordDispatchHistory(input, report) {
     state.history = [entry, ...state.history].slice(0, MAX_HISTORY)
     writePanelState(state)
   } catch {}
-}
-
-function localDateKey(d) {
-  const date = d instanceof Date ? d : new Date(d)
-  if (Number.isNaN(date.getTime())) return null
-  const pad = (n) => String(n).padStart(2, '0')
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`
-}
-
-// Aggregate per-channel usage from dispatch history (runs / duration / measured quota spend).
-function buildUsageStats(history) {
-  const stats = {}
-  const today = localDateKey(new Date())
-  for (const h of Array.isArray(history) ? history : []) {
-    if (!h || typeof h !== 'object') continue
-    const route = String(h.route || 'auto')
-    if (!stats[route]) {
-      stats[route] = {
-        route,
-        runs: 0,
-        succeeded: 0,
-        totalDurationMs: 0,
-        totalQuotaSpent: 0,
-        todayRuns: 0,
-        todayQuotaSpent: 0,
-        lastRunAt: null,
-      }
-    }
-    const s = stats[route]
-    s.runs += 1
-    if (h.ok) s.succeeded += 1
-    if (typeof h.durationMs === 'number' && Number.isFinite(h.durationMs)) s.totalDurationMs += h.durationMs
-    const spent = typeof h.quotaDelta === 'number' && Number.isFinite(h.quotaDelta) ? h.quotaDelta : 0
-    s.totalQuotaSpent += spent
-    if (h.at && (!s.lastRunAt || String(h.at) > s.lastRunAt)) s.lastRunAt = String(h.at)
-    if (h.at && localDateKey(h.at) === today) {
-      s.todayRuns += 1
-      s.todayQuotaSpent += spent
-    }
-  }
-  for (const s of Object.values(stats)) {
-    s.totalQuotaSpent = Number(s.totalQuotaSpent.toFixed(4))
-    s.todayQuotaSpent = Number(s.todayQuotaSpent.toFixed(4))
-    s.avgDurationMs = s.runs ? Math.round(s.totalDurationMs / s.runs) : 0
-  }
-  return stats
 }
 
 // Prefer the plugin's own node_modules/yaml (standalone), falling back to DSH repo if absent.
@@ -1472,7 +1444,7 @@ async function quotaWorkbuddy() {
   for (const row of merged) { delete row.key; delete row.cached }
   for (const row of measuredRows) { delete row.key; delete row.cached }
 
-  return {
+  const result = {
     ok: true,
     accountCount: counted.length,
     totalCredits,
@@ -1489,6 +1461,8 @@ async function quotaWorkbuddy() {
     vaultAccountCount: vaultAccounts.length,
     errors: fetchErrors,
   }
+  if (typeof totalCredits === 'number' && totalCredits > 0) clearRouteCooldown('workbuddy')
+  return result
 }
 
 async function quotaTrae() {
@@ -1550,7 +1524,7 @@ async function quotaTrae() {
   const totalQuota = okList.reduce((s, a) => s + (typeof a.totalQuota === 'number' ? a.totalQuota : 0), 0)
   const used = okList.reduce((s, a) => s + (typeof a.used === 'number' ? a.used : 0), 0)
   const first = okList[0]
-  return {
+  const result = {
     ok: true,
     accountCount: perAccount.length,
     accountName: first.accountName,
@@ -1562,6 +1536,8 @@ async function quotaTrae() {
     packs: first.packs,
     accounts: perAccount,
   }
+  if (typeof totalBalance === 'number' && totalBalance > 0) clearRouteCooldown('trae')
+  return result
 }
 
 async function quotaApikey() {
@@ -1841,6 +1817,9 @@ async function quotaQwenwork() {
       : (failed[0] && failed[0].error) || '千问办公查询失败'
     const result = qwenworkQuotaResult({ accounts: measured, activeKeys, poolFile, totalError })
     if (pool.writeError) result.poolError = pool.writeError
+    if (result.ok && typeof result.totalRemaining === 'number' && result.totalRemaining > 0) {
+      clearRouteCooldown('qwenwork')
+    }
     return result
   } catch (err) {
     return { ok: false, error: String(err && err.message || err), accounts: [], totalRemaining: 0 }
@@ -1863,77 +1842,26 @@ async function getQuota(force) {
   return data
 }
 
-function firstNumber(...values) {
-  for (const v of values) {
-    const n = typeof v === 'string' ? Number(v) : v
-    if (typeof n === 'number' && Number.isFinite(n)) return n
-  }
-  return null
-}
-
 function doubaoRemainingAmount(q) {
-  if (!q || !q.ok) return null
-  const windows = Array.isArray(q.windows) ? q.windows : []
-  let sum = 0
-  let counted = 0
-  for (const w of windows) {
-    if (!w || typeof w !== 'object') continue
-    const total = typeof w.totalAmount === 'number' ? w.totalAmount : null
-    const used = typeof w.usedAmount === 'number' ? w.usedAmount : null
-    if (total !== null && used !== null) { sum += Math.max(0, total - used); counted += 1 }
-    else if (total !== null && typeof w.usedPercent === 'number') { sum += Math.max(0, total * (1 - w.usedPercent / 100)); counted += 1 }
-  }
-  return counted ? Number(sum.toFixed(4)) : null
+  return extractRouteQuotaNumber('doubao', q)
 }
 
 function apikeyCnyBalance(q) {
-  if (!q || !q.ok) return null
-  const list = Array.isArray(q.balances) ? q.balances : []
-  const cny = list.find((b) => String((b && b.currency) || '').toUpperCase() === 'CNY') || list[0]
-  if (!cny) return null
-  return firstNumber(cny.total_balance, cny.totalBalance, cny.topped_up_balance, cny.granted_balance)
+  return extractRouteQuotaNumber('apikey', q)
 }
 
 // Quick single-number quota probe used to measure per-dispatch consumption.
 // Returns null (silently) when the channel is unavailable or slower than `timeoutMs`.
-async function sampleRouteQuotaNumber(route, timeoutMs = QUOTA_SAMPLE_TIMEOUT_MS) {
-  const key = String(route || '').trim().toLowerCase()
-  if (!key || key === 'auto') return null
-  const probe = (async () => {
-    try {
-      if (key === 'workbuddy') {
-        const q = await quotaWorkbuddy()
-        return q && q.ok ? firstNumber(q.totalCredits) : null
-      }
-      if (key === 'qwenwork') {
-        const q = await quotaQwenwork()
-        // The qwenwork pool reports `totalRemaining` across every account; `remaining` is only
-        // the active slot. Sample the pool total first so before/after deltas are comparable
-        // when dispatch rotates between accounts.
-        return q && q.ok ? firstNumber(q.totalRemaining, q.remaining) : null
-      }
-      if (key === 'trae') {
-        const q = await quotaTrae()
-        return q && q.ok ? firstNumber(q.totalBalance) : null
-      }
-      if (key === 'doubao') {
-        return doubaoRemainingAmount(await quotaDoubao())
-      }
-      if (key === 'apikey') {
-        return apikeyCnyBalance(await quotaApikey())
-      }
-      return null
-    } catch { return null }
-  })()
-  const value = await withDeadline(probe, timeoutMs)
-  return typeof value === 'number' && Number.isFinite(value) ? Number(value.toFixed(4)) : null
-}
-
-function quotaDeltaOf(before, after) {
-  return (typeof before === 'number' && typeof after === 'number')
-    ? Number((before - after).toFixed(4))
-    : null
-}
+const sampleRouteQuotaNumber = createQuotaSampler({
+  timeoutMs: QUOTA_SAMPLE_TIMEOUT_MS,
+  providers: {
+    workbuddy: () => quotaWorkbuddy(),
+    qwenwork: () => quotaQwenwork(),
+    trae: () => quotaTrae(),
+    doubao: () => quotaDoubao(),
+    apikey: () => quotaApikey(),
+  },
+})
 
 // ---------- channel accounts ----------
 
@@ -2092,6 +2020,7 @@ async function qwenworkLogin({ siteId, pat } = {}) {
   let saved = null
   const pool = { archived: archivedBefore.archived, registered: null, error: archivedBefore.error }
   if (ok) {
+    clearRouteCooldown('qwenwork')
     QUOTA_CACHE = { at: 0, data: null }
     try {
       const cred = readCredentialFile()
@@ -2571,6 +2500,7 @@ function saveConnectorCredential({ route, credential } = {}) {
   }
 
   const backupFile = writeConnectorCredentialJson(target, payload)
+  clearRouteCooldown(key)
   QUOTA_CACHE = { at: 0, data: null }
   return {
     ok: true,
@@ -2781,6 +2711,7 @@ async function accountsOAuthPoll({ route, loginId, region, siteId } = {}) {
       loginId: id,
       onCredential: (credentialSite, payload) => {
         saved = saveQwenworkCredentialPayload(credentialSite, payload)
+        clearRouteCooldown('qwenwork')
         // The quota panel read .credentials.yaml earlier: drop its 15s cache so the new
         // account shows up on the very next read.
         QUOTA_CACHE = { at: 0, data: null }
@@ -2804,6 +2735,7 @@ async function accountsOAuthPoll({ route, loginId, region, siteId } = {}) {
     region,
     onAccount: (account) => {
       saved = saveConnectorCredential({ route: 'workbuddy', credential: JSON.stringify(account) })
+      clearRouteCooldown('workbuddy')
       QUOTA_CACHE = { at: 0, data: null }
     },
   })
@@ -2841,6 +2773,7 @@ async function accountsSyncDesktop({ route } = {}) {
       if (account.userRegion) entry.userRegion = account.userRegion
       if (account.tenantId) entry.tenantId = account.tenantId
       const saved = saveConnectorCredential({ route: 'trae', credential: JSON.stringify({ credentials: [entry] }) })
+      clearRouteCooldown('trae')
       QUOTA_CACHE = { at: 0, data: null }
       lastSaved = saved
       return { credentialFile: saved.credentialFile, accountCount: saved.accountCount }
@@ -4959,8 +4892,51 @@ function buildFallbackCandidates(input) {
   }
   // Automatic failover prefers channels that are not cooling down after a 402/429/503.
   // When every candidate is parked the full list is returned so a dispatch still has a fallback.
-  const ready = candidates.filter((c) => !ROUTE_HEALTH.isCoolingDown(c.route).cooling)
+  const ready = candidates.filter((c) => !shouldSkipRoute(c.route).skip)
   return ready.length ? ready : candidates
+}
+
+// Reorder fallback candidates so routes currently in a health cooldown are passed over:
+// healthy candidates come first, and every skipped candidate is returned for auditing.
+function orderCandidatesByHealth(candidates) {
+  const remaining = candidates.map((candidate, index) => ({ candidate, index }))
+  const ordered = []
+  const skipped = []
+  const seenSkipped = new Set()
+  while (remaining.length) {
+    const pick = selectHealthyCandidate(remaining.map((entry) => entry.candidate))
+    if (!pick.candidate) {
+      ordered.push(...remaining.map((entry) => entry.candidate))
+      break
+    }
+    for (const s of pick.skippedCandidates || []) {
+      const entry = remaining[s.index]
+      if (!entry || seenSkipped.has(entry.index)) continue
+      seenSkipped.add(entry.index)
+      skipped.push({
+        index: entry.index,
+        route: s.route,
+        model: s.model || null,
+        reason: s.reason || null,
+        retryAfterMs: s.retryAfterMs ?? null,
+        untilMs: s.untilMs ?? null,
+        key: s.key || null,
+      })
+    }
+    const chosen = remaining[pick.index]
+    if (pick.skipped) {
+      // Every remaining candidate is cooling down: keep the earliest-expiring one first so a
+      // dispatch never deadlocks, then preserve the original order of the others.
+      ordered.push(chosen.candidate)
+      for (const entry of remaining) {
+        if (entry !== chosen) ordered.push(entry.candidate)
+      }
+      break
+    }
+    ordered.push(chosen.candidate)
+    remaining.splice(pick.index, 1)
+  }
+  return { ordered, skipped }
 }
 
 function failoverEligible(input, report) {
@@ -5002,6 +4978,12 @@ async function runWorkerWithFallback(input, opts = {}) {
     return cancelledReport
   }
   const candidates = buildFallbackCandidates(baseInput)
+  let skippedCooldown = []
+  if (!baseInput.dryRun && candidates.length) {
+    const ordered = orderCandidatesByHealth(candidates)
+    candidates.splice(0, candidates.length, ...ordered.ordered)
+    skippedCooldown = ordered.skipped
+  }
   const attempts = []
   let didFallback = false
   let currentInput = { ...baseInput }
@@ -5137,6 +5119,7 @@ async function runWorkerWithFallback(input, opts = {}) {
     finalReport.fallbackUsed = true
     finalReport.attempts = attempts
   }
+  if (skippedCooldown.length) finalReport.skippedCooldown = skippedCooldown
   finalReport.jobId = jobId
   if (!finalReport.route) finalReport.route = currentInput.route || 'auto'
   if (!finalReport.model && currentInput.model) finalReport.model = currentInput.model
@@ -5523,16 +5506,10 @@ async function runWorker(input, opts = {}) {
 
 // ---------- parallel multi-route / multi-model subagents ----------
 
-function extractGitPath(statusLine) {
-  if (!statusLine || typeof statusLine !== 'string') return ''
-  const s = statusLine.length >= 4 ? statusLine.slice(3).trim() : statusLine.trim()
-  const arrow = s.lastIndexOf(' -> ')
-  return (arrow >= 0 ? s.slice(arrow + 4).trim() : s).replace(/^"|"$/g, '')
-}
-
-async function runParallelTasks({ tasks, defaultWorkDir, maxConcurrency, batchJob }) {
+async function runParallelTasks({ tasks, defaultWorkDir, maxConcurrency, batchJob, isolate }) {
   const startedAt = Date.now()
   const limit = Math.max(1, Math.min(8, Number(maxConcurrency) || 4))
+  const worktreeIsolation = isolate === 'worktree'
   const results = new Array(tasks.length)
   let nextIdx = 0
 
@@ -5558,8 +5535,8 @@ async function runParallelTasks({ tasks, defaultWorkDir, maxConcurrency, batchJo
       const t = tasks[idx] || {}
       const id = t.id || `subagent-${idx + 1}`
       const role = t.role || id
-      const workDir = t.workDir || defaultWorkDir
-      if (!workDir) {
+      const taskWorkDir = t.workDir || defaultWorkDir
+      if (!taskWorkDir) {
         results[idx] = { id, role, ok: false, error: 'workDir is required (either per-task or defaultWorkDir)' }
         bumpProgress(id, false)
         continue
@@ -5569,41 +5546,85 @@ async function runParallelTasks({ tasks, defaultWorkDir, maxConcurrency, batchJo
         bumpProgress(id, false)
         continue
       }
-      let taskText = t.task
-      if (taskText && Array.isArray(t.allowPaths) && t.allowPaths.length) {
-        const scopeNote = `[并发子代理边界 / Parallel Subagent Scope]\n角色：${role} (${id})\n你仅允许修改以下文件/目录，绝对不要触碰其他并发子代理负责的文件：\n- ${t.allowPaths.join('\n- ')}\n`
-        taskText = `${scopeNote}\n${taskText}`
-      }
-      const input = {
-        role,
-        task: taskText,
-        taskFile: t.taskFile,
-        workDir,
-        sessionId: t.sessionId,
-        route: t.route,
-        model: t.model,
-        thinkingEffort: t.thinkingEffort,
-        contextWindow: typeof t.contextWindow === 'number' ? t.contextWindow : undefined,
-        dryRun: t.dryRun,
-        noContract: t.noContract,
-        timeoutMs: t.timeoutMs,
-        fallback: (t.fallback !== undefined && t.fallback !== null) ? t.fallback : undefined,
-        autoFallback: t.autoFallback,
-      }
-      const subJobId = newJobId()
-      if (batchJob) {
-        if (!Array.isArray(batchJob.subJobIds)) batchJob.subJobIds = []
-        batchJob.subJobIds.push(subJobId)
-        batchJob.lastEvent = `启动子任务 ${id} (${t.route || 'auto'}/${t.model || 'default'})`
-      }
+      let worktreeInfo = null
+      let taskResult = null
       try {
+        if (worktreeIsolation && !t.dryRun) {
+          worktreeInfo = createWorktreeForTask({ repoDir: taskWorkDir, taskId: id })
+        }
+        const workDir = worktreeInfo ? worktreeInfo.worktreeDir : taskWorkDir
+        let taskText = t.task
+        if (taskText && Array.isArray(t.allowPaths) && t.allowPaths.length) {
+          const scopeNote = `[并发子代理边界 / Parallel Subagent Scope]\n角色：${role} (${id})\n你仅允许修改以下文件/目录，绝对不要触碰其他并发子代理负责的文件：\n- ${t.allowPaths.join('\n- ')}\n`
+          taskText = `${scopeNote}\n${taskText}`
+        }
+        const input = {
+          role,
+          task: taskText,
+          taskFile: t.taskFile,
+          workDir,
+          sessionId: t.sessionId,
+          route: t.route,
+          model: t.model,
+          thinkingEffort: t.thinkingEffort,
+          contextWindow: typeof t.contextWindow === 'number' ? t.contextWindow : undefined,
+          dryRun: t.dryRun,
+          noContract: t.noContract,
+          timeoutMs: t.timeoutMs,
+          fallback: (t.fallback !== undefined && t.fallback !== null) ? t.fallback : undefined,
+          autoFallback: t.autoFallback,
+        }
+        const subJobId = newJobId()
+        if (batchJob) {
+          if (!Array.isArray(batchJob.subJobIds)) batchJob.subJobIds = []
+          batchJob.subJobIds.push(subJobId)
+          batchJob.lastEvent = `启动子任务 ${id} (${t.route || 'auto'}/${t.model || 'default'})`
+        }
         const report = await runWorkerWithFallback(input, { jobId: subJobId, kind: 'single' })
         recordDispatchHistory(input, report)
-        results[idx] = { id, role, ...report }
+        taskResult = { id, role, ...report }
+        if (t.allowPaths !== undefined) taskResult.allowPaths = t.allowPaths
+        results[idx] = taskResult
         bumpProgress(id, !!(report && report.ok))
       } catch (err) {
-        results[idx] = { id, role, ok: false, error: String(err && err.message || err) }
+        taskResult = { id, role, ok: false, error: String(err && err.message || err) }
+        results[idx] = taskResult
         bumpProgress(id, false)
+      } finally {
+        if (worktreeInfo) {
+          let synced = null
+          try {
+            synced = syncAndCleanupWorktree({
+              repoDir: taskWorkDir,
+              worktreeDir: worktreeInfo.worktreeDir,
+              allowPaths: t.allowPaths,
+              baseCommit: worktreeInfo.baseCommit,
+            })
+          } catch (err) {
+            synced = {
+              syncedFiles: [],
+              skippedOutOfScope: [],
+              errors: [String(err && err.message || err)],
+              cleaned: false,
+            }
+          }
+          if (taskResult && typeof taskResult === 'object') {
+            taskResult.syncedFiles = Array.isArray(synced.syncedFiles) ? synced.syncedFiles : []
+            taskResult.skippedOutOfScope = Array.isArray(synced.skippedOutOfScope) ? synced.skippedOutOfScope : []
+            taskResult.worktree = {
+              worktreeDir: worktreeInfo.worktreeDir,
+              baseCommit: worktreeInfo.baseCommit,
+              syncedFiles: taskResult.syncedFiles,
+              copiedFiles: Array.isArray(synced.copiedFiles) ? synced.copiedFiles : [],
+              deletedFiles: Array.isArray(synced.deletedFiles) ? synced.deletedFiles : [],
+              skippedOutOfScope: taskResult.skippedOutOfScope,
+              blockedPaths: Array.isArray(synced.blockedPaths) ? synced.blockedPaths : [],
+              errors: Array.isArray(synced.errors) ? synced.errors : [],
+              cleaned: !!synced.cleaned,
+            }
+            results[idx] = taskResult
+          }
+        }
       }
     }
   }
@@ -5619,21 +5640,11 @@ async function runParallelTasks({ tasks, defaultWorkDir, maxConcurrency, batchJo
     }
   }
 
-  // Detect cross-subagent file conflicts
-  const fileOwners = new Map()
-  for (const r of results) {
-    if (!r || !Array.isArray(r.changed)) continue
-    for (const line of r.changed) {
-      const p = extractGitPath(line)
-      if (!p) continue
-      if (!fileOwners.has(p)) fileOwners.set(p, [])
-      fileOwners.get(p).push(`${r.id}(${r.route || 'auto'}/${r.model || 'default'})`)
-    }
-  }
-  const conflicts = []
-  for (const [file, owners] of fileOwners.entries()) {
-    if (owners.length > 1) conflicts.push({ file, subagents: owners })
-  }
+  // Attribute shared-workspace changes by allowPaths instead of treating any file reported
+  // twice as a conflict: eliminates pseudo conflicts and surfaces out-of-scope violations.
+  const attribution = attributeParallelChanges(results, tasks)
+  const conflicts = attribution.conflicts
+  const violations = attribution.violations
   const succeeded = results.filter((r) => r && r.ok).length
   if (batchJob) {
     batchJob.lastEvent = batchJob.cancelled
@@ -5671,6 +5682,7 @@ async function runParallelTasks({ tasks, defaultWorkDir, maxConcurrency, batchJo
     quotaDelta,
     quotaByRoute,
     conflicts,
+    violations,
     results,
   }
 }
@@ -5845,6 +5857,11 @@ const TOOLS = [
         defaultWorkDir: { type: 'string', description: 'Default absolute project directory applied to tasks that omit workDir.' },
         maxConcurrency: { type: 'integer', description: 'Max concurrent subagents (1-8, default 4).' },
         async: { type: 'boolean', description: 'Start the parallel batch asynchronously and return a batch jobId immediately; fetch the result with multimodel_jobs (action=wait/result/status).' },
+        isolate: {
+          type: 'string',
+          enum: ['shared', 'worktree'],
+          description: 'Workspace isolation mode for parallel subagents: shared (default, smart allowPaths attribution) or worktree (isolated git worktree per subagent).',
+        },
         tasks: {
           type: 'array',
           minItems: 1,
@@ -6612,6 +6629,7 @@ async function callTool(name, args) {
             defaultWorkDir: args.defaultWorkDir,
             maxConcurrency: maxConcurrency !== null ? maxConcurrency : undefined,
             batchJob,
+            isolate: args.isolate,
           })
           finishJob(batchJobId, summary.ok ? 'done' : 'failed', summary)
         } catch (err) {
@@ -6645,6 +6663,7 @@ async function callTool(name, args) {
       tasks,
       defaultWorkDir: args.defaultWorkDir,
       maxConcurrency: maxConcurrency !== null ? maxConcurrency : undefined,
+      isolate: args.isolate,
     })
     return {
       content: [{ type: 'text', text: JSON.stringify(summary, null, 2) }],

@@ -2,13 +2,15 @@
 // Architecture integration test suite:
 //   1. Job persistence across server restarts (restoreFromDisk + interrupted orphan handling)
 //   2. Route health cooldowns (402/429 marks route cooling down, success clears, exposed in multimodel_jobs)
-//   3. Cross-platform scripts/install.mjs --dry-run --json + scripts/install.ps1 UTF-8 BOM & AST check
+//   3. Route cooldown unit tests (tiered durations, shouldSkipRoute, selectHealthyCandidate, clearRouteCooldown)
+//   4. Cross-platform scripts/install.mjs --dry-run --json + scripts/install.ps1 UTF-8 BOM & AST check
 import { spawn, execFileSync } from 'node:child_process'
 import path from 'node:path'
 import os from 'node:os'
 import fs from 'node:fs'
 import readline from 'node:readline'
 import { fileURLToPath } from 'node:url'
+import { createRouteHealthTracker } from '../src/routes/health-cooldown.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const pluginRoot = path.resolve(__dirname, '..')
@@ -143,11 +145,171 @@ async function testPersistenceAndCooldown() {
 
     const orphan = await s2.rpc('tools/call', { name: 'multimodel_jobs', arguments: { action: 'status', jobId: 'job-orphan-dead' } })
     assert(orphan.structuredContent?.job?.status === 'interrupted', 'dead orphaned job marked as interrupted on restart')
-    console.log('[OK] 2. Job store persisted & restored reports across MCP server restart')
+    console.log('[OK] 3. Job store persisted & restored reports across MCP server restart')
   } finally {
     s2.child.stdin.end()
     s2.child.kill()
   }
+}
+
+// Pure unit tests for src/routes/health-cooldown.mjs: no server, no sleeping.
+// Every case injects `nowMs` so cooldown expiry can be simulated instantly.
+function testCooldownUnit() {
+  const t0 = 1_000_000
+  const tracker = createRouteHealthTracker()
+
+  // ---- 1) Tiered cooldown durations -------------------------------------------------
+  const c402 = tracker.markFailure('tier-402', 'credit_402', null, { nowMs: t0 })
+  assert(c402 && c402.cooldownMs === 300000, 'credit_402 cools down for 300000ms (5 min)')
+  assert(c402.untilMs === t0 + 300000, 'credit_402 untilMs = now + 300000ms')
+  const c429 = tracker.markFailure('tier-429', 'rate_limit_429', null, { nowMs: t0 })
+  assert(c429 && c429.cooldownMs === 90000, 'legacy rate_limit_429 alias cools down for 90000ms (90 s)')
+  const c429b = tracker.markFailure('tier-429b', 'rate_429', null, { nowMs: t0 })
+  assert(c429b.cooldownMs === 90000, 'rate_429 cools down for 90000ms (90 s)')
+  const cTransient = tracker.markFailure('tier-503', 'service_503', null, { nowMs: t0 })
+  assert(cTransient.cooldownMs === 45000, 'service_503 uses the 45000ms transient tier')
+  const cUnknown = tracker.markFailure('tier-unknown', 'connection_reset', null, { nowMs: t0 })
+  assert(cUnknown.cooldownMs === 45000, 'other connection errors default to 45000ms')
+  assert(
+    c402.cooldownMs > c429.cooldownMs && c429.cooldownMs > cUnknown.cooldownMs,
+    'tier ordering credit_402 > rate_429 > other',
+  )
+  const custom = createRouteHealthTracker({ cooldownMsByReason: { credit_402: 1234 } })
+  assert(
+    custom.markFailure('tier-custom', 'credit_402', null, { nowMs: t0 }).cooldownMs === 1234,
+    'cooldownMsByReason override still wins over the tier default',
+  )
+
+  // ---- 2) shouldSkipRoute -----------------------------------------------------------
+  const skip402 = tracker.shouldSkipRoute('tier-402', undefined, t0 + 1000)
+  assert(skip402.skip === true && skip402.reason === 'credit_402', 'shouldSkipRoute flags a 402-cooled channel')
+  assert(skip402.retryAfterMs === 299000 && skip402.untilMs === t0 + 300000, 'shouldSkipRoute reports retryAfterMs/untilMs')
+  const expired = tracker.shouldSkipRoute('tier-402', undefined, t0 + 300001)
+  assert(expired.skip === false && expired.retryAfterMs === 0, 'shouldSkipRoute unparks the channel once the window elapses')
+  const unknown = tracker.shouldSkipRoute('never-seen', undefined, t0)
+  assert(unknown.skip === false && unknown.reason === null, 'unknown channel is never skipped')
+  assert(tracker.cooldownMsFor('credit_402') === 300000, 'cooldownMsFor exposes the resolved tier duration')
+
+  // ---- 3) route vs route/model granularity ------------------------------------------
+  const t1 = 2_000_000
+  tracker.markFailure({ route: 'gran-wb', model: 'model-a' }, 'credit_402', null, { nowMs: t1 })
+  const snapKeys = tracker.snapshot(t1 + 1).map((s) => s.key)
+  assert(
+    snapKeys.includes('gran-wb') && snapKeys.includes('gran-wb/model-a'),
+    'failure with a model records both route and route/model entries',
+  )
+  assert(tracker.shouldSkipRoute('gran-wb', 'model-a', t1 + 1).skip === true, 'model level cooldown is honoured')
+  assert(
+    tracker.shouldSkipRoute('gran-wb', 'model-b', t1 + 1).skip === true,
+    'channel level cooldown parks sibling models too',
+  )
+  tracker.markFailure('gran-wb2', 'rate_429', null, { model: 'model-x', scope: 'model', nowMs: t1 })
+  assert(
+    tracker.shouldSkipRoute('gran-wb2', 'model-x', t1 + 1).skip === true,
+    'model-scoped cooldown parks that model',
+  )
+  assert(
+    tracker.shouldSkipRoute('gran-wb2', 'model-y', t1 + 1).skip === false,
+    'model-scoped cooldown leaves sibling models eligible',
+  )
+
+  // ---- 4) selectHealthyCandidate ----------------------------------------------------
+  const s0 = 3_000_000
+  const sel = createRouteHealthTracker()
+  sel.markFailure('cand-a', 'credit_402', null, { nowMs: s0 })
+  const picked = sel.selectHealthyCandidate([
+    { route: 'cand-a', model: 'm1' },
+    { route: 'cand-b', model: 'm1' },
+    { route: 'cand-c', model: 'm1' },
+  ], s0 + 1000)
+  assert(picked.candidate && picked.candidate.route === 'cand-b', 'selectHealthyCandidate skips the cooling candidate')
+  assert(picked.index === 1 && picked.skipped === false, 'selectHealthyCandidate returns the first healthy index')
+  assert(
+    picked.skippedCandidates.length === 1
+      && picked.skippedCandidates[0].route === 'cand-a'
+      && picked.skippedCandidates[0].reason === 'credit_402',
+    'skipped candidates are audited with route + reason',
+  )
+  assert(picked.skippedCandidates[0].retryAfterMs === 299000, 'audit entry carries the remaining cooldown')
+
+  const allCooling = createRouteHealthTracker()
+  allCooling.markFailure('all-a', 'credit_402', null, { nowMs: s0 })
+  allCooling.markFailure('all-b', 'rate_429', null, { nowMs: s0 })
+  allCooling.markFailure('all-c', 'totally_unknown', null, { nowMs: s0 })
+  const forced = allCooling.selectHealthyCandidate([
+    { route: 'all-a' },
+    { route: 'all-b' },
+    { route: 'all-c' },
+  ], s0 + 1000)
+  assert(forced.skipped === true && forced.candidate.route === 'all-c', 'all cooling -> earliest expiry candidate (no deadlock)')
+  assert(forced.untilMs === s0 + 45000 && forced.retryAfterMs === 44000, 'earliest expiry is what gets reported')
+  assert(forced.skippedCandidates.length === 3, 'every passed over candidate is audited')
+
+  const partial = createRouteHealthTracker()
+  partial.markFailure('mix', 'rate_429', null, { model: 'bad', scope: 'model', nowMs: s0 })
+  const mixPick = partial.selectHealthyCandidate([
+    { route: 'mix', model: 'bad' },
+    { route: 'mix', model: 'good' },
+  ], s0 + 10)
+  assert(
+    mixPick.index === 1 && mixPick.candidate.model === 'good',
+    'selectHealthyCandidate prefers the sibling model of a partially parked channel',
+  )
+  assert(mixPick.skippedCandidates[0].model === 'bad', 'audit entry names the parked model')
+  const plain = partial.selectHealthyCandidate(['plain-route'], s0 + 10)
+  assert(plain.index === 0 && plain.skipped === false && plain.candidate === 'plain-route', 'plain string candidates still work')
+  const empty = partial.selectHealthyCandidate([], s0 + 10)
+  assert(empty.candidate === null && empty.index === -1 && empty.skipped === false, 'empty candidate list yields a null candidate')
+
+  // ---- 5) clearRouteCooldown --------------------------------------------------------
+  const q0 = 4_000_000
+  const clr = createRouteHealthTracker()
+  clr.markFailure('quota-wb', 'credit_402', null, { nowMs: q0 })
+  clr.markFailure({ route: 'quota-wb', model: 'm1' }, 'credit_402', null, { nowMs: q0 })
+  assert(clr.shouldSkipRoute('quota-wb', 'm1', q0 + 1).skip === true, 'channel + model cooling before the quota refresh')
+  assert(clr.clearRouteCooldown('quota-wb') === true, 'clearRouteCooldown reports the release')
+  assert(clr.shouldSkipRoute('quota-wb', 'm1', q0 + 1).skip === false, 'quota refresh releases the 402 cooldown')
+  assert(clr.snapshot(q0 + 1).length === 0, 'no cooldown entry survives clearRouteCooldown')
+  assert(clr.clearRouteCooldown('quota-wb') === false, 'clearRouteCooldown is idempotent')
+  assert(clr.clearRouteCooldown('') === false, 'clearRouteCooldown ignores an empty route')
+
+  // ---- 6) existing surface stays backward compatible --------------------------------
+  const legacy = createRouteHealthTracker()
+  legacy.markFailure('legacy-wb', 'credit_402', 'http 402', { nowMs: q0 })
+  assert(legacy.isCoolingDown('legacy-wb', q0 + 1).cooling === true, 'isCoolingDown(route, nowMs) still reports cooling')
+  assert(legacy.markSuccess('legacy-wb') === true, 'markSuccess clears the route cooldown')
+  assert(legacy.isCoolingDown('legacy-wb', q0 + 1).cooling === false, 'route is healthy again after success')
+  legacy.markFailure('legacy-cool', 'rate_429', null, { nowMs: q0 })
+  const eligible = legacy.filterEligibleRoutes([{ route: 'legacy-cool' }, { route: 'legacy-wb' }, 'plain-route'], q0 + 1)
+  assert(
+    eligible.length === 2 && eligible[0].route === 'legacy-wb' && eligible[1] === 'plain-route',
+    'filterEligibleRoutes still drops cooling routes and keeps order',
+  )
+  const legacySnap = legacy.snapshot(q0 + 1)
+  assert(
+    legacySnap.some((s) => s.route === 'legacy-cool' && s.reason === 'rate_429' && s.cooling === true),
+    'snapshot keeps the legacy field semantics',
+  )
+
+  // ---- 7) optional named shared state (so module helpers see the same cooldowns) -----
+  const sharedA = createRouteHealthTracker({ trackerId: 'unit-shared' })
+  const sharedB = createRouteHealthTracker({ trackerId: 'unit-shared' })
+  sharedA.markFailure('shared-wb', 'credit_402', null, { nowMs: q0 })
+  assert(
+    sharedB.shouldSkipRoute('shared-wb', undefined, q0 + 1).skip === true,
+    'trackers sharing a trackerId observe the same cooldowns',
+  )
+  assert(sharedB.clearRouteCooldown('shared-wb') === true, 'either shared tracker can release the cooldown')
+  assert(
+    sharedA.shouldSkipRoute('shared-wb', undefined, q0 + 1).skip === false,
+    'the release propagates to the other shared tracker',
+  )
+  assert(
+    createRouteHealthTracker().shouldSkipRoute('shared-wb', undefined, q0 + 1).skip === false,
+    'trackers without a trackerId stay isolated',
+  )
+
+  console.log('[OK] 2. Route cooldown tiers, shouldSkipRoute, selectHealthyCandidate & clearRouteCooldown verified')
 }
 
 function testInstallers() {
@@ -162,14 +324,26 @@ function testInstallers() {
     `$t=$null;$e=$null;[void][System.Management.Automation.Language.Parser]::ParseFile('${installPs1Path.replace(/'/g, "''")}',[ref]$t,[ref]$e);Write-Output $e.Count`,
   ], { encoding: 'utf8' }).trim()
   assert(psErrs === '0', `install.ps1 parse errors: ${psErrs}`)
-  console.log('[OK] 3. Cross-platform install.mjs dryRun & install.ps1 BOM/AST verified')
+  console.log('[OK] 4. Cross-platform install.mjs dryRun & install.ps1 BOM/AST verified')
 }
 
+// `--cooldown-unit-only` runs just the dependency-free cooldown unit tests. It is the
+// sandbox-friendly path: no MCP server is spawned, so no piped stdio / named pipes are
+// needed. Plain `node scripts/test-arch.mjs` (npm run test:arch) still runs everything.
+const cliArgs = new Set(process.argv.slice(2))
+const unitOnly = cliArgs.has('--cooldown-unit-only') || cliArgs.has('--unit-only')
+
 try {
-  setupFixtures()
-  await testPersistenceAndCooldown()
-  testInstallers()
-  console.log('\nALL ARCH TESTS PASSED!')
+  if (unitOnly) {
+    testCooldownUnit()
+    console.log('\nCOOLDOWN UNIT TESTS PASSED!')
+  } else {
+    setupFixtures()
+    await testPersistenceAndCooldown()
+    testCooldownUnit()
+    testInstallers()
+    console.log('\nALL ARCH TESTS PASSED!')
+  }
 } catch (err) {
   console.error('\nARCH TEST FAILED:', err.message)
   process.exitCode = 1

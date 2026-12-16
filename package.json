@@ -31,6 +31,8 @@
     "test:custom-api": "node scripts/test-custom-api.mjs",
     "test:accounts": "node scripts/test-accounts-auth.mjs",
     "test:arch": "node scripts/test-arch.mjs",
+    "test:parallel": "node scripts/test-parallel-guard.mjs",
+    "test:quota": "node scripts/test-quota-service.mjs",
     "install:plugin": "node scripts/install.mjs"
   },
   "dependencies": {
