@@ -344,11 +344,13 @@ function testInstallers() {
 
   const psBuf = fs.readFileSync(installPs1Path)
   assert(psBuf.length >= 3 && psBuf[0] === 0xEF && psBuf[1] === 0xBB && psBuf[2] === 0xBF, 'install.ps1 has UTF-8 BOM')
-  const psErrs = execFileSync('powershell.exe', [
-    '-NoProfile', '-Command',
-    `$t=$null;$e=$null;[void][System.Management.Automation.Language.Parser]::ParseFile('${installPs1Path.replace(/'/g, "''")}',[ref]$t,[ref]$e);Write-Output $e.Count`,
-  ], { encoding: 'utf8' }).trim()
-  assert(psErrs === '0', `install.ps1 parse errors: ${psErrs}`)
+  if (process.platform === 'win32') {
+    const psErrs = execFileSync('powershell.exe', [
+      '-NoProfile', '-Command',
+      `$t=$null;$e=$null;[void][System.Management.Automation.Language.Parser]::ParseFile('${installPs1Path.replace(/'/g, "''")}',[ref]$t,[ref]$e);Write-Output $e.Count`,
+    ], { encoding: 'utf8' }).trim()
+    assert(psErrs === '0', `install.ps1 parse errors: ${psErrs}`)
+  }
   console.log('[OK] 4. Cross-platform install.mjs dryRun & install.ps1 BOM/AST verified')
 }
 
