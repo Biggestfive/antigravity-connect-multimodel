@@ -4,6 +4,7 @@
 PanelModules.define('init', [
   'state-bridge',
   'dispatch',
+  'usage-viz',
   'accounts',
   'manage-tools',
   'model-settings',
@@ -41,9 +42,12 @@ PanelModules.define('init', [
   var renderUsageTable = dispatch.renderUsageTable;
   var renderQuotaViz = dispatch.renderQuotaViz;
   var renderRoutePills = dispatch.renderRoutePills;
+  var usageViz = ctx['usage-viz'];
+  var renderUsageViz = usageViz.renderUsageViz;
   var accounts = ctx['accounts'];
   var ensureManageLoaded = accounts.ensureManageLoaded;
   var runAllCheckins = accounts.runAllCheckins;
+  var probeCheckinStatus = accounts.probeCheckinStatus;
   var saveAutoCheckinEnabled = accounts.saveAutoCheckinEnabled;
   var tools = ctx['manage-tools'];
   var clearLoginOAuthPolling = tools.clearLoginOAuthPolling;
@@ -92,7 +96,7 @@ PanelModules.define('init', [
     });
     $('dispatchFooter').hidden = target !== 'dispatch';
     if (target === 'dispatch') { refreshJobs(); }
-    else if (target === 'quota') { if (!state.quota) refreshQuota(false); renderUsageTable(); }
+    else if (target === 'quota') { if (!state.quota) refreshQuota(false); renderUsageTable(); renderQuotaViz(); renderUsageViz(); }
     else if (target === 'manage') { ensureManageLoaded(); if (!state.connectors) checkConnectors(); }
     scheduleScrollMasks();
   }
@@ -110,6 +114,7 @@ PanelModules.define('init', [
       });
       renderUsageTable();
       renderQuotaViz();
+      renderUsageViz();
     });
   });
   Array.prototype.forEach.call(document.querySelectorAll('.job-filter'), function (btn) {
@@ -126,10 +131,11 @@ PanelModules.define('init', [
   });
   $('autoCheckinEnabled').addEventListener('change', function () { saveAutoCheckinEnabled(this.checked); });
   $('checkinRunBtn').addEventListener('click', runAllCheckins);
+  if ($('checkinProbeBtn')) $('checkinProbeBtn').addEventListener('click', probeCheckinStatus);
 
   $('topRefreshBtn').addEventListener('click', function () {
     refreshModels();
-    refreshQuota(true);
+    refreshQuota(true).then(function () { renderUsageViz(); }, function () {});
     refreshJobs();
     loadSavedState();
     loadOrchestration();
@@ -159,7 +165,9 @@ PanelModules.define('init', [
       showToast('历史已清空', 'ok');
     } catch (e) { showToast('清空失败', 'err'); }
   });
-  $('quotaBtn').addEventListener('click', function () { refreshQuota(true); });
+  $('quotaBtn').addEventListener('click', function () {
+    refreshQuota(true).then(function () { renderUsageViz(); }, function () {});
+  });
   $('syncBtn').addEventListener('click', syncRoutes);
   $('mgrSearch').addEventListener('input', renderMgrList);
   $('mgrAllBtn').addEventListener('click', function () {
@@ -288,7 +296,7 @@ PanelModules.define('init', [
       await loadSavedState();
       await refreshModels();
       loadOrchestration();
-      refreshQuota(false);
+      refreshQuota(false).then(function () { renderUsageViz(); }, function () {});
       refreshJobs();
     } catch (err) {
       setConn('err', '未连接');

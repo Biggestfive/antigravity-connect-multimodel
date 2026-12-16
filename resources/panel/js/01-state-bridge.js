@@ -15,6 +15,7 @@ PanelModules.define('state-bridge', [], function (ctx) {
   var services = {
     register: function (name, fn) { serviceMap[name] = fn; return services; },
     has: function (name) { return typeof serviceMap[name] === 'function'; },
+    get: function (name) { return typeof serviceMap[name] === 'function' ? serviceMap[name] : null; },
     call: function (name) {
       var fn = serviceMap[name];
       if (typeof fn !== 'function') {
@@ -45,6 +46,8 @@ PanelModules.define('state-bridge', [], function (ctx) {
     checkinStatusError: '',
     checkinStatusLoading: false,
     checkinRunning: false,
+    checkinProbing: false,
+    checkinFeedback: null,
     checkinPrefSaving: false,
     oauthPollTimer: null,
     loginGuideRun: 0,
@@ -279,6 +282,7 @@ PanelModules.define('state-bridge', [], function (ctx) {
     services.call('renderUsageTable');
     services.call('renderOrchestration');
     services.call('renderQuotaViz');
+    services.call('renderUsageViz');
   }
 
   async function loadSavedState() {

@@ -47,6 +47,7 @@ import {
   getCheckinStatus,
   normalizeQwenworkSiteId,
   normalizeTraeAccount,
+  probeCheckinStatus,
   qwenworkAccountIdOf,
   qwenworkAccountKey,
   qwenworkDevicePoll,
@@ -1015,17 +1016,87 @@ export function createAccountManager(deps = {}) {
   }
 
   /**
+   * One channel's per-account detail, with the fields the panel always reads present.
+   *
+   * The three claim functions (and Doubao's local-state answer) report slightly different shapes:
+   * WorkBuddy / Trae return numeric counters and `rows`, Doubao answers `already: true` /
+   * `status` with no rows at all. Normalising here keeps `runAllCheckins` a stable contract —
+   * every `routes[i]` carries `route, ok, claimed, already, failed, durationMs, rows` plus
+   * `lastError` / `error`, and every row carries `accountId, accountName, status, credit,
+   * rewardAmount, error` — instead of leaking that difference to the panel.
+   */
+  function checkinRouteResult(route, res, durationMs) {
+    const source = res && typeof res === 'object' && !Array.isArray(res) ? res : {}
+    const rows = []
+    for (const raw of Array.isArray(source.rows) ? source.rows : []) {
+      if (!raw || typeof raw !== 'object') continue
+      rows.push({
+        ...raw,
+        accountId: raw.accountId === undefined || raw.accountId === null || raw.accountId === '' ? null : String(raw.accountId),
+        accountName: raw.accountName === undefined || raw.accountName === null || raw.accountName === '' ? null : String(raw.accountName),
+        status: typeof raw.status === 'string' && raw.status !== '' ? raw.status : 'unknown',
+        credit: typeof raw.credit === 'number' && Number.isFinite(raw.credit) ? raw.credit : null,
+        rewardAmount: typeof raw.rewardAmount === 'number' && Number.isFinite(raw.rewardAmount)
+          ? raw.rewardAmount
+          : (typeof raw.credit === 'number' && Number.isFinite(raw.credit) ? raw.credit : null),
+        error: typeof raw.error === 'string' && raw.error !== '' ? raw.error : null,
+      })
+    }
+    // Doubao has a single browser session instead of an account list: synthesise its row so the
+    // panel renders one line of detail instead of an empty table.
+    if (!rows.length && route === 'doubao') {
+      const status = typeof source.status === 'string' && source.status !== ''
+        ? source.status
+        : (source.done === true ? 'already' : 'pending')
+      rows.push({
+        accountId: null,
+        accountName: '豆包（浏览器会话）',
+        status,
+        checkedIn: source.done === true,
+        credit: null,
+        rewardAmount: typeof source.rewardAmount === 'number' && Number.isFinite(source.rewardAmount) ? source.rewardAmount : null,
+        error: typeof source.error === 'string' && source.error !== '' ? source.error : null,
+      })
+    }
+    // Doubao reports `already: true` (a boolean) and only sometimes a numeric `failed`.
+    const already = typeof source.already === 'boolean'
+      ? (source.already ? 1 : 0)
+      : (Number(source.already) || 0)
+    const claimed = typeof source.claimed === 'boolean'
+      ? (source.claimed ? 1 : 0)
+      : (Number(source.claimed) || 0)
+    const failed = typeof source.failed === 'boolean'
+      ? (source.failed ? 1 : 0)
+      : (Number(source.failed) || 0)
+    const lastError = typeof source.lastError === 'string' && source.lastError !== ''
+      ? source.lastError
+      : (typeof source.error === 'string' && source.error !== '' ? source.error : null)
+    return {
+      ...source,
+      route,
+      ok: source.ok === true,
+      claimed,
+      already,
+      failed,
+      rows,
+      durationMs,
+      lastError,
+      error: typeof source.error === 'string' && source.error !== '' ? source.error : null,
+    }
+  }
+
+  /**
    * Run the daily check-in for the requested channels.
    *
    * Channels run SEQUENTIALLY: each performs at most a couple of upstream calls, and a slow or
    * hanging channel must not delay the ones behind a shared deadline. A channel that throws is
    * reported as a failed row instead of failing the whole sweep.
    *
-   * @param {{ routes?: string[], force?: boolean }} [options]
+   * @param {{ routes?: string[], force?: boolean, probe?: boolean }} [options]
    * @returns {Promise<{ ok: boolean, day: string, claimed: number, already: number,
    *   failed: number, routes: object[], checkinStatus: object, checkedAtMs: number }>}
    */
-  async function runAllCheckins({ routes, force = false } = {}) {
+  async function runAllCheckins({ routes, force = false, probe = false } = {}) {
     const wanted = checkinRouteList(routes)
     const dshHome = checkinHome()
     const results = []
@@ -1055,12 +1126,21 @@ export function createAccountManager(deps = {}) {
       claimed += Number(res.claimed) || 0
       already += Number(res.already) || 0
       failed += Number(res.failed) || 0
-      results.push({ ...res, durationMs: Date.now() - startedAtMs })
+      results.push(checkinRouteResult(route, res, Date.now() - startedAtMs))
     }
 
     // A granted reward moves the account's balance: any cached quota is now a lie.
     if (claimed > 0) invalidateQuotaCache()
-    const status = getCheckinStatus({ dshHome })
+    // `probe: true` re-measures the day from the upstream status endpoints AFTER the sweep, so the
+    // returned `checkinStatus` carries the per-account detail instead of a bare disk summary.
+    let status
+    try {
+      status = probe === true
+        ? await probeCheckinStatus({ dshHome, routes: wanted, doubaoLibDir: getDoubaoLibDir() })
+        : getCheckinStatus({ dshHome })
+    } catch {
+      status = getCheckinStatus({ dshHome })
+    }
     return {
       ok: failed === 0,
       day: status.day,
@@ -1070,6 +1150,34 @@ export function createAccountManager(deps = {}) {
       routes: results,
       checkinStatus: status.routes,
       checkedAtMs: status.checkedAtMs,
+      ...status.probed === true ? { probed: true, probeRoutes: status.probeRoutes } : {},
+    }
+  }
+
+  /**
+   * Today's check-in report for the panel / MCP tools.
+   *
+   * `probe: false` (the default) keeps the original, network-free answer: whatever the connectors'
+   * progress files say. `probe: true` asks each channel's own status endpoint (never its claim
+   * endpoint), mirrors the confirmed accounts into those same files, and returns the merged
+   * summary with `probed: true` plus per-account `rows` under `probeRoutes`.
+   *
+   * @param {{ routes?: string[], probe?: boolean }} [options]
+   * @returns {Promise<object>}
+   */
+  async function getCheckinStatusReport({ routes, probe = false } = {}) {
+    const dshHome = checkinHome()
+    if (probe !== true) return getCheckinStatus({ dshHome })
+    try {
+      return await probeCheckinStatus({ dshHome, routes, doubaoLibDir: getDoubaoLibDir() })
+    } catch (err) {
+      // A probe failure must still answer: degrade to the (always available) disk summary.
+      return {
+        ...getCheckinStatus({ dshHome }),
+        probed: true,
+        probeRoutes: {},
+        error: String((err && err.message) || err),
+      }
     }
   }
 
@@ -1660,6 +1768,7 @@ export function createAccountManager(deps = {}) {
     autoCheckinDisabled,
     checkinRouteList,
     checkinHome,
+    getCheckinStatusReport,
     runAllCheckins,
     poolRowUsable,
     measuredWorkbuddyTotals,

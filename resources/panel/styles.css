@@ -524,6 +524,8 @@ body { margin: 0; overflow: hidden; }
 .usage-share { display: flex; align-items: center; justify-content: flex-end; gap: 6px; }
 .usage-share .bar { width: 44px; height: 3px; }
 .usage-share .num { min-width: 30px; color: var(--fg-muted); }
+/* 模型性价比画像 */
+.perf-model { display: inline-block; max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; }
 
 /* ============================================================
    Settings — ops row, accounts, model catalog, connectors
@@ -532,6 +534,31 @@ body { margin: 0; overflow: hidden; }
 .ops-cell { display: flex; align-items: center; gap: var(--sp-3); min-width: 0; }
 .ops-title { font: 600 var(--text-xs)/1 var(--font-sans); color: var(--fg); white-space: nowrap; }
 .checkin-status-list { display: flex; flex-wrap: wrap; gap: var(--sp-2); }
+
+/* 签到内联反馈区：常驻显示本次结果摘要 + 逐通道 / 逐账号明细，不再只靠一闪而过的 toast */
+.checkin-feedback { min-width: 0; }
+.ckfb { display: flex; flex-direction: column; gap: var(--sp-3); padding: var(--sp-4); border: 1px solid var(--line); border-radius: var(--r-md); background: var(--surface-0); }
+.ckfb--ok { border-color: var(--ok-line); }
+.ckfb--err { border-color: var(--err-line); }
+.ckfb--loading { border-color: var(--line-strong); }
+.ckfb-hd { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2) var(--sp-3); min-width: 0; }
+.ckfb-title { font: 600 var(--text-xs)/1.2 var(--font-sans); color: var(--fg); white-space: nowrap; }
+.ckfb-sum { min-width: 0; font-size: var(--text-xs); color: var(--fg-muted); overflow-wrap: anywhere; }
+.ckfb--ok .ckfb-sum { color: var(--ok); font-weight: 600; }
+.ckfb--err .ckfb-sum { color: var(--err); font-weight: 600; }
+.ckfb-time { font: 500 var(--text-2xs)/1 var(--font-mono); color: var(--fg-subtle); font-variant-numeric: tabular-nums; }
+.ckfb-routes { display: flex; flex-direction: column; gap: var(--sp-3); }
+.ckfb-route { display: flex; flex-direction: column; gap: var(--sp-2); min-width: 0; padding-top: var(--sp-3); border-top: 1px solid var(--line-subtle); }
+.ckfb-route:first-child { padding-top: 0; border-top: 0; }
+.ckfb-route-hd { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2) var(--sp-3); min-width: 0; }
+.ckfb-route-name { font: 600 var(--text-xs)/1 var(--font-sans); color: var(--fg); white-space: nowrap; }
+.ckfb-dur { font: 500 var(--text-2xs)/1 var(--font-mono); color: var(--fg-subtle); font-variant-numeric: tabular-nums; }
+.ckfb-rows { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 3px; }
+.ckfb-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2) var(--sp-3); min-width: 0; font-size: var(--text-xs); color: var(--fg-muted); }
+.ckfb-acct { flex: 1 1 120px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--fg); }
+.ckfb-reward { flex: none; min-width: 64px; text-align: right; font-variant-numeric: tabular-nums; color: var(--fg-muted); }
+.ckfb-err { margin: 0; font-size: var(--text-2xs); line-height: var(--lh-base); color: var(--err); overflow-wrap: anywhere; }
+.ckfb-row .ckfb-err { flex: 1 1 100%; }
 .conn-details { border-top: 0; padding-top: 0; }
 .conn-list { display: flex; flex-direction: column; margin-top: var(--sp-4); }
 .conn-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--sp-2) var(--sp-4); align-items: center; padding: var(--sp-4) 0; border-bottom: 1px solid var(--line-subtle); }

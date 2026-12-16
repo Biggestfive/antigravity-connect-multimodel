@@ -292,6 +292,19 @@
             <div class="viz-legend" id="vizUsageLegend"></div>
           </div>
         </section>
+
+        <section class="sec" id="modelPerfSection" aria-label="模型性价比画像">
+          <div class="sec-hd">
+            <h2 class="sec-title">模型性价比画像</h2>
+            <span class="sp"></span>
+            <span class="hint" id="modelPerfHint"></span>
+          </div>
+          <table class="table table--stack" id="modelPerfTable">
+            <thead><tr><th>模型</th><th>通道</th><th>派单</th><th>成功率</th><th>平均耗时</th><th>均耗积分</th><th>累计积分</th></tr></thead>
+            <tbody id="modelPerfBody"></tbody>
+          </table>
+          <p class="hint">按累计积分排序。「均耗积分」= 累计积分 ÷ 派单次数，可用来挑性价比更高的模型。</p>
+        </section>
       </section>
 
       <!-- ============ 设置（原「模型与账号」+「连接器」） ============ -->
@@ -301,7 +314,9 @@
           <div class="ops-cell">
             <span class="ops-title">每日签到</span>
             <label class="check"><input type="checkbox" id="autoCheckinEnabled" checked>自动</label>
-            <button class="btn btn--sm" type="button" id="checkinRunBtn">签到</button>
+            <button class="btn btn--sm" type="button" id="checkinRunBtn" title="立即为所有已配置通道领取今日签到奖励">一键签到</button>
+            <button class="btn btn--sm" type="button" id="checkinProbeBtn" title="联网查询各连接器自己的签到状态接口（不会领取奖励），逐账号确认今天是否已签">检测状态</button>
+            <label class="check" title="勾选后重新检查今天已记录完成的账号（默认跳过，避免重复请求）"><input type="checkbox" id="checkinForce">强制重签</label>
           </div>
           <div class="ops-cell">
             <span class="ops-title">连接器</span>
@@ -310,6 +325,7 @@
           </div>
         </div>
         <div class="checkin-status-list" id="checkinStatusList" aria-live="polite"></div>
+        <div class="checkin-feedback" id="checkinFeedbackBox" aria-live="polite" hidden></div>
 
         <details class="disclosure conn-details">
           <summary>连接器插件</summary>

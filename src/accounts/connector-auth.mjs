@@ -3286,3 +3286,336 @@ export function getCheckinStatus({ dshHome } = {}) {
     pendingRoutes,
   }
 }
+
+// ---------- live check-in probe (status endpoints only, never the claim endpoint) ----------
+//
+// `getCheckinStatus` above answers "what does the disk say", which is the right question for the
+// 6 h sweep and for the offline panel. It is the WRONG question right after a manual check-in in
+// another client (or on another machine): the local progress file would still say "pending" while
+// the upstream already granted the reward. `probeCheckinStatus` therefore asks each channel's own
+// STATUS endpoint — the same one its desktop plugin polls — and mirrors what it confirms into the
+// very progress files the claim sweep writes, so the two views cannot drift apart.
+//
+// The CLAIM endpoint is deliberately never called here: probing a status must not be able to
+// consume the day's reward, which is what makes `probe: true` safe to run on every panel poll.
+
+/** Sanitise a probe `routes` argument: unknown / duplicate names are dropped, empty means all. */
+function probeRouteList(value) {
+  if (!Array.isArray(value) || !value.length) return CHECKIN_ROUTES.slice()
+  const out = []
+  for (const raw of value) {
+    const key = String(raw || '').trim().toLowerCase()
+    if (CHECKIN_ROUTES.includes(key) && !out.includes(key)) out.push(key)
+  }
+  return out.length ? out : CHECKIN_ROUTES.slice()
+}
+
+/** One day's done-id set: what was already recorded plus what the upstream just confirmed. */
+function mergeDoneIds(previous, confirmed) {
+  const out = new Set(Array.isArray(previous) ? previous : [])
+  for (const id of confirmed) out.add(id)
+  return [...out]
+}
+
+/** The same-day baseline of one channel's progress file (`{ day, doneAccountIds, … }`). */
+function sameDayBase(previous, day) {
+  return previous && previous.day === day
+    ? previous
+    : { day, doneAccountIds: [], scopeSize: 0, failures: 0, lastAttemptAtMs: null }
+}
+
+/**
+ * Probe WorkBuddy's daily check-in for every vault account.
+ *
+ * Only `WORKBUDDY_CHECKIN_STATUS_PATH` is called. `today_checked_in === true` is written into
+ * `.workbuddy-auto-checkin.cn.json` through {@link writeWorkbuddyCheckinState}, so the connector's
+ * own `regions.cn` reader and this module agree on the day.
+ *
+ * @param {{ home: string, day: string, doFetch: Function|null }} context
+ * @returns {Promise<object>} one route report (`{ ok, route, day, doneCount, totalCount, done, rows }`)
+ */
+async function probeWorkbuddyRoute({ home, day, doFetch }) {
+  const stateFile = path.join(home, WORKBUDDY_CHECKIN_STATE_FILE)
+  const base = sameDayBase(readCheckinState(stateFile), day)
+  const { accounts } = workbuddyCheckinAccounts(home)
+  const rows = []
+  const confirmed = []
+  const errors = []
+  let failed = 0
+
+  for (const account of accounts) {
+    const rowBase = { accountId: account.accountId, accountName: account.accountName }
+    if (!doFetch) {
+      rows.push({ ...rowBase, status: 'unknown', error: 'this Node runtime has no global fetch(); pass fetchImpl' })
+      failed += 1
+      errors.push('this Node runtime has no global fetch()')
+      continue
+    }
+    // STATUS ONLY: no claim call, so a probe can never spend the reward.
+    const status = await workbuddyCheckinRequest(account, WORKBUDDY_CHECKIN_STATUS_PATH, doFetch)
+    if (!status.ok) {
+      rows.push({ ...rowBase, status: 'failed', error: status.error })
+      failed += 1
+      errors.push(status.error)
+      continue
+    }
+    const data = isPlainObject(status.data) ? status.data : {}
+    const credit = numberOrZero(data.today_credit)
+    const streakDays = numberOrZero(data.streak_days)
+    if (data.today_checked_in === true) {
+      rows.push({ ...rowBase, status: 'already', checkedIn: true, credit, streakDays })
+      confirmed.push(account.accountId)
+      continue
+    }
+    if (data.active === false) {
+      rows.push({ ...rowBase, status: 'disabled', checkedIn: false, error: '该账号当前没有可参与的签到活动' })
+      continue
+    }
+    rows.push({ ...rowBase, status: 'pending', checkedIn: false, credit, streakDays })
+  }
+
+  const doneAccountIds = mergeDoneIds(base.doneAccountIds, confirmed)
+  const progressed = doneAccountIds.length > 0
+  const failures = progressed ? 0 : base.failures + (failed > 0 ? 1 : 0)
+  const state = {
+    day,
+    doneAccountIds,
+    scopeSize: accounts.length,
+    failures,
+    lastAttemptAtMs: Date.now(),
+    ...errors.length ? { lastError: String(errors[0]) } : {},
+  }
+  let writeError
+  try {
+    writeWorkbuddyCheckinState(stateFile, state)
+  } catch (error) {
+    writeError = messageOf(error)
+  }
+
+  const totalCount = accounts.length
+  const doneCount = Math.min(doneAccountIds.length, totalCount)
+  return {
+    ok: failed === 0 && writeError === undefined,
+    route: 'workbuddy',
+    day,
+    doneCount,
+    totalCount,
+    done: totalCount > 0 && doneCount >= totalCount,
+    rows,
+    accountCount: totalCount,
+    stateFile,
+    ...errors.length ? { lastError: String(errors[0]) } : {},
+    ...writeError === undefined ? {} : { error: writeError },
+  }
+}
+
+/**
+ * Probe Trae's daily check-in for every credential.
+ *
+ * `x-device-id` is sent exactly like the claim sweep: the upstream keys "this device already took
+ * today's reward" on it, so a status read without it cannot see an already-claimed day.
+ * `checked_in === true` is mirrored into `.trae-auto-checkin.cn.json`; the claim endpoint is never
+ * called.
+ *
+ * @param {{ home: string, day: string, doFetch: Function|null }} context
+ * @returns {Promise<object>} one route report (`{ ok, route, day, doneCount, totalCount, done, rows }`)
+ */
+async function probeTraeRoute({ home, day, doFetch }) {
+  const stateFile = path.join(home, TRAE_CHECKIN_STATE_FILE)
+  const base = sameDayBase(readCheckinState(stateFile), day)
+  const document = readJsonDocumentFile(path.join(home, TRAE_CREDENTIAL_FILENAME))
+  const stored = document && Array.isArray(document.credentials) ? document.credentials : []
+  const accounts = []
+  const seen = new Set()
+  for (const entry of stored) {
+    const edition = isPlainObject(entry) && typeof entry.edition === 'string' && entry.edition !== '' ? entry.edition : 'cn'
+    const account = normalizeTraeAccount(entry, { edition })
+    if (!account || seen.has(account.accountId)) continue
+    seen.add(account.accountId)
+    accounts.push(account)
+  }
+
+  const rows = []
+  const confirmed = []
+  const errors = []
+  let failed = 0
+
+  for (const account of accounts) {
+    const rowBase = { accountId: account.accountId, accountName: account.accountName || null }
+    if (!doFetch) {
+      rows.push({ ...rowBase, status: 'unknown', error: 'this Node runtime has no global fetch(); pass fetchImpl' })
+      failed += 1
+      errors.push('this Node runtime has no global fetch()')
+      continue
+    }
+    const deviceId = traeCheckinDeviceId(account.accountId)
+    const status = await traeCheckinRequest(account, TRAE_CHECKIN_STATUS_PATH, deviceId, doFetch)
+    if (!status.ok) {
+      rows.push({ ...rowBase, status: 'failed', error: status.error })
+      failed += 1
+      errors.push(status.error)
+      continue
+    }
+    const payload = isPlainObject(status.payload) ? status.payload : {}
+    const businessCode = typeof payload.code === 'number' ? payload.code : 0
+    if (businessCode !== 0) {
+      const message = typeof payload.message === 'string' ? payload.message.slice(0, 160) : ''
+      rows.push({ ...rowBase, status: 'failed', code: businessCode, error: message || `code ${businessCode}` })
+      failed += 1
+      errors.push(message || `code ${businessCode}`)
+      continue
+    }
+    const credits = numberOrZero(payload.credits)
+    if (payload.checked_in === true) {
+      rows.push({ ...rowBase, status: 'already', checkedIn: true, credit: credits })
+      confirmed.push(account.accountId)
+      continue
+    }
+    if (payload.enable === false) {
+      rows.push({ ...rowBase, status: 'disabled', checkedIn: false, error: '该账号未开启签到' })
+      continue
+    }
+    rows.push({ ...rowBase, status: 'pending', checkedIn: false, credit: credits })
+  }
+
+  const doneAccountIds = mergeDoneIds(base.doneAccountIds, confirmed)
+  const progressed = doneAccountIds.length > 0
+  const failures = progressed ? 0 : base.failures + (failed > 0 ? 1 : 0)
+  const state = {
+    day,
+    doneAccountIds,
+    scopeSize: accounts.length,
+    failures,
+    deviceBlocked: false,
+    lastAttemptAtMs: Date.now(),
+    ...errors.length ? { lastError: String(errors[0]) } : {},
+  }
+  let writeError
+  try {
+    writeTraeCheckinState(stateFile, state)
+  } catch (error) {
+    writeError = messageOf(error)
+  }
+
+  const totalCount = accounts.length
+  const doneCount = Math.min(doneAccountIds.length, totalCount)
+  return {
+    ok: failed === 0 && writeError === undefined,
+    route: 'trae',
+    day,
+    doneCount,
+    totalCount,
+    done: totalCount > 0 && doneCount >= totalCount,
+    rows,
+    accountCount: totalCount,
+    stateFile,
+    ...errors.length ? { lastError: String(errors[0]) } : {},
+    ...writeError === undefined ? {} : { error: writeError },
+  }
+}
+
+/**
+ * Doubao's check-in has no status endpoint this module can reach (the campaign is only known to
+ * the connector's own sign-in), so the probe is a LOCAL read: is there a sealed browser session,
+ * and what did the last signed attempt record for today. `doubaoLibDir` only says whether the
+ * connector is installed — nothing is imported and no browser is launched.
+ */
+function probeDoubaoRoute({ home, day, doubaoLibDir }) {
+  const stateFile = path.join(home, DOUBAO_CHECKIN_STATE_FILE)
+  const state = readJsonDocumentFile(stateFile)
+  const available = fs.existsSync(DOUBAO_CREDENTIAL_FILE)
+  const sameDay = !!state && state.day === day
+  const rawStatus = sameDay && typeof state.status === 'string' ? state.status : null
+  const done = rawStatus === 'signed' || rawStatus === 'already'
+  const rewardAmount = sameDay && typeof state.rewardAmount === 'number' ? state.rewardAmount : null
+  const lastError = sameDay && typeof state.lastError === 'string' ? state.lastError : null
+  const row = {
+    accountId: null,
+    accountName: '豆包（浏览器会话）',
+    status: available ? (done ? 'already' : (rawStatus === 'failed' ? 'failed' : 'pending')) : 'unavailable',
+    checkedIn: done,
+    credit: null,
+    rewardAmount,
+    error: available ? lastError : null,
+  }
+  const libDir = String(doubaoLibDir || '').trim()
+  return {
+    ok: true,
+    route: 'doubao',
+    day,
+    doneCount: available && done ? 1 : 0,
+    totalCount: available ? 1 : 0,
+    // Nothing to sign in for is not "pending" (same rule as getCheckinStatus).
+    done: available ? done : true,
+    available,
+    status: rawStatus,
+    rows: [row],
+    stateFile,
+    source: 'local-state',
+    connectorLibDir: libDir || null,
+    connectorInstalled: libDir === '' ? null : fs.existsSync(libDir),
+    lastAttemptAtMs: sameDay && typeof state.lastAttemptAtMs === 'number' ? state.lastAttemptAtMs : null,
+    lastError,
+  }
+}
+
+/**
+ * Today's check-in status measured LIVE: each channel's own status endpoint is asked (never the
+ * claim endpoint) and whatever it confirms is written into the same progress files the claim sweep
+ * uses, then the merged disk summary is returned with the per-account detail attached.
+ *
+ * `getCheckinStatus({ dshHome })` keeps its pure "read the disk" meaning — this is the only
+ * function of the pair that touches the network, so an offline caller / test keeps working.
+ *
+ * @param {{ dshHome?: string, routes?: string[], fetchImpl?: Function, doubaoLibDir?: string }} [options]
+ * @returns {Promise<{ ok: boolean, day: string, checkedAtMs: number, routes: Record<string, object>,
+ *   doneCount: number, totalCount: number, allDone: boolean, pendingRoutes: string[],
+ *   probed: true, probeRoutes: Record<string, object>, error?: string }>}
+ */
+export async function probeCheckinStatus({ dshHome, routes, fetchImpl, doubaoLibDir } = {}) {
+  const home = String(dshHome || '').trim()
+  const day = checkinDayBeijing()
+  const checkedAtMs = Date.now()
+  if (!home) {
+    return {
+      ok: false,
+      day,
+      checkedAtMs,
+      routes: {},
+      doneCount: 0,
+      totalCount: 0,
+      allDone: false,
+      pendingRoutes: [],
+      probed: true,
+      probeRoutes: {},
+      error: 'dshHome is required',
+    }
+  }
+
+  const wanted = probeRouteList(routes)
+  const doFetch = resolveFetch(fetchImpl)
+  const probeRoutes = {}
+  for (const route of wanted) {
+    try {
+      if (route === 'workbuddy') probeRoutes[route] = await probeWorkbuddyRoute({ home, day, doFetch })
+      else if (route === 'trae') probeRoutes[route] = await probeTraeRoute({ home, day, doFetch })
+      else probeRoutes[route] = probeDoubaoRoute({ home, day, doubaoLibDir })
+    } catch (error) {
+      // One channel's probe must never take the others down: it becomes a failed route report.
+      probeRoutes[route] = {
+        ok: false,
+        route,
+        day,
+        doneCount: 0,
+        totalCount: 0,
+        done: false,
+        rows: [],
+        error: messageOf(error),
+      }
+    }
+  }
+
+  // The probe writes are on disk by now, so the disk summary reflects what was just measured.
+  const status = getCheckinStatus({ dshHome: home })
+  return { ...status, checkedAtMs, probed: true, probeRoutes }
+}

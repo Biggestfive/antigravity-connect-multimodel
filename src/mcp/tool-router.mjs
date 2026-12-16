@@ -17,6 +17,11 @@
 //   deepseek_accounts       scripts/test-accounts-auth.mjs §4 counts BOTH `accountsOpenBrowser(...)`
 //                           forwarders (this one and `neon_dsh_state`) in server.mjs.
 
+// The live check-in probe is imported directly (not only through `deps`): `probe: true` on
+// `checkinStatus` must work on a host that has not yet wired `getCheckinStatusReport` through
+// createAccountManager(). The module is pure node-builtins, so this adds no startup cost.
+import { probeCheckinStatus } from '../accounts/connector-auth.mjs'
+
 export function createToolRouter(deps = {}) {
   const {
     callHostTool,
@@ -63,6 +68,10 @@ export function createToolRouter(deps = {}) {
     accountsSyncDesktop,
     checkinHome,
     getCheckinStatus,
+    // Injected by server.mjs (the account-manager surface). Optional on purpose: an older host
+    // that does not pass it still gets `probe` support through the direct probeCheckinStatus
+    // import, so the panel never has to know which one it is talking to.
+    getCheckinStatusReport,
     runAllCheckins,
     toFiniteNumber,
     normalizeFallbackInput,
@@ -426,15 +435,31 @@ export function createToolRouter(deps = {}) {
       // Daily check-in: read today's progress (disk only) or claim it now.
       if (action === 'checkinStatus') {
         try {
-          const res = { ok: true, action, dshHome: checkinHome(), ...getCheckinStatus({ dshHome: checkinHome() }) }
-          return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }], structuredContent: res, isError: false }
+          const dshHome = checkinHome()
+          const probe = !!args.probe
+          // `probe: true` asks the connectors' own status endpoints (never their claim endpoint)
+          // and returns per-account rows. The default path is unchanged: a pure disk read.
+          const report = typeof getCheckinStatusReport === 'function'
+            ? await getCheckinStatusReport({ routes: args.routes, probe })
+            : probe
+              ? await probeCheckinStatus({ dshHome, routes: args.routes })
+              : getCheckinStatus({ dshHome })
+          const res = { ok: true, action, dshHome, ...report }
+          return {
+            content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
+            structuredContent: res,
+            isError: probe ? res.ok === false : false,
+          }
         } catch (err) {
           return { content: [{ type: 'text', text: String(err && err.message || err) }], isError: true }
         }
       }
       if (action === 'checkinRun') {
         try {
-          const res = { action, ...(await runAllCheckins({ routes: args.routes, force: !!args.force })) }
+          const res = {
+            action,
+            ...(await runAllCheckins({ routes: args.routes, force: !!args.force, probe: !!args.probe })),
+          }
           return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }], structuredContent: res, isError: !res.ok }
         } catch (err) {
           return { content: [{ type: 'text', text: String(err && err.message || err) }], isError: true }

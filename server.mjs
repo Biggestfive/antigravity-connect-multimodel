@@ -1180,6 +1180,7 @@ const {
   accountsOAuthPoll,
   accountsSyncDesktop,
   checkinHome,
+  getCheckinStatusReport,
   runAllCheckins,
   ensureHealthyPoolRotation,
   rotateSameRouteAccount,
@@ -2469,11 +2470,13 @@ async function callHostTool(name, args) {
         return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }], structuredContent: res, isError: !res.ok }
       }
       if (action === 'checkin_status') {
-        const res = { ok: true, action: 'checkinStatus', dshHome: checkinHome(), ...getCheckinStatus({ dshHome: checkinHome() }) }
-        return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }], structuredContent: res, isError: false }
+        const probe = !!args.probe
+        const report = await getCheckinStatusReport({ routes: args.routes, probe })
+        const res = { ok: true, action: 'checkinStatus', dshHome: checkinHome(), ...report }
+        return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }], structuredContent: res, isError: probe ? res.ok === false : false }
       }
       if (action === 'checkin_run') {
-        const res = { action: 'checkinRun', ...(await runAllCheckins({ routes: args.routes, force: !!args.force })) }
+        const res = { action: 'checkinRun', ...(await runAllCheckins({ routes: args.routes, force: !!args.force, probe: !!args.probe })) }
         return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }], structuredContent: res, isError: !res.ok }
       }
       if (action === 'list') {
@@ -2547,6 +2550,7 @@ const { callTool } = createToolRouter({
   accountsOpenBrowser,
   checkinHome,
   getCheckinStatus,
+  getCheckinStatusReport,
   runAllCheckins,
   toFiniteNumber,
   normalizeFallbackInput,

@@ -1,7 +1,7 @@
 // Module: accounts — account status, check-in, model-manager route pills and the
 // custom-provider account view. Cross-view callbacks that would close a dependency
 // cycle are exposed through the late-bound `services` registry.
-PanelModules.define('accounts', ['state-bridge', 'dispatch', 'manage-tools', 'model-settings', 'custom-api'], function (ctx) {
+PanelModules.define('accounts', ['state-bridge', 'dispatch', 'manage-tools', 'model-settings', 'custom-api', 'checkin-feedback'], function (ctx) {
   'use strict';
   var sb = ctx['state-bridge'];
   var $ = sb.$;
@@ -28,6 +28,7 @@ PanelModules.define('accounts', ['state-bridge', 'dispatch', 'manage-tools', 'mo
   var submitApiKey = tools.submitApiKey;
   var submitConnectorCredential = tools.submitConnectorCredential;
   var openConnectorBrowser = tools.openConnectorBrowser;
+  var feedback = ctx['checkin-feedback'];
   var ms = ctx['model-settings'];
   var setMgrUnavailable = ms.setMgrUnavailable;
   var renderMgrList = ms.renderMgrList;
@@ -93,9 +94,20 @@ PanelModules.define('accounts', ['state-bridge', 'dispatch', 'manage-tools', 'mo
     }
   }
 
+  // The backend answers `routes` as the per-channel map (`checkin_status`) or as a LIST of
+  // channel results (`checkin_run`, whose own map lives under `checkinStatus`). Older builds
+  // used `statuses` / `checkins` / `daily` / `items`; every spelling is still accepted.
+  function normalizeCheckinStatus(sc) {
+    if (!sc || typeof sc !== 'object') return null;
+    if (sc.checkinStatus && typeof sc.checkinStatus === 'object' && !Array.isArray(sc.checkinStatus)) return sc.checkinStatus;
+    var root = sc.routes || sc.statuses || sc.checkins || sc.daily || sc.items || sc.status;
+    if (root && typeof root === 'object' && !Array.isArray(root)) return root;
+    return sc;
+  }
+
   function checkinRouteEntry(status, route) {
     if (!status || typeof status !== 'object') return null;
-    var root = status.statuses || status.checkins || status.daily || status.items || status;
+    var root = status.routes || status.statuses || status.checkins || status.daily || status.items || status;
     if (Array.isArray(root)) {
       for (var i = 0; i < root.length; i++) {
         var item = root[i];
@@ -103,30 +115,78 @@ PanelModules.define('accounts', ['state-bridge', 'dispatch', 'manage-tools', 'mo
       }
       return null;
     }
-    return root[route] || null;
+    if (root && typeof root === 'object') return root[route] || null;
+    return null;
   }
 
+  function numOf(v) { return typeof v === 'number' && isFinite(v) ? v : null; }
+
+  var LEGACY_DONE = ['done', 'checked', 'checked_in', 'checked-in', 'success', 'claimed', 'new', 'newly_claimed', 'already', 'already_checked', 'already_signed', 'signed'];
+  var LEGACY_FAILED = ['failed', 'failure', 'error'];
+
+  /**
+   * One channel's progress badge: `WorkBuddy 2/2 已签` / `Trae 0/1 待签` / `豆包 未配置`.
+   * The title carries the last attempt time and the last error, so hovering explains a
+   * pending or failed channel without leaving the settings view.
+   */
   function checkinBadge(status, route, label) {
     var entry = checkinRouteEntry(status, route);
     if (typeof entry === 'string') entry = { status: entry };
     var text = '待签';
     var dot = 'dot';
     var cls = 'tag';
-    if (entry && entry.error) {
-      text = '失败';
-      dot = 'dot dot--err';
-      cls = 'tag tag--err';
-    } else if (entry === true || (entry && (entry.checkedIn === true || entry.checked === true || entry.success === true || entry.done === true || entry.claimed === true ||
-        ['done', 'checked', 'checked_in', 'checked-in', 'success', 'claimed', 'new', 'newly_claimed', 'already', 'already_checked', 'already_signed'].indexOf(String(entry.status || '').toLowerCase()) !== -1))) {
-      text = '已签';
-      dot = 'dot dot--ok';
-      cls = 'tag tag--ok';
-    } else if (entry && (entry.failed === true || entry.ok === false || ['failed', 'failure', 'error'].indexOf(String(entry.status || '').toLowerCase()) !== -1)) {
-      text = '失败';
-      dot = 'dot dot--err';
-      cls = 'tag tag--err';
+    var tips = [];
+    if (!entry) {
+      text = '读取中…';
+    } else {
+      var doneCount = numOf(entry.doneCount);
+      var totalCount = numOf(entry.totalCount);
+      var hasCounts = doneCount !== null || totalCount !== null;
+      if (entry.available === false || (hasCounts && (totalCount || 0) === 0 && doneCount === null)) {
+        text = '未配置';
+      } else if (hasCounts) {
+        var done = doneCount || 0;
+        var total = totalCount || 0;
+        var allDone = entry.done === true || (total > 0 && done >= total);
+        var prefix = done + '/' + total + ' ';
+        if (allDone) {
+          text = prefix + '已签';
+          dot = 'dot dot--ok';
+          cls = 'tag tag--ok';
+        } else if (entry.error) {
+          text = prefix + '失败';
+          dot = 'dot dot--err';
+          cls = 'tag tag--err';
+        } else {
+          text = prefix + '待签';
+          dot = 'dot dot--warn';
+          cls = 'tag tag--warn';
+        }
+      } else if (entry.error) {
+        text = '失败';
+        dot = 'dot dot--err';
+        cls = 'tag tag--err';
+      } else if (entry === true || entry.checkedIn === true || entry.checked === true || entry.success === true ||
+        entry.done === true || entry.claimed === true || LEGACY_DONE.indexOf(String(entry.status || '').toLowerCase()) !== -1) {
+        text = '已签';
+        dot = 'dot dot--ok';
+        cls = 'tag tag--ok';
+      } else if (entry.failed === true || entry.ok === false || LEGACY_FAILED.indexOf(String(entry.status || '').toLowerCase()) !== -1) {
+        text = '失败';
+        dot = 'dot dot--err';
+        cls = 'tag tag--err';
+      }
+      var at = numOf(entry.lastAttemptAtMs);
+      if (at !== null) {
+        var when = new Date(at);
+        if (!isNaN(when.getTime())) tips.push('最后签到时间：' + when.toLocaleString());
+      }
+      if (entry.lastError) tips.push('最近错误：' + String(entry.lastError));
+      if (entry.error && entry.error !== entry.lastError) tips.push('错误：' + String(entry.error));
+      if (entry.day) tips.push('签到日：' + String(entry.day));
     }
-    return '<span class="' + cls + '"><i class="' + dot + '" aria-hidden="true"></i>' + esc(label) + ' ' + text + '</span>';
+    return '<span class="' + cls + '"' + (tips.length ? ' title="' + esc(tips.join('\n')) + '"' : '') + '><i class="' + dot +
+      '" aria-hidden="true"></i>' + esc(label) + ' ' + text + '</span>';
   }
 
   function updateCheckinControls() {
@@ -137,13 +197,22 @@ PanelModules.define('accounts', ['state-bridge', 'dispatch', 'manage-tools', 'mo
     }
     var runBtn = $('checkinRunBtn');
     if (runBtn) {
-      runBtn.disabled = state.checkinRunning;
-      runBtn.textContent = state.checkinRunning ? '签到中…' : '一键全部签到';
+      runBtn.disabled = !!state.checkinRunning;
+      runBtn.textContent = state.checkinRunning ? '签到中…' : '一键签到';
+    }
+    var probeBtn = $('checkinProbeBtn');
+    if (probeBtn) {
+      probeBtn.disabled = !!state.checkinProbing || !!state.checkinRunning;
+      probeBtn.textContent = state.checkinProbing ? '检测中…' : '检测状态';
     }
     var statusBox = $('checkinStatusList');
     if (!statusBox) return;
     if (state.checkinStatusError) {
       statusBox.innerHTML = '<span class="status-line is-err">' + esc(state.checkinStatusError) + '</span>';
+      return;
+    }
+    if (state.checkinStatusLoading && !state.checkinStatus) {
+      statusBox.innerHTML = '<span class="status-line">正在读取签到状态…</span>';
       return;
     }
     statusBox.innerHTML =
@@ -159,7 +228,7 @@ PanelModules.define('accounts', ['state-bridge', 'dispatch', 'manage-tools', 'mo
     updateCheckinControls();
     try {
       var sc = await callAccountsTool('checkin_status', 'checkinStatus', {});
-      state.checkinStatus = sc.status || sc.statuses || sc.checkins || sc;
+      state.checkinStatus = normalizeCheckinStatus(sc);
     } catch (err) {
       state.checkinStatus = null;
       state.checkinStatusError = '签到状态读取失败：' + ((err && err.message) || String(err));
@@ -188,40 +257,66 @@ PanelModules.define('accounts', ['state-bridge', 'dispatch', 'manage-tools', 'mo
   }
 
   function checkinSummary(sc) {
-    sc = sc || {};
-    var summary = (sc && (sc.summary || sc.stats)) || sc || {};
-    var results = (sc && (sc.results || sc.statuses || sc.checkins)) || null;
-    var newClaims = [summary.newClaims, summary.newlyClaimed, summary.newlyCheckedIn, summary.claimed, summary.claimedCount, sc.newClaims, sc.newlyClaimed, sc.claimed].find(function (v) { return typeof v === 'number'; });
-    var already = [summary.alreadyCheckedIn, summary.alreadyChecked, summary.already, summary.alreadyCount, sc.alreadyCheckedIn, sc.alreadyChecked, sc.already].find(function (v) { return typeof v === 'number'; });
-    if (typeof newClaims !== 'number' || typeof already !== 'number') {
-      var entries = results ? (Array.isArray(results) ? results : Object.keys(results).map(function (k) { return results[k]; })) : [];
-      entries.forEach(function (entry) {
-        if (!entry || typeof entry !== 'object') return;
-        var status = String(entry.status || '').toLowerCase();
-        if (['done', 'checked', 'checked_in', 'checked-in', 'success', 'claimed', 'new', 'newly_claimed', 'already', 'already_checked', 'already_signed'].indexOf(status) !== -1 || entry.checkedIn === true || entry.checked === true || entry.success === true) {
-          if (['claimed', 'new', 'newly_claimed'].indexOf(status) !== -1 || entry.claimed === true) newClaims = (newClaims || 0) + 1;
-          else already = (already || 0) + 1;
-        }
-      });
+    return feedback.summaryText(sc);
+  }
+
+  function applyCheckinResult(sc) {
+    var normalized = normalizeCheckinStatus(sc);
+    if (normalized) state.checkinStatus = normalized;
+    state.checkinStatusError = '';
+  }
+
+  /**
+   * Ask the connectors' own status endpoints for the live per-account state (never the claim
+   * endpoint, so no reward is consumed) and keep the answer on screen.
+   */
+  async function probeCheckinStatus() {
+    if (state.checkinProbing || state.checkinRunning) return;
+    state.checkinProbing = true;
+    updateCheckinControls();
+    feedback.begin('probe', '正在联网检测各通道签到状态（逐账号查询，可能需要几十秒）…');
+    try {
+      var sc = await callAccountsTool('checkin_status', 'checkinStatus', { probe: true });
+      applyCheckinResult(sc);
+      feedback.finish('probe', sc);
+      showToast(feedback.probeSummary(sc), 'ok');
+    } catch (err) {
+      feedback.fail(err, 'probe');
+      state.checkinStatusError = '实时检测失败：' + ((err && err.message) || String(err));
+      showToast('实时检测失败：' + ((err && err.message) || String(err)), 'err');
+    } finally {
+      state.checkinProbing = false;
+      updateCheckinControls();
     }
-    if (typeof newClaims === 'number' && typeof already === 'number') return '签到完成：新领取 ' + newClaims + ' 个，已签 ' + already + ' 个';
-    if (typeof newClaims === 'number') return '签到完成：新领取 ' + newClaims + ' 个';
-    if (typeof already === 'number') return '签到完成：已签 ' + already + ' 个';
-    return '签到完成';
   }
 
   async function runAllCheckins() {
     if (state.checkinRunning) return;
     state.checkinRunning = true;
     updateCheckinControls();
+    feedback.begin('run', '正在签到（通道串行、逐账号领取，最多约 1 分钟）…');
     try {
-      var sc = await callAccountsTool('checkin_run', 'checkinRun', {});
-      await loadCheckinStatus();
-      await loadAccounts();
-      renderAccountSection();
-      await refreshQuota(true);
-      showToast(checkinSummary(sc), 'ok');
+      var forceEl = $('checkinForce');
+      var payload = { force: !!(forceEl && forceEl.checked) };
+      var sc = await callAccountsTool('checkin_run', 'checkinRun', payload);
+      // Show the outcome FIRST: the refresh below may take seconds and must never be what the
+      // user is waiting on to learn whether the check-in worked.
+      applyCheckinResult(sc);
+      feedback.finish('run', sc);
+      var counts = feedback.checkinCounts(sc);
+      var ok = sc && sc.ok !== false && !(counts.failed > 0);
+      var summary = checkinSummary(sc);
+      showToast(summary, ok ? 'ok' : 'warn');
+      try {
+        await loadCheckinStatus();
+        await loadAccounts();
+        renderAccountSection();
+        await refreshQuota(true);
+      } catch (refreshErr) {
+        showToast('签到已完成，但刷新余额失败：' + ((refreshErr && refreshErr.message) || String(refreshErr)), 'warn');
+      }
     } catch (err) {
+      feedback.fail(err, 'run');
       showToast('签到失败：' + ((err && err.message) || String(err)), 'err');
     } finally {
       state.checkinRunning = false;
@@ -522,10 +617,12 @@ PanelModules.define('accounts', ['state-bridge', 'dispatch', 'manage-tools', 'mo
     ensureManageLoaded: ensureManageLoaded,
     renderMgrRoutePills: renderMgrRoutePills,
     loadAccounts: loadAccounts,
+    normalizeCheckinStatus: normalizeCheckinStatus,
     checkinRouteEntry: checkinRouteEntry,
     checkinBadge: checkinBadge,
     updateCheckinControls: updateCheckinControls,
     loadCheckinStatus: loadCheckinStatus,
+    probeCheckinStatus: probeCheckinStatus,
     saveAutoCheckinEnabled: saveAutoCheckinEnabled,
     checkinSummary: checkinSummary,
     runAllCheckins: runAllCheckins,

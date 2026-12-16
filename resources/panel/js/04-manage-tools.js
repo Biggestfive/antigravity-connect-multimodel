@@ -13,6 +13,19 @@ PanelModules.define('manage-tools', ['state-bridge', 'dispatch'], function (ctx)
   var refreshQuota = ctx['dispatch'].refreshQuota;
 
   // deepseek_accounts 在部分宿主未放行；自动回退到 App-only 的 neon_dsh_state。
+  //
+  // A check-in sweep answers `ok: false` as soon as ONE account failed, while still carrying the
+  // counters and per-account rows the panel needs. Throwing on that would turn a partially
+  // successful run into "签到失败" with no detail — the exact symptom this panel is fixing — so a
+  // check-in payload is always handed back to the caller, `ok` flag included.
+  function isCheckinPayload(action, res) {
+    if (action !== 'checkin_run' && action !== 'checkin_status') return false;
+    if (!res || typeof res !== 'object') return false;
+    return typeof res.claimed === 'number' || typeof res.already === 'number' || typeof res.failed === 'number' ||
+      Array.isArray(res.routes) || (res.routes && typeof res.routes === 'object') ||
+      typeof res.doneCount === 'number' || !!res.probeRoutes || !!res.checkinStatus;
+  }
+
   async function callAccountsTool(dsAction, appAction, payload) {
     var fallbackActions = {
       list: 'accountsList',
@@ -44,12 +57,19 @@ PanelModules.define('manage-tools', ['state-bridge', 'dispatch'], function (ctx)
     }
     var fallbackAction = appAction || fallbackActions[p.action];
     if (!fallbackAction) throw new Error('不支持的账号操作：' + p.action);
-    var timeoutMs = p.action === 'qwenwork_pat' || p.action === 'save_credential' || p.action === 'oauth_start' || p.action === 'sync_desktop' ? 25000 : 15000;
+    // 多账号签到是「按通道串行、每个账号最多两次联网调用」的长任务：15s 会在跑到一半时把
+    // 整批掐断，面板既拿不到 claimed / already / failed，也没有任何反馈。实时检测（probe）
+    // 同样要逐账号问上游状态接口，所以两者都给 60s。
+    var isCheckinRun = p.action === 'checkin_run';
+    var isLiveProbe = p.action === 'checkin_status' && p.probe === true;
+    var timeoutMs = isCheckinRun || isLiveProbe
+      ? 60000
+      : (p.action === 'qwenwork_pat' || p.action === 'save_credential' || p.action === 'oauth_start' || p.action === 'sync_desktop' ? 25000 : 15000);
     var primaryErr = null;
     try {
       var sc = await callServerTool('deepseek_accounts', p, timeoutMs);
       var res = normalizeManageResult(sc);
-      if (res.ok) return res;
+      if (res.ok || isCheckinPayload(p.action, res)) return res;
       primaryErr = new Error(res.error || '账号操作失败');
     } catch (err) {
       primaryErr = new Error((err && err.message) || String(err));
@@ -61,7 +81,7 @@ PanelModules.define('manage-tools', ['state-bridge', 'dispatch'], function (ctx)
       });
       var sc2 = await callServerTool('neon_dsh_state', args2, timeoutMs);
       var res2 = normalizeManageResult(sc2);
-      if (res2.ok) return res2;
+      if (res2.ok || isCheckinPayload(p.action, res2)) return res2;
       throw new Error(res2.error || '账号操作失败');
     } catch (err2) {
       var msg1 = primaryErr.message;

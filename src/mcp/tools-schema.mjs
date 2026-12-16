@@ -358,7 +358,7 @@ export function createTools({
     {
       name: 'deepseek_accounts',
       description:
-        'Show account status for every channel (WorkBuddy pool accounts, QwenWork cn/intl signed-in accounts, Trae credential accounts, Doubao browser session, official DeepSeek API key), or configure logins: add_apikey writes DEEPSEEK_API_KEY to the .env file, qwenwork_pat signs in to QwenWork with a Personal Access Token via the connector CLI, launch_login returns the login method/command/credential path for a route. Native sign-in without the DSH desktop: oauth_start / oauth_poll run the WorkBuddy browser OAuth (start opens the sign-in page and returns loginId, poll persists the account once the user confirms), sync_desktop decrypts and imports the local Trae client login state, open_browser opens a connector login page in the default browser. Daily check-in: checkin_status reports today`s WorkBuddy / Trae / Doubao progress (Beijing day), checkin_run claims the daily rewards for the requested channels — both are idempotent per day, so an already claimed day is reported instead of claimed twice.',
+        'Show account status for every channel (WorkBuddy pool accounts, QwenWork cn/intl signed-in accounts, Trae credential accounts, Doubao browser session, official DeepSeek API key), or configure logins: add_apikey writes DEEPSEEK_API_KEY to the .env file, qwenwork_pat signs in to QwenWork with a Personal Access Token via the connector CLI, launch_login returns the login method/command/credential path for a route. Native sign-in without the DSH desktop: oauth_start / oauth_poll run the WorkBuddy browser OAuth (start opens the sign-in page and returns loginId, poll persists the account once the user confirms), sync_desktop decrypts and imports the local Trae client login state, open_browser opens a connector login page in the default browser. Daily check-in: checkin_status reports today`s WorkBuddy / Trae / Doubao progress (Beijing day) and, with probe=true, measures it live from each connector`s own status endpoint — never the claim endpoint — returning per-account rows under probeRoutes; checkin_run claims the daily rewards for the requested channels — both are idempotent per day, so an already claimed day is reported instead of claimed twice.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -375,9 +375,13 @@ export function createTools({
           routes: {
             type: 'array',
             items: { type: 'string' },
-            description: 'action=checkin_run: channels to check in (workbuddy / trae / doubao). Omit to run every installed channel.',
+            description: 'action=checkin_status / checkin_run: channels to look at or check in (workbuddy / trae / doubao). Omit to use every installed channel.',
           },
           force: { type: 'boolean', description: 'action=checkin_run: re-check accounts already done today (default false).' },
+          probe: {
+            type: 'boolean',
+            description: 'action=checkin_status: measure the day LIVE instead of reading the local progress files. Each connector`s own status endpoint is queried (never its claim endpoint, so no reward is consumed), confirmed accounts are mirrored into the progress file, and the answer adds probed:true plus per-account rows under probeRoutes (workbuddy / trae call the network; doubao stays a local read). Default false = pure disk read, no network.',
+          },
         },
         required: ['action'],
         additionalProperties: false,
@@ -419,7 +423,7 @@ export function createTools({
     {
       name: 'neon_dsh_state',
       description:
-        'App-only tool to read/write panel preferences and dispatch history. Also acts as the app-visible fallback for model-catalog management (manageModelsList / manageModelsSet) when the host has not enabled the regular deepseek_manage_models tool, and for connector checks/updates and route sync (connectorsCheck / connectorsUpdate / syncRoutes) when the host has not enabled deepseek_connectors / deepseek_sync_routes. Third-party OpenAI/Anthropic/Gemini-compatible endpoints are managed here too: customProviderList / customProviderScan (auto-discover models from /models) / customProviderSave (persist channel + enabled models + context/effort, regenerate routes/<route>.yml) / customProviderDelete. The planner/executor/reviewer orchestration record is read/written here as well (getOrchestration / saveOrchestration) so the app-only panel can manage presets. Account/credential login has an app-only fallback here too: accountsList / accountsAddApiKey / accountsQwenworkPat / accountsLaunchLogin / accountsSaveCredential (manual import of a WorkBuddy pool or Trae auth credential), plus native sign-in that needs no DSH desktop: accountsOAuthStart / accountsOAuthPoll (browser sign-in: WorkBuddy OAuth, or the QwenWork native PKCE device flow when route=qwenwork — start returns a sign-in URL and opens the browser, poll completes it and persists the account/credential), accountsSyncDesktop (decrypt and import the local Trae client`s login state), accountsOpenBrowser (open a connector login page in the default browser). Daily check-in lives here as well: checkinStatus reads today`s WorkBuddy / Trae / Doubao progress from disk (no network) and checkinRun claims the daily rewards for `routes` (default: every installed channel; `force` re-checks accounts already recorded done). API keys are stored in <DSH_HOME>/.env and only ever returned masked.',
+        'App-only tool to read/write panel preferences and dispatch history. Also acts as the app-visible fallback for model-catalog management (manageModelsList / manageModelsSet) when the host has not enabled the regular deepseek_manage_models tool, and for connector checks/updates and route sync (connectorsCheck / connectorsUpdate / syncRoutes) when the host has not enabled deepseek_connectors / deepseek_sync_routes. Third-party OpenAI/Anthropic/Gemini-compatible endpoints are managed here too: customProviderList / customProviderScan (auto-discover models from /models) / customProviderSave (persist channel + enabled models + context/effort, regenerate routes/<route>.yml) / customProviderDelete. The planner/executor/reviewer orchestration record is read/written here as well (getOrchestration / saveOrchestration) so the app-only panel can manage presets. Account/credential login has an app-only fallback here too: accountsList / accountsAddApiKey / accountsQwenworkPat / accountsLaunchLogin / accountsSaveCredential (manual import of a WorkBuddy pool or Trae auth credential), plus native sign-in that needs no DSH desktop: accountsOAuthStart / accountsOAuthPoll (browser sign-in: WorkBuddy OAuth, or the QwenWork native PKCE device flow when route=qwenwork — start returns a sign-in URL and opens the browser, poll completes it and persists the account/credential), accountsSyncDesktop (decrypt and import the local Trae client`s login state), accountsOpenBrowser (open a connector login page in the default browser). Daily check-in lives here as well: checkinStatus reads today`s WorkBuddy / Trae / Doubao progress from disk (no network) unless `probe: true` asks each connector`s own status endpoint for the live per-account state (the claim endpoint is never called, so nothing is consumed; `probeRoutes` carries the rows), and checkinRun claims the daily rewards for `routes` (default: every installed channel; `force` re-checks accounts already recorded done; `probe` adds the live per-account detail to its checkinStatus). API keys are stored in <DSH_HOME>/.env and only ever returned masked.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -526,11 +530,15 @@ export function createTools({
           routes: {
             type: 'array',
             items: { type: 'string' },
-            description: 'checkinRun: channels to check in (workbuddy / trae / doubao). Omit to run every channel that is installed.',
+            description: 'checkinStatus / checkinRun: channels to look at or check in (workbuddy / trae / doubao). Omit to use every channel that is installed.',
           },
           force: {
             type: 'boolean',
             description: 'checkinRun: re-check accounts already recorded done today (default false — an already claimed day is not claimed again).',
+          },
+          probe: {
+            type: 'boolean',
+            description: 'checkinStatus: measure the day LIVE instead of reading the local progress files. Each connector`s own status endpoint is queried (never its claim endpoint, so no reward is consumed), confirmed accounts are mirrored into the progress file, and the answer adds probed:true plus per-account rows under probeRoutes (workbuddy / trae call the network; doubao stays a local read). checkinRun: run the same probe after claiming, so checkinStatus carries the per-account detail. Default false = no extra network call.',
           },
         },
         required: ['action'],

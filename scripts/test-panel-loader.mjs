@@ -77,7 +77,12 @@ const KEY_IDS = [
   'updateAllConnBtn',
   'autoCheckinEnabled',
   'checkinRunBtn',
+  'checkinProbeBtn',
+  'checkinForce',
   'checkinStatusList',
+  'checkinFeedbackBox',
+  'modelPerfSection',
+  'modelPerfBody',
   'cpRoute',
   'cpName',
   'cpBaseURL',
@@ -119,7 +124,7 @@ check('module directory lists shell + styles + js modules', () => {
   assert(listing.shell.exists, 'shell.html missing')
   assert(listing.styles.exists, 'styles.css missing')
   assert(listing.modules.length >= 5, 'expected at least 5 js modules, got ' + listing.modules.length)
-  assert(listing.modules.length <= 9, 'expected at most 9 js modules, got ' + listing.modules.length)
+  assert(listing.modules.length <= 14, 'expected at most 14 js modules, got ' + listing.modules.length)
 })
 
 check('js modules are listed in lexicographic order', () => {
@@ -213,6 +218,75 @@ check('all 01~08 JS modules use PanelModules.define(...)', () => {
     const code = fs.readFileSync(path.join(JS_DIR, file.name), 'utf8')
     assert(re.test(code), file.name + ' is not wrapped in PanelModules.define(...)')
   }
+})
+
+check('the 02b / 03b helper modules are declared through PanelModules.define(...)', () => {
+  const re = /PanelModules\.define\s*\(\s*(['"])(.*?)\1\s*,\s*\[([^\]]*)\]/
+  const expected = {
+    '02b-usage-viz.js': { name: 'usage-viz', deps: ['state-bridge', 'dispatch'] },
+    '03b-checkin-feedback.js': { name: 'checkin-feedback', deps: ['state-bridge'] },
+  }
+  for (const [fileName, want] of Object.entries(expected)) {
+    const file = listing.modules.find((m) => m.name === fileName)
+    assert(file, 'missing js module ' + fileName)
+    const code = fs.readFileSync(path.join(JS_DIR, fileName), 'utf8')
+    const match = re.exec(code)
+    assert(match, fileName + ' is not wrapped in PanelModules.define(...)')
+    assert(match[2] === want.name, fileName + ' defines "' + match[2] + '", expected "' + want.name + '"')
+    const deps = match[3].split(',').map((d) => d.trim().replace(/^['"]|['"]$/g, '')).filter(Boolean)
+    assert(JSON.stringify(deps) === JSON.stringify(want.deps), fileName + ' deps are ' + JSON.stringify(deps))
+  }
+})
+
+check('accounts module wires the live probe and the inline feedback box', () => {
+  const file = listing.modules.find((m) => m.name === '03-accounts.js')
+  assert(file, 'missing js module 03-accounts.js')
+  const code = fs.readFileSync(path.join(JS_DIR, file.name), 'utf8')
+  for (const token of ['probeCheckinStatus', 'probe: true', 'checkinProbeBtn', 'checkinForce', 'normalizeCheckinStatus', 'feedback.begin', 'feedback.finish', 'feedback.fail']) {
+    assert(code.includes(token), file.name + ' does not wire ' + token)
+  }
+  // The badge must read the backend's real per-channel map, not only the legacy spellings.
+  assert(/sc\.routes/.test(code), file.name + ' does not read the backend `routes` field')
+  // The summary must report all three counters, failures included.
+  assert(code.includes('feedback.summaryText'), file.name + ' does not delegate the summary to checkin-feedback')
+})
+
+check('checkin-feedback parses the backend check-in fields', () => {
+  const file = listing.modules.find((m) => m.name === '03b-checkin-feedback.js')
+  assert(file, 'missing js module 03b-checkin-feedback.js')
+  const code = fs.readFileSync(path.join(JS_DIR, file.name), 'utf8')
+  for (const token of ['claimed', 'already', 'failed', 'routes', 'probeRoutes', 'accountName', 'rewardAmount', 'checkinFeedbackBox']) {
+    assert(code.includes(token), file.name + ' does not handle ' + token)
+  }
+})
+
+check('manage-tools gives the check-in sweep and the live probe a 60s timeout', () => {
+  const file = listing.modules.find((m) => m.name === '04-manage-tools.js')
+  assert(file, 'missing js module 04-manage-tools.js')
+  const code = fs.readFileSync(path.join(JS_DIR, file.name), 'utf8')
+  assert(/isCheckinRun\s*\|\|\s*isLiveProbe\s*\?\s*60000/.test(code), 'check-in calls are not given a 60000ms timeout')
+  assert(code.includes("p.action === 'checkin_run'"), 'checkin_run is not detected')
+  assert(/p\.probe === true/.test(code), 'the probe flag is not detected')
+  // A partially failed sweep still carries its counters: it must not be thrown away.
+  assert(code.includes('isCheckinPayload'), 'check-in payloads with ok:false are not preserved')
+})
+
+check('usage-viz renders the model performance profile and KPI sub-metrics', () => {
+  const file = listing.modules.find((m) => m.name === '02b-usage-viz.js')
+  assert(file, 'missing js module 02b-usage-viz.js')
+  const code = fs.readFileSync(path.join(JS_DIR, file.name), 'utf8')
+  for (const token of ['modelPerfBody', 'modelPerfHint', 'byModel', 'byRoute', 'state.history', 'vizKpiSpentSub', 'vizKpiAccountsSub']) {
+    assert(code.includes(token), file.name + ' does not render ' + token)
+  }
+})
+
+check('init declares usage-viz and binds the check-in probe button', () => {
+  const file = listing.modules.find((m) => m.name === '08-init.js')
+  assert(file, 'missing js module 08-init.js')
+  const code = fs.readFileSync(path.join(JS_DIR, file.name), 'utf8')
+  assert(/'usage-viz'/.test(code), 'init does not declare the usage-viz dependency')
+  assert(code.includes('checkinProbeBtn'), 'init does not bind #checkinProbeBtn')
+  assert(code.includes('renderUsageViz'), 'init never refreshes the usage visualization')
 })
 
 check('inspectPanelModules reports a valid dependency graph', () => {

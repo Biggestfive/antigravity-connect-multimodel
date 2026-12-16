@@ -27,6 +27,7 @@ import {
   getCheckinStatus,
   normalizeQwenworkSiteId,
   openExternalUrl,
+  probeCheckinStatus,
   qwenworkAccountIdOf,
   qwenworkAccountKey,
   qwenworkDevicePoll,
@@ -1623,6 +1624,112 @@ async function testPoolRotationAndCheckin() {
     assert(failStatus.pendingRoutes.includes('workbuddy'), 'the failed channel is pending for the next sweep')
     ok('a per-account upstream refusal becomes a failed row and is remembered for the next sweep')
 
+    // -- g2) probeCheckinStatus: live status only (never a claim), mirrored into the day files --
+    // The panel needs to answer "is today really signed?" without waiting for the next sweep: the
+    // probe asks each connector's own STATUS endpoint, records what it confirms, and never touches
+    // the claim endpoint (a status poll must not be able to consume the reward).
+    const probeHome = path.join(root, 'probe-home')
+    fs.mkdirSync(probeHome, { recursive: true })
+    const probeSignedWb = { accessToken: 'at-probe-signed-0123456789', uid: 'uid-probe-a', nickname: '探针甲', uin: '512001', region: 'cn' }
+    const probePendingWb = { accessToken: 'at-probe-pending-0123456789', uid: 'uid-probe-b', nickname: '探针乙', uin: '512002', region: 'cn' }
+    writeWorkbuddyVaultEntry({ dshHome: probeHome, region: 'cn', account: probeSignedWb })
+    writeWorkbuddyVaultEntry({ dshHome: probeHome, region: 'cn', account: probePendingWb })
+    const probeTraeSigned = 'trae-probe-signed-token'
+    const probeTraePending = 'trae-probe-pending-token'
+    fs.writeFileSync(path.join(probeHome, '.trae-auth.cn.json'), JSON.stringify({
+      updatedAt: new Date().toISOString(),
+      credentials: [
+        { accessToken: probeTraeSigned, accountName: 'trae-探针已签', userId: 'tp-1', host: 'https://api.trae.cn', edition: 'cn', expiredAt: now + 86400e3 },
+        { accessToken: probeTraePending, accountName: 'trae-探针未签', userId: 'tp-2', host: 'https://api.trae.cn', edition: 'cn', expiredAt: now + 86400e3 },
+      ],
+    }, null, 2), 'utf8')
+
+    const probeCalls = []
+    const probeFetch = async (url, init = {}) => {
+      probeCalls.push({ url, init })
+      assert(init.method === 'POST', 'probe calls are POST')
+      const auth = String((init.headers && init.headers.Authorization) || '')
+      if (url === 'https://www.codebuddy.cn/v2/billing/meter/checkin-activity-status') {
+        const done = auth.replace(/^Bearer /, '') === probeSignedWb.accessToken
+        return jsonResponse({
+          code: 0,
+          data: { active: true, today_checked_in: done, streak_days: done ? 3 : 0, daily_credit: 5, today_credit: done ? 5 : 0 },
+        })
+      }
+      if (url === 'https://api.trae.cn/trae/api/v2/ug/checkin_credits/status') {
+        const done = auth.replace(/^Cloud-IDE-JWT /, '') === probeTraeSigned
+        return jsonResponse({ code: 0, checked_in: done, credits: 5, enable: true })
+      }
+      // A claim call would mean the probe SPENT today's reward: fail loudly instead.
+      throw new Error('probe must not call a claim endpoint: ' + url)
+    }
+
+    const probed = await probeCheckinStatus({ dshHome: probeHome, fetchImpl: probeFetch, routes: ['workbuddy', 'trae'] })
+    assert(probed.probed === true, 'the live answer is flagged probed')
+    assert(probed.day === checkinDayBeijing(), 'the probe reports the Beijing day')
+    assert(probed.probeRoutes && probed.probeRoutes.workbuddy && probed.probeRoutes.trae,
+      'both probed channels carry per-account detail: ' + JSON.stringify(Object.keys(probed.probeRoutes || {})))
+
+    const wbProbe = probed.probeRoutes.workbuddy
+    assert(wbProbe.route === 'workbuddy' && wbProbe.totalCount === 2 && wbProbe.doneCount === 1 && wbProbe.done === false,
+      'WorkBuddy reports 1/2 from the live status: ' + JSON.stringify({ d: wbProbe.doneCount, t: wbProbe.totalCount, done: wbProbe.done }))
+    assert(Array.isArray(wbProbe.rows) && wbProbe.rows.length === 2, 'one row per WorkBuddy account')
+    assert(wbProbe.rows.some((row) => row.status === 'already' && row.checkedIn === true && row.credit === 5),
+      'the signed account is reported as already with its credit: ' + JSON.stringify(wbProbe.rows))
+    assert(wbProbe.rows.some((row) => row.status === 'pending' && row.checkedIn === false), 'the unsigned account stays pending')
+    assert(wbProbe.rows.every((row) => row.accountId && row.accountName), 'every row names its account')
+
+    const traeProbe = probed.probeRoutes.trae
+    assert(traeProbe.totalCount === 2 && traeProbe.doneCount === 1 && traeProbe.done === false,
+      'Trae reports 1/2 from the live status: ' + JSON.stringify({ d: traeProbe.doneCount, t: traeProbe.totalCount }))
+    assert(traeProbe.rows.some((row) => row.status === 'already') && traeProbe.rows.some((row) => row.status === 'pending'),
+      'Trae rows carry both states')
+
+    assert(probeCalls.length === 4, 'two WorkBuddy + two Trae status reads = 4 requests, got ' + probeCalls.length)
+    assert(probeCalls.every((call) => call.url === 'https://www.codebuddy.cn/v2/billing/meter/checkin-activity-status'
+      || call.url === 'https://api.trae.cn/trae/api/v2/ug/checkin_credits/status'),
+    'the probe only ever calls the status endpoints: ' + probeCalls.map((call) => call.url).join(', '))
+    const traeProbeCall = probeCalls.find((call) => call.url.endsWith('/checkin_credits/status'))
+    assert(/^\d{16}$/.test(String(traeProbeCall.init.headers['x-device-id'] || '')),
+      'the Trae status read carries the 16-digit x-device-id (the "already done" answer is keyed on it)')
+
+    const probeWbState = JSON.parse(fs.readFileSync(path.join(probeHome, '.workbuddy-auto-checkin.cn.json'), 'utf8'))
+    assert(probeWbState.day === checkinDayBeijing(), 'the probe records the Beijing day')
+    assert(Array.isArray(probeWbState.doneAccountIds) && probeWbState.doneAccountIds.length === 1,
+      'only the signed WorkBuddy account is mirrored into the state file: ' + JSON.stringify(probeWbState.doneAccountIds))
+    assert(probeWbState.scopeSize === 2, 'the probed scope size is recorded')
+    assert(probeWbState.regions && probeWbState.regions.cn && probeWbState.regions.cn.doneAccountIds.length === 1,
+      'the connector-compatible regions.cn block is written too (dsh-connect-workbuddy reads it)')
+    const probeTraeState = JSON.parse(fs.readFileSync(path.join(probeHome, '.trae-auto-checkin.cn.json'), 'utf8'))
+    assert(probeTraeState.day === checkinDayBeijing() && probeTraeState.doneAccountIds.length === 1,
+      'only the checked-in Trae account is mirrored into the state file')
+    assert(JSON.stringify(probeTraeState.done) === JSON.stringify(probeTraeState.doneAccountIds),
+      'the upstream `done` array stays in sync with the probed ids')
+
+    // What the panel reads back is the merged disk summary, now reflecting the probe.
+    assert(probed.routes.workbuddy.doneCount === 1 && probed.routes.workbuddy.totalCount === 2,
+      'the merged summary reflects the probe: ' + JSON.stringify(probed.routes.workbuddy))
+    assert(probed.routes.trae.doneCount === 1 && probed.routes.trae.totalCount === 2, 'the Trae summary reflects the probe')
+    assert(probed.pendingRoutes.includes('workbuddy') && probed.pendingRoutes.includes('trae'),
+      'a half-signed day stays pending (never reported as done)')
+
+    const reprobed = await probeCheckinStatus({ dshHome: probeHome, fetchImpl: probeFetch, routes: ['workbuddy'] })
+    assert(reprobed.probeRoutes.workbuddy.doneCount === 1 && reprobed.probeRoutes.workbuddy.rows.length === 2,
+      'a repeated probe is idempotent')
+    assert(!reprobed.probeRoutes.trae, 'only the requested channel is re-probed')
+    assert(probeCalls.length === 6, 'the second probe sent only the two requested status reads, got ' + probeCalls.length)
+
+    // Doubao is answered locally (no status endpoint this module may call): the probe reports the
+    // sealed browser session and today's recorded outcome, and sends no request at all.
+    const doubaoProbe = await probeCheckinStatus({ dshHome: probeHome, fetchImpl: probeFetch, routes: ['doubao'] })
+    const doubaoRoute = doubaoProbe.probeRoutes.doubao
+    assert(doubaoRoute && doubaoRoute.source === 'local-state', 'the Doubao probe is answered from local state')
+    assert(Array.isArray(doubaoRoute.rows) && doubaoRoute.rows.length === 1, 'the Doubao probe reports exactly one row')
+    assert(doubaoRoute.totalCount === (doubaoRoute.available ? 1 : 0), 'the Doubao denominator follows the browser session')
+    assert(doubaoProbe.routes.doubao && doubaoProbe.routes.doubao.day === checkinDayBeijing(), 'the merged Doubao summary is still reported')
+    assert(probeCalls.length === 6, 'the Doubao probe sends no network request, got ' + probeCalls.length)
+    ok('probeCheckinStatus reads only the status endpoints, mirrors the signed accounts and leaves the rest pending')
+
     // -- h) stdio: neon_dsh_state checkinStatus / checkinRun are real, network-free actions --
     const serverRoot = path.join(root, 'server')
     const routesDir = path.join(serverRoot, 'routes')
@@ -1653,6 +1760,8 @@ async function testPoolRotationAndCheckin() {
         // trae only: no credential file in this home, so the sweep is a no-network no-op.
         { id: 4, method: 'tools/call', params: { name: 'neon_dsh_state', arguments: { action: 'checkinRun', routes: ['trae'] } } },
         { id: 5, method: 'tools/call', params: { name: 'deepseek_accounts', arguments: { action: 'checkin_status' } } },
+        // probe: true on an empty home must stay network-free (nothing signed in, Doubao is local).
+        { id: 6, method: 'tools/call', params: { name: 'neon_dsh_state', arguments: { action: 'checkinStatus', probe: true, routes: ['workbuddy', 'trae'] } } },
       ],
     })
     try {
@@ -1667,9 +1776,13 @@ async function testPoolRotationAndCheckin() {
         'neon_dsh_state advertises checkinStatus / checkinRun')
       assert(stateTool.inputSchema.properties.routes && stateTool.inputSchema.properties.force,
         'neon_dsh_state declares the routes / force arguments')
+      assert(stateTool.inputSchema.properties.probe && stateTool.inputSchema.properties.probe.type === 'boolean',
+        'neon_dsh_state declares the probe argument (live check-in status)')
       const accountActions = accountsTool.inputSchema.properties.action.enum
       assert(accountActions.includes('checkin_status') && accountActions.includes('checkin_run'),
         'deepseek_accounts advertises the checkin_status / checkin_run aliases')
+      assert(accountsTool.inputSchema.properties.probe && accountsTool.inputSchema.properties.probe.type === 'boolean',
+        'deepseek_accounts declares the probe argument (live check-in status)')
 
       const statusRes = resultOf(session, 3)
       assert(statusRes.isError === false, 'neon_dsh_state checkinStatus did not error: ' + textOf(statusRes))
@@ -1691,6 +1804,15 @@ async function testPoolRotationAndCheckin() {
       assert(runStructured.claimed === 0 && runStructured.failed === 0, 'an empty Trae pool claims nothing and fails nothing')
       assert(Array.isArray(runStructured.routes) && runStructured.routes.length === 1, 'only the requested channel ran')
       assert(runStructured.routes[0].route === 'trae', 'the requested channel is the one reported')
+      for (const key of ['route', 'ok', 'claimed', 'already', 'failed', 'durationMs', 'rows']) {
+        assert(key in runStructured.routes[0], 'the per-channel run result declares ' + key)
+      }
+      assert('lastError' in runStructured.routes[0] && 'error' in runStructured.routes[0],
+        'the per-channel run result declares lastError / error')
+      assert(Array.isArray(runStructured.routes[0].rows), 'the per-channel run result always carries a rows array')
+      assert(Array.isArray(runStructured.checkinStatus) === false && runStructured.checkinStatus && runStructured.checkinStatus.trae,
+        'the sweep also returns the merged checkinStatus')
+      assert(typeof runStructured.checkedAtMs === 'number', 'the sweep reports checkedAtMs')
       assert(fs.existsSync(path.join(serverHome, '.trae-auto-checkin.cn.json')),
         'the sweep recorded the day in the effective DSH home')
       const runState = JSON.parse(fs.readFileSync(path.join(serverHome, '.trae-auto-checkin.cn.json'), 'utf8'))
@@ -1703,6 +1825,18 @@ async function testPoolRotationAndCheckin() {
       assert((aliasRes.structuredContent || {}).action === 'checkinStatus', 'checkin_status maps to checkinStatus')
       assert(aliasRes.structuredContent.routes && aliasRes.structuredContent.routes.trae, 'the alias returns the same summary')
       ok('deepseek_accounts checkin_status is a working alias')
+
+      const probeRes = resultOf(session, 6)
+      assert(probeRes.isError === false, 'neon_dsh_state checkinStatus probe:true did not error: ' + textOf(probeRes))
+      const probeStructured = probeRes.structuredContent || {}
+      assert(probeStructured.probed === true, 'the answer is flagged probed')
+      assert(probeStructured.probeRoutes && probeStructured.probeRoutes.workbuddy && probeStructured.probeRoutes.trae,
+        'the requested channels carry per-account detail: ' + JSON.stringify(Object.keys(probeStructured.probeRoutes || {})))
+      assert(Array.isArray(probeStructured.probeRoutes.workbuddy.rows) && probeStructured.probeRoutes.workbuddy.rows.length === 0,
+        'an empty home probes nothing (no account, no request)')
+      assert(probeStructured.probeRoutes.workbuddy.totalCount === 0 && probeStructured.probeRoutes.trae.totalCount === 0,
+        'the probed denominators follow what is signed in')
+      ok('neon_dsh_state checkinStatus probe:true forwards the flag and returns probeRoutes over stdio')
     } finally {
       cleanup(serverRoot)
     }
