@@ -884,7 +884,10 @@ export async function qwenworkDevicePoll({ loginId, fetchImpl, onCredential } = 
     dataPolicyAgreed: true,
   }
   const payload = {
-    schemaVersion: 1,
+    // Schema 3 is what the DSH credential store (and the connector's own login CLI) writes:
+    // the site id is part of the payload so a token is never replayed against the other site.
+    schemaVersion: 3,
+    siteId: session.siteId,
     token,
     refreshToken: firstString(body, ['refresh_token', 'refreshToken']),
     expiresAt,
@@ -913,6 +916,467 @@ export function cancelQwenworkDevice(loginId) {
   const id = String(loginId || '').trim()
   if (!id) return { ok: false, error: 'loginId is required' }
   return { ok: QWENWORK_SESSIONS.delete(id) }
+}
+
+// ---------- QwenWork account pool (multi-account, no more single-slot overwrite) ----------
+//
+// `.credentials.yaml` carries exactly ONE account per site (`llm-qwenwork/cn|intl`) because that
+// is what the DSH credential store reads at dispatch time. Signing into a second QwenWork account
+// therefore used to silently REPLACE the first one. The pool below keeps every account that has
+// signed in here — token, plan, last measured remaining quota — so a dispatch can archive the
+// account it is about to overwrite, select the healthiest one, and rotate on a 402 / 401.
+//
+// File: `<dshHome>/.qwenwork-pool.json`, owner-only, written atomically (tmp + rename):
+//   { version: 1, updatedAt, rotation: { cn?, intl? }, accounts: [ ... ] }
+// One account record:
+//   { accountId, siteId, accountName, plan, remaining, expiresAt, updatedAt, payload }
+// `rotation[siteId]` names the accountKey (`<siteId>:<accountId>`) the credentials slot holds.
+
+/** File name (inside the DSH home) of the QwenWork account pool. */
+export const QWENWORK_POOL_FILENAME = '.qwenwork-pool.json'
+/** On-disk schema version of the pool document. */
+export const QWENWORK_POOL_VERSION = 1
+/** The two sites a pool account can belong to. */
+export const QWENWORK_POOL_SITES = ['cn', 'intl']
+
+/** Absolute path of the pool file for one DSH home. */
+function qwenworkPoolFile({ dshHome } = {}) {
+  const home = vaultString(dshHome) ?? path.join(os.homedir(), '.dsh')
+  return path.join(home, QWENWORK_POOL_FILENAME)
+}
+
+/**
+ * Stable id of one QwenWork account: the upstream user id, else the username / display name,
+ * else the first 12 hex chars of sha256(token) (a token is unique per account).
+ *
+ * @param {object} [payload] a `.credentials.yaml` QwenWork payload
+ * @returns {string} the account id, or '' when the payload names nothing
+ */
+export function qwenworkAccountIdOf(payload) {
+  if (!isPlainObject(payload)) return ''
+  const user = isPlainObject(payload.user) ? payload.user : {}
+  const named = vaultString(user.id)
+    ?? vaultString(user.username)
+    ?? vaultString(user.name)
+  if (named !== undefined) return named
+  const token = vaultString(payload.token)
+  if (token === undefined) return ''
+  return createHash('sha256').update(token).digest('hex').slice(0, 12)
+}
+
+/**
+ * The pool's de-duplication key for one account: `<siteId>:<accountId>`.
+ *
+ * @param {string} siteId canonical site id (cn / intl)
+ * @param {string} accountId id from {@link qwenworkAccountIdOf}
+ * @returns {string}
+ */
+export function qwenworkAccountKey(siteId, accountId) {
+  return `${String(siteId || '').trim()}:${String(accountId || '').trim()}`
+}
+
+/** The token a payload carries ('' when it has none). */
+function qwenworkPayloadToken(payload) {
+  return isPlainObject(payload) ? (vaultString(payload.token) ?? '') : ''
+}
+
+/** The expiry a payload carries, as an ISO string (null when unknown). */
+function qwenworkPayloadExpiresAt(payload) {
+  if (!isPlainObject(payload)) return null
+  return vaultString(payload.expiresAt) ?? vaultString(payload.expires_at) ?? null
+}
+
+/**
+ * One pool record from loose on-disk input, or null when it cannot serve a dispatch
+ * (no site, no account id, or no token to activate).
+ *
+ * @param {object} raw
+ * @param {string} [siteIdHint] site to assume when the row does not name one
+ * @returns {{ accountId: string, siteId: string, accountName: string|null, plan: string|null,
+ *   remaining: number|null, expiresAt: string|null, updatedAt: string|null, payload: object }|null}
+ */
+export function normalizeQwenworkPoolAccount(raw, siteIdHint) {
+  if (!isPlainObject(raw)) return null
+  const payload = isPlainObject(raw.payload) ? raw.payload : null
+  if (!payload || qwenworkPayloadToken(payload) === '') return null
+  const siteId = normalizeQwenworkSiteId(raw.siteId ?? siteIdHint ?? payload.siteId ?? 'cn')
+  if (siteId === '') return null
+  const accountId = vaultString(raw.accountId) ?? qwenworkAccountIdOf(payload)
+  if (accountId === '') return null
+  const rawRemaining = raw.remaining
+  const user = isPlainObject(payload.user) ? payload.user : {}
+  return {
+    accountId,
+    siteId,
+    accountName: vaultString(raw.accountName)
+      ?? vaultString(user.name)
+      ?? vaultString(user.username)
+      ?? vaultString(user.id)
+      ?? null,
+    plan: vaultString(raw.plan) ?? null,
+    remaining: typeof rawRemaining === 'number' && Number.isFinite(rawRemaining) ? rawRemaining : null,
+    expiresAt: vaultString(raw.expiresAt) ?? qwenworkPayloadExpiresAt(payload),
+    updatedAt: vaultString(raw.updatedAt) ?? null,
+    payload,
+  }
+}
+
+/**
+ * Build one pool record from a fresh credential payload.
+ *
+ * `previous` (the record being replaced) supplies the display / quota fields the caller has no
+ * live value for, so an archive pass never wipes a measured `remaining` or `plan` down to null.
+ *
+ * @param {{ siteId?: string, payload?: object, accountName?: string|null,
+ *   remaining?: number|null, plan?: string|null, previous?: object|null }} [options]
+ * @returns {object|null} the record, or null when the payload cannot be pooled
+ */
+export function qwenworkPoolAccountRow({ siteId, payload, accountName, remaining, plan, previous } = {}) {
+  if (!isPlainObject(payload) || qwenworkPayloadToken(payload) === '') return null
+  const site = normalizeQwenworkSiteId(siteId ?? payload.siteId ?? 'cn')
+  if (site === '') return null
+  const accountId = qwenworkAccountIdOf(payload)
+  if (accountId === '') return null
+  const prior = isPlainObject(previous) ? previous : {}
+  const user = isPlainObject(payload.user) ? payload.user : {}
+  const measured = typeof remaining === 'number' && Number.isFinite(remaining) ? remaining : null
+  const cached = typeof prior.remaining === 'number' && Number.isFinite(prior.remaining) ? prior.remaining : null
+  return {
+    accountId,
+    siteId: site,
+    accountName: vaultString(accountName)
+      ?? vaultString(user.name)
+      ?? vaultString(user.username)
+      ?? vaultString(user.id)
+      ?? vaultString(prior.accountName)
+      ?? null,
+    plan: vaultString(plan) ?? vaultString(prior.plan) ?? null,
+    remaining: measured !== null ? measured : cached,
+    expiresAt: qwenworkPayloadExpiresAt(payload),
+    updatedAt: new Date().toISOString(),
+    payload,
+  }
+}
+
+/**
+ * Read the QwenWork pool. A missing / unreadable / malformed file is an EMPTY pool, never an
+ * error: the pool is an optimisation over `.credentials.yaml`, which stays authoritative for
+ * "who is signed in right now".
+ *
+ * @param {{ dshHome?: string }} [options]
+ * @returns {{ version: number, updatedAt: string|null, rotation: { cn?: string, intl?: string },
+ *   accounts: object[], poolFile: string, exists: boolean }}
+ */
+export function readQwenworkPool({ dshHome } = {}) {
+  const poolFile = qwenworkPoolFile({ dshHome })
+  const document = readJsonDocumentFile(poolFile) || {}
+  const rawRotation = isPlainObject(document.rotation) ? document.rotation : {}
+  const rotation = {}
+  for (const site of QWENWORK_POOL_SITES) {
+    const key = vaultString(rawRotation[site])
+    if (key !== undefined) rotation[site] = key
+  }
+  const accounts = []
+  for (const raw of Array.isArray(document.accounts) ? document.accounts : []) {
+    const row = normalizeQwenworkPoolAccount(raw)
+    if (row) accounts.push(row)
+  }
+  return {
+    version: QWENWORK_POOL_VERSION,
+    updatedAt: vaultString(document.updatedAt) ?? null,
+    rotation,
+    accounts,
+    poolFile,
+    exists: fs.existsSync(poolFile),
+  }
+}
+
+/**
+ * Write the pool atomically (tmp + rename), owner-only. Only the documented keys are persisted,
+ * so the `poolFile` / `exists` decoration `readQwenworkPool` adds never leaks to disk.
+ *
+ * @param {{ dshHome?: string, pool?: object }} [options]
+ * @returns {{ ok: boolean, poolFile: string, accountCount: number, updatedAt: string }}
+ */
+export function writeQwenworkPool({ dshHome, pool } = {}) {
+  const poolFile = qwenworkPoolFile({ dshHome })
+  const source = isPlainObject(pool) ? pool : {}
+  const rawRotation = isPlainObject(source.rotation) ? source.rotation : {}
+  const rotation = {}
+  for (const site of QWENWORK_POOL_SITES) {
+    const key = vaultString(rawRotation[site])
+    if (key !== undefined) rotation[site] = key
+  }
+  const accounts = []
+  const seen = new Set()
+  for (const raw of Array.isArray(source.accounts) ? source.accounts : []) {
+    const row = normalizeQwenworkPoolAccount(raw)
+    if (!row) continue
+    const key = qwenworkAccountKey(row.siteId, row.accountId)
+    if (seen.has(key)) continue
+    seen.add(key)
+    accounts.push({
+      accountId: row.accountId,
+      siteId: row.siteId,
+      accountName: row.accountName,
+      plan: row.plan,
+      remaining: row.remaining,
+      expiresAt: row.expiresAt,
+      updatedAt: row.updatedAt,
+      payload: row.payload,
+    })
+  }
+  const updatedAt = new Date().toISOString()
+  writeJsonDocumentFile(poolFile, {
+    version: QWENWORK_POOL_VERSION,
+    updatedAt,
+    rotation,
+    accounts,
+  })
+  return { ok: true, poolFile, accountCount: accounts.length, updatedAt }
+}
+
+/**
+ * Insert or update ONE account in the pool and (optionally) point `rotation[siteId]` at it.
+ *
+ * The de-duplication key is `siteId` + `accountId`, so re-logging into the SAME account updates
+ * its record instead of duplicating it, while a different account of the same site is added
+ * alongside the existing one — which is the whole point, since the single-slot overwrite used to
+ * lose the previous account.
+ *
+ * @param {{ dshHome?: string, siteId?: string, payload?: object, accountName?: string|null,
+ *   remaining?: number|null, plan?: string|null, makeActive?: boolean }} [options]
+ * @returns {{ ok: boolean, siteId: string, accountId: string, accountKey: string,
+ *   created: boolean, active: boolean, accountCount: number, poolFile: string }}
+ */
+export function upsertQwenworkPoolAccount({
+  dshHome,
+  siteId,
+  payload,
+  accountName,
+  remaining,
+  plan,
+  makeActive = true,
+} = {}) {
+  if (!isPlainObject(payload)) throw new Error('upsertQwenworkPoolAccount: payload 必须是对象')
+  if (qwenworkPayloadToken(payload) === '') throw new Error('upsertQwenworkPoolAccount: payload 缺少 token')
+  const site = normalizeQwenworkSiteId(siteId ?? payload.siteId ?? 'cn')
+  if (site === '') throw new Error(`siteId 必须是 'cn' 或 'intl'（收到 '${siteId}'）`)
+
+  const pool = readQwenworkPool({ dshHome })
+  const accountId = qwenworkAccountIdOf(payload)
+  const index = pool.accounts.findIndex((row) => row.siteId === site && row.accountId === accountId)
+  const previous = index >= 0 ? pool.accounts[index] : null
+  const row = qwenworkPoolAccountRow({ siteId: site, payload, accountName, remaining, plan, previous })
+  if (!row) throw new Error('upsertQwenworkPoolAccount: 无法从 payload 得到账号标识')
+
+  if (index >= 0) pool.accounts[index] = row
+  else pool.accounts.push(row)
+  const accountKey = qwenworkAccountKey(site, row.accountId)
+  if (makeActive !== false) pool.rotation[site] = accountKey
+
+  const written = writeQwenworkPool({ dshHome, pool })
+  return {
+    ok: true,
+    siteId: site,
+    accountId: row.accountId,
+    accountKey,
+    created: index < 0,
+    active: makeActive !== false,
+    accountCount: written.accountCount,
+    poolFile: written.poolFile,
+  }
+}
+
+/** The account id a rotation value (`<site>:<accountId>`) names, or ''. */
+function qwenworkRotationAccountId(value, siteId) {
+  const raw = vaultString(value)
+  if (raw === undefined) return ''
+  const prefix = `${siteId}:`
+  return raw.startsWith(prefix) ? raw.slice(prefix.length) : raw
+}
+
+/**
+ * Choose the account a QwenWork dispatch should serve from one pool.
+ *
+ * Preference order: an unexpired account with quota left (`remaining > 0`), highest remaining
+ * first; when nothing measures positive, the best unexpired account whose remaining is not
+ * already known to be spent. Accounts named by `excludeAccountIds` (bare id or `<site>:<id>`)
+ * and accounts whose `expiresAt` is in the past are never chosen.
+ *
+ * @param {{ pool?: object, siteId?: string, excludeAccountIds?: string[] }} [options]
+ * @returns {{ ok: boolean, siteId: string, accountId: string|null, accountKey: string|null,
+ *   accountName: string|null, plan: string|null, remaining: number|null, expiresAt: string|null,
+ *   payload: object|null, candidateCount: number, usableCount: number, error?: string }}
+ */
+export function selectBestQwenworkAccount({ pool, siteId = 'cn', excludeAccountIds = [] } = {}) {
+  const site = normalizeQwenworkSiteId(siteId)
+  const source = isPlainObject(pool) ? pool : {}
+  const excluded = new Set()
+  for (const raw of Array.isArray(excludeAccountIds) ? excludeAccountIds : []) {
+    const id = vaultString(raw)
+    if (id === undefined) continue
+    excluded.add(id)
+    if (id.startsWith(`${site}:`)) excluded.add(id.slice(site.length + 1))
+  }
+  const nowMs = Date.now()
+  const rows = []
+  for (const raw of Array.isArray(source.accounts) ? source.accounts : []) {
+    const row = normalizeQwenworkPoolAccount(raw, site)
+    if (!row || row.siteId !== site) continue
+    rows.push(row)
+  }
+  const usable = rows.filter((row) => {
+    if (excluded.has(row.accountId) || excluded.has(qwenworkAccountKey(site, row.accountId))) return false
+    const expiresMs = row.expiresAt === null ? NaN : Date.parse(row.expiresAt)
+    if (Number.isFinite(expiresMs) && expiresMs <= nowMs) return false
+    return true
+  })
+  const byRemaining = (left, right) => (right.remaining ?? -Infinity) - (left.remaining ?? -Infinity)
+  const withCredit = usable.filter((row) => typeof row.remaining === 'number' && row.remaining > 0).sort(byRemaining)
+  const untouched = usable
+    .filter((row) => !(typeof row.remaining === 'number' && row.remaining <= 0))
+    .sort(byRemaining)
+  const chosen = (withCredit.length ? withCredit[0] : untouched[0]) ?? null
+
+  const result = {
+    ok: chosen !== null,
+    siteId: site,
+    accountId: chosen ? chosen.accountId : null,
+    accountKey: chosen ? qwenworkAccountKey(site, chosen.accountId) : null,
+    accountName: chosen ? chosen.accountName : null,
+    plan: chosen ? chosen.plan : null,
+    remaining: chosen ? chosen.remaining : null,
+    expiresAt: chosen ? chosen.expiresAt : null,
+    payload: chosen ? chosen.payload : null,
+    candidateCount: rows.length,
+    usableCount: usable.length,
+  }
+  if (!chosen) {
+    result.error = rows.length
+      ? '没有可用的千问办公账号（均已过期、额度已耗尽或被排除）'
+      : `账号池中没有 ${site} 站点的账号`
+  }
+  return result
+}
+
+/**
+ * Rotate one QwenWork site to its next usable account and persist that decision.
+ *
+ * The account currently named by `rotation[siteId]` and everything in `excludeAccountIds` are
+ * skipped, which is what makes "retry after a 402" land on a DIFFERENT account instead of the one
+ * that just ran out. `onActivate(siteId, payload)` writes the chosen account into
+ * `.credentials.yaml`; the rotation is persisted AFTER that callback, so a callback that rewrites
+ * the pool file itself (as the archive path does) cannot be clobbered.
+ *
+ * A pool with no other usable account answers `{ switched: false, reason }` and is left
+ * untouched: pointing the rotation at an account nothing can serve would only hide the failure.
+ *
+ * @param {{ dshHome?: string, siteId?: string, excludeAccountIds?: string[],
+ *   onActivate?: (siteId: string, payload: object) => any }} [options]
+ * @returns {Promise<{ ok: boolean, switched: boolean, siteId: string, accountId: string|null,
+ *   accountKey: string|null, accountName: string|null, remaining: number|null,
+ *   previousAccountId: string|null, poolFile: string, candidateCount: number,
+ *   excludedCount: number, reason?: string, error?: string }>}
+ */
+export async function rotateQwenworkPoolAccount({
+  dshHome,
+  siteId = 'cn',
+  excludeAccountIds = [],
+  onActivate,
+} = {}) {
+  const site = normalizeQwenworkSiteId(siteId)
+  const pool = readQwenworkPool({ dshHome })
+  if (site === '') {
+    return {
+      ok: false,
+      switched: false,
+      siteId: '',
+      accountId: null,
+      accountKey: null,
+      accountName: null,
+      remaining: null,
+      previousAccountId: null,
+      poolFile: pool.poolFile,
+      candidateCount: 0,
+      excludedCount: 0,
+      error: `siteId 必须是 'cn' 或 'intl'（收到 '${siteId}'）`,
+    }
+  }
+
+  const excluded = []
+  for (const raw of Array.isArray(excludeAccountIds) ? excludeAccountIds : []) {
+    const id = vaultString(raw)
+    if (id !== undefined) excluded.push(id)
+  }
+  const previousAccountId = qwenworkRotationAccountId(pool.rotation[site], site)
+  if (previousAccountId !== '') excluded.push(previousAccountId)
+
+  const best = selectBestQwenworkAccount({ pool, siteId: site, excludeAccountIds: excluded })
+  if (!best.ok) {
+    return {
+      ok: false,
+      switched: false,
+      siteId: site,
+      accountId: null,
+      accountKey: null,
+      accountName: null,
+      remaining: null,
+      previousAccountId: previousAccountId === '' ? null : previousAccountId,
+      poolFile: pool.poolFile,
+      candidateCount: best.candidateCount,
+      excludedCount: excluded.length,
+      reason: best.candidateCount ? 'no-other-usable-account' : 'no-accounts',
+      error: best.error,
+    }
+  }
+
+  if (typeof onActivate === 'function') {
+    try {
+      await onActivate(site, best.payload)
+    } catch (error) {
+      return {
+        ok: false,
+        switched: false,
+        siteId: site,
+        accountId: best.accountId,
+        accountKey: best.accountKey,
+        accountName: best.accountName,
+        remaining: best.remaining,
+        previousAccountId: previousAccountId === '' ? null : previousAccountId,
+        poolFile: pool.poolFile,
+        candidateCount: best.candidateCount,
+        excludedCount: excluded.length,
+        reason: 'activate-failed',
+        error: messageOf(error),
+      }
+    }
+  }
+
+  // Re-read: onActivate may have rewritten the pool (it archives the outgoing account).
+  const fresh = readQwenworkPool({ dshHome })
+  fresh.rotation[site] = best.accountKey
+  let written = null
+  let writeError
+  try {
+    written = writeQwenworkPool({ dshHome, pool: fresh })
+  } catch (error) {
+    writeError = messageOf(error)
+  }
+  return {
+    ok: writeError === undefined,
+    switched: true,
+    siteId: site,
+    accountId: best.accountId,
+    accountKey: best.accountKey,
+    accountName: best.accountName,
+    remaining: best.remaining,
+    previousAccountId: previousAccountId === '' ? null : previousAccountId,
+    poolFile: written ? written.poolFile : pool.poolFile,
+    candidateCount: best.candidateCount,
+    excludedCount: excluded.length,
+    ...writeError === undefined ? {} : { error: writeError, reason: 'rotation-write-failed' },
+  }
 }
 
 // ---------- WorkBuddy credential vault (shared with dsh-connect-workbuddy) ----------

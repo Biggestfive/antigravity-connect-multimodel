@@ -2342,6 +2342,7 @@ html[data-theme="dark"] {
       list: 'accountsList',
       add_apikey: 'accountsAddApiKey',
       qwenwork_pat: 'accountsQwenworkPat',
+      qwenwork_switch: 'qwenworkSwitchAccount',
       launch_login: 'accountsLaunchLogin',
       save_credential: 'accountsSaveCredential',
       oauth_start: 'accountsOAuthStart',
@@ -2552,7 +2553,7 @@ html[data-theme="dark"] {
         '<label class="check"><input type="checkbox" id="autoCheckinEnabled"' + (state.prefs.autoCheckinEnabled !== false ? ' checked' : '') + '>自动签到</label>' +
         '<button class="btn btn--primary btn--sm" type="button" id="checkinRunBtn">🎁 一键全部签到</button></div>' +
       '<div class="acct-actions" id="checkinStatusList" aria-live="polite"></div>' +
-      ((route === 'workbuddy' || route === 'trae') ? '<p class="hint">支持多账号池与额度不足自动切号</p>' : '') +
+      ((route === 'workbuddy' || route === 'trae' || route === 'qwenwork') ? '<p class="hint">支持多账号池与额度不足自动切号</p>' : '') +
       '</div>';
     if (state.accountsError) {
       bd += '<div class="callout callout--err login-guide"><span>账号状态读取失败：' + esc(state.accountsError) + '。可点「刷新」重试。</span></div>';
@@ -2587,8 +2588,20 @@ html[data-theme="dark"] {
       bd += '<div class="acct-status"><span class="dot dot--warn"></span><span>暂无账号状态</span></div>';
     } else if (route === 'qwenwork') {
       var sites = Array.isArray(info.sites) ? info.sites : [];
+      var qwAccounts = Array.isArray(info.accounts) ? info.accounts : [];
+      var qwTotalRemaining = info.totalRemaining != null ? info.totalRemaining : info.remaining;
       bd += '<div class="acct-status"><span class="dot ' + (info.loggedIn ? 'dot--ok' : 'dot--warn') + '"></span><span>' +
-        (info.loggedIn ? ('已登录：' + esc(info.accountName || '') + ' · ' + esc(info.plan || '') + ' · 剩余 ' + fmt(info.remaining) + ' 积分') : '未登录千问办公') + '</span></div>';
+        (info.loggedIn ? ('已登录：' + esc(info.accountName || '') + ' · ' + esc(info.plan || '') + ' · 总余额 ' + fmt(qwTotalRemaining) + ' 积分' +
+          (qwAccounts.length > 1 ? (' · ' + qwAccounts.length + ' 个账号') : '')) : '未登录千问办公') + '</span></div>';
+      if (qwAccounts.length) {
+        bd += '<ul class="pool-accts">' + qwAccounts.map(function (a) {
+          var switchBtn = a.selected
+            ? '<span class="tag tag--ok">★ 当前使用</span>'
+            : '<button class="btn btn--xs" type="button" data-qw-switch-site="' + esc(a.siteId || '') + '" data-qw-switch-id="' + esc(a.accountId || '') + '">切换</button>';
+          return '<li><span class="acct-name">[' + esc(a.siteId || '—') + '] ' + esc(a.accountName || '账号') + ' · ' + esc(a.plan || '—') +
+            '</span><span class="num">' + fmt(a.remaining) + '</span>' + switchBtn + '</li>';
+        }).join('') + '</ul>';
+      }
       if (sites.length) {
         bd += '<ul class="pool-accts">' + sites.map(function (s) {
           return '<li><span class="acct-name">' + esc(s.siteId) + ' · ' + esc(s.accountName || (s.loggedIn ? '已登录' : '未登录')) + '</span><span class="num">' + (s.loggedIn ? fmt(s.remaining) : '—') + '</span></li>';
@@ -2640,6 +2653,25 @@ html[data-theme="dark"] {
     var refBtn = $('acctRefreshBtn');
     if (refBtn) refBtn.addEventListener('click', function () {
       Promise.all([loadAccounts(), isCustom ? loadCustomProviders(true) : null, loadCheckinStatus()]).then(function () { renderAccountSection(); showToast('账号状态已刷新', 'ok'); });
+    });
+    Array.prototype.forEach.call(card.querySelectorAll('[data-qw-switch-site]'), function (btn) {
+      btn.addEventListener('click', async function () {
+        if (btn.disabled) return;
+        var siteId = btn.getAttribute('data-qw-switch-site');
+        var accountId = btn.getAttribute('data-qw-switch-id');
+        btn.disabled = true;
+        try {
+          await callAccountsTool('qwenwork_switch', 'qwenworkSwitchAccount', { siteId: siteId, accountId: accountId });
+          showToast('千问办公账号切换成功', 'ok');
+          await loadAccounts();
+          renderAccountSection();
+          refreshQuota(true);
+        } catch (err) {
+          showToast('账号切换失败：' + ((err && err.message) || String(err)), 'err');
+        } finally {
+          if (document.body.contains(btn)) btn.disabled = false;
+        }
+      });
     });
     var autoCheckinToggle = $('autoCheckinEnabled');
     if (autoCheckinToggle) autoCheckinToggle.addEventListener('change', function () { saveAutoCheckinEnabled(autoCheckinToggle.checked); });

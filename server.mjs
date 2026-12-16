@@ -36,6 +36,7 @@ import {
 // Native connector sign-in without the DSH desktop: WorkBuddy browser OAuth,
 // Trae local-client credential decryption, and opening login pages.
 import {
+  QWENWORK_SITES,
   checkinDayBeijing,
   fetchWorkbuddyAccountCredits,
   getCheckinStatus,
@@ -43,15 +44,23 @@ import {
   normalizeTraeAccount,
   normalizeWorkbuddyRegion,
   openExternalUrl,
+  qwenworkAccountIdOf,
+  qwenworkAccountKey,
+  qwenworkPoolAccountRow,
   qwenworkDevicePoll,
   qwenworkDeviceStart,
+  readQwenworkPool,
   readWorkbuddyVaultAccounts,
   rotatePoolAccount,
+  rotateQwenworkPoolAccount,
   runDoubaoCheckin,
   runTraeCheckin,
   runWorkbuddyCheckin,
+  selectBestQwenworkAccount,
   selectBestPoolAccount,
   traeSyncDesktop,
+  upsertQwenworkPoolAccount,
+  writeQwenworkPool,
   workbuddyOAuthPoll,
   workbuddyOAuthStart,
   workbuddyVaultAccountId,
@@ -1636,55 +1645,203 @@ async function quotaDoubao() {
   }
 }
 
+/** The gateway a QwenWork site talks to (the same constant the device flow uses). */
+function qwenworkGateway(siteId) {
+  const site = normalizeQwenworkSiteId(siteId)
+  const entry = site === '' ? null : QWENWORK_SITES[site]
+  return entry ? entry.gateway : null
+}
+
+// Every QwenWork account this machine knows about: the one `.credentials.yaml` currently holds per
+// site, plus every account archived in `.qwenwork-pool.json`. On a duplicate the credentials
+// payload wins (that token is the one a dispatch would actually use), while the pool supplies the
+// cached plan / remaining of accounts that are not in the active slot.
+function mergedQwenworkAccounts() {
+  const home = effectiveDshHome()
+  const pool = readQwenworkPool({ dshHome: home })
+  const cred = readCredentialFile()
+  const merged = new Map()
+  for (const row of pool.accounts) {
+    merged.set(qwenworkAccountKey(row.siteId, row.accountId), { ...row, ok: null, error: null, source: 'pool' })
+  }
+  const activeKeys = {}
+  for (const site of ['cn', 'intl']) {
+    const rec = cred && cred.records && typeof cred.records === 'object' ? cred.records[`llm-qwenwork/${site}`] : null
+    const payload = rec && typeof rec === 'object' ? rec.payload : null
+    const token = payload && typeof payload.token === 'string' ? payload.token.trim() : ''
+    if (token === '') continue
+    const accountId = qwenworkAccountIdOf(payload)
+    if (accountId === '') continue
+    const key = qwenworkAccountKey(site, accountId)
+    activeKeys[site] = key
+    const prior = merged.get(key) || {}
+    merged.set(key, {
+      ...prior,
+      accountId,
+      siteId: site,
+      accountName: prior.accountName ?? null,
+      plan: prior.plan ?? null,
+      remaining: typeof prior.remaining === 'number' ? prior.remaining : null,
+      expiresAt: (payload.expiresAt || payload.expires_at) || prior.expiresAt || null,
+      payload,
+      ok: null,
+      error: null,
+      source: 'credentials',
+    })
+  }
+  return { home, pool, accounts: [...merged.values()], activeKeys }
+}
+
+// Shape the measured pool into one quota answer. `accounts` is the flat multi-account list the
+// panels render; `sites` keeps the pre-pool per-site view (the account each slot holds) so old
+// consumers keep working; `totalRemaining` sums every account, not just the active ones.
+function qwenworkQuotaResult({ accounts, activeKeys, poolFile, error = null, totalError = null }) {
+  const list = accounts.map((row) => ({
+    accountId: row.accountId,
+    accountName: row.accountName ?? null,
+    siteId: row.siteId,
+    plan: row.plan ?? null,
+    remaining: typeof row.remaining === 'number' ? row.remaining : null,
+    selected: activeKeys[row.siteId] === qwenworkAccountKey(row.siteId, row.accountId),
+    expiresAt: row.expiresAt ?? null,
+    source: row.source || null,
+    ok: row.ok !== false,
+    ...(row.ok === false && row.error ? { error: row.error } : {}),
+  }))
+  const totalRemaining = list.reduce((sum, row) => sum + (typeof row.remaining === 'number' ? row.remaining : 0), 0)
+  const sites = ['cn', 'intl'].map((siteId) => {
+    const siteRows = accounts.filter((row) => row.siteId === siteId)
+    const endpoint = qwenworkGateway(siteId)
+    if (!siteRows.length) {
+      return {
+        siteId,
+        loggedIn: false,
+        endpoint,
+        tokenExpiresAt: null,
+        accountId: null,
+        accountName: null,
+        plan: null,
+        remaining: null,
+        expiresAt: null,
+        accountCount: 0,
+      }
+    }
+    const active = siteRows.find((row) => activeKeys[siteId] === qwenworkAccountKey(siteId, row.accountId)) || siteRows[0]
+    return {
+      siteId,
+      loggedIn: true,
+      endpoint,
+      tokenExpiresAt: active.expiresAt ?? null,
+      accountId: active.accountId,
+      accountName: active.accountName ?? null,
+      plan: active.plan ?? null,
+      remaining: typeof active.remaining === 'number' ? active.remaining : null,
+      expiresAt: active.expiresAt ?? null,
+      accountCount: siteRows.length,
+      ok: active.ok !== false,
+      ...(active.ok === false && active.error ? { error: active.error } : {}),
+    }
+  })
+
+  const measured = accounts.filter((row) => row.ok === true)
+  const first = measured[0] || accounts[0] || null
+  const activeSite = first ? first.siteId : 'cn'
+  const result = {
+    ok: !totalError,
+    siteCount: new Set(list.map((row) => row.siteId)).size,
+    siteId: activeSite,
+    accountId: first ? first.accountId : null,
+    accountName: first ? first.accountName ?? null : null,
+    plan: first ? first.plan ?? null : null,
+    nextDueDate: first ? first.nextDueDate ?? null : null,
+    remaining: totalRemaining,
+    totalRemaining,
+    wallets: first ? first.wallets ?? null : null,
+    accountCount: list.length,
+    accounts: list,
+    sites,
+    poolFile,
+  }
+  if (error) result.poolError = error
+  if (totalError) result.error = totalError
+  return result
+}
+
 async function quotaQwenwork() {
   try {
+    const { home, pool, accounts, activeKeys } = mergedQwenworkAccounts()
+    const poolFile = pool.poolFile
+    if (!accounts.length) {
+      return qwenworkQuotaResult({ accounts: [], activeKeys, poolFile, totalError: '未登录千问办公' })
+    }
     const qwCore = getQwenworkCore()
-    if (!fs.existsSync(qwCore)) return { ok: false, error: '未安装 dsh-qwenwork-connect' }
-    const cred = readCredentialFile()
-    const candidates = [
-      { siteId: 'cn', endpoint: 'https://gateway.qwenwork.cn', payload: cred && cred.records && cred.records['llm-qwenwork/cn'] && cred.records['llm-qwenwork/cn'].payload },
-      { siteId: 'intl', endpoint: 'https://gateway.qwenwork.ai', payload: cred && cred.records && cred.records['llm-qwenwork/intl'] && cred.records['llm-qwenwork/intl'].payload },
-    ].filter((x) => x.payload && x.payload.token)
-    if (!candidates.length) return { ok: false, error: '未登录千问办公' }
+    if (!fs.existsSync(qwCore)) {
+      return qwenworkQuotaResult({ accounts, activeKeys, poolFile, totalError: '未安装 dsh-qwenwork-connect' })
+    }
     const mod = await import(pathToFileURL(qwCore).href)
-    if (typeof mod.fetchAccountOverview !== 'function') return { ok: false, error: 'fetchAccountOverview 不可用' }
+    if (typeof mod.fetchAccountOverview !== 'function') {
+      return qwenworkQuotaResult({ accounts, activeKeys, poolFile, totalError: 'fetchAccountOverview 不可用' })
+    }
 
-    const sites = await Promise.all(candidates.map(async ({ siteId, endpoint, payload }) => {
+    // Every pooled account is measured in parallel: the point of the pool is that a spent account
+    // is VISIBLE next to a healthy one, so the dispatcher can pick (and rotate to) the right one.
+    const measured = await Promise.all(accounts.map(async (row) => {
+      const endpoint = qwenworkGateway(row.siteId)
       try {
         const ov = await withTimeout(
-          (signal) => mod.fetchAccountOverview({ siteId, endpoint, token: payload.token, signal }),
+          (signal) => mod.fetchAccountOverview({ siteId: row.siteId, endpoint, token: row.payload.token, signal }),
           8000,
         )
+        const quota = ov && ov.quota ? ov.quota : null
         return {
+          ...row,
           ok: true,
-          siteId,
-          accountName: (ov && ov.user && (ov.user.name || ov.user.username)) || null,
-          plan: (ov && ov.plan && ov.plan.name) || null,
+          error: null,
+          accountName: (ov && ov.user && (ov.user.name || ov.user.username)) || row.accountName || null,
+          plan: (ov && ov.plan && ov.plan.name) || row.plan || null,
           nextDueDate: (ov && ov.plan && ov.plan.nextDueDate) || null,
-          remaining: ov && ov.quota ? ov.quota.remaining : null,
+          remaining: quota && typeof quota.remaining === 'number' ? quota.remaining : row.remaining,
           wallets: (ov && ov.wallets) || null,
         }
       } catch (err) {
-        return { ok: false, siteId, error: String(err && err.message || err) }
+        return { ...row, ok: false, error: String(err && err.message || err) }
       }
     }))
-    const okSites = sites.filter((s) => s.ok)
-    if (!okSites.length) return { ok: false, sites, error: sites[0].error || '千问办公查询失败' }
-    const first = okSites[0]
-    const totalRemaining = okSites.reduce((s, x) => s + (typeof x.remaining === 'number' ? x.remaining : 0), 0)
-    return {
-      ok: true,
-      siteCount: sites.length,
-      siteId: first.siteId,
-      accountName: first.accountName,
-      plan: first.plan,
-      nextDueDate: first.nextDueDate,
-      remaining: totalRemaining,
-      wallets: first.wallets,
-      sites,
+
+    // Write the fresh measurements back into the pool (rotation kept as-is; a site that never got a
+    // rotation entry is bootstrapped to the account its credentials slot holds, never switched).
+    try {
+      const rotation = { ...pool.rotation }
+      const rows = []
+      for (const row of measured) {
+        const next = qwenworkPoolAccountRow({
+          siteId: row.siteId,
+          payload: row.payload,
+          accountName: row.accountName,
+          remaining: typeof row.remaining === 'number' ? row.remaining : null,
+          plan: row.plan,
+          previous: pool.accounts.find((x) => x.siteId === row.siteId && x.accountId === row.accountId) || null,
+        })
+        if (next) rows.push(next)
+      }
+      for (const [site, key] of Object.entries(activeKeys)) {
+        if (!rotation[site]) rotation[site] = key
+      }
+      writeQwenworkPool({ dshHome: home, pool: { rotation, accounts: rows } })
+    } catch (err) {
+      // A failed pool refresh must not hide the measurements: report it next to them.
+      pool.writeError = String(err && err.message || err)
     }
+
+    const failed = measured.filter((row) => row.ok !== true)
+    const totalError = measured.some((row) => row.ok === true)
+      ? null
+      : (failed[0] && failed[0].error) || '千问办公查询失败'
+    const result = qwenworkQuotaResult({ accounts: measured, activeKeys, poolFile, totalError })
+    if (pool.writeError) result.poolError = pool.writeError
+    return result
   } catch (err) {
-    return { ok: false, error: String(err && err.message || err) }
+    return { ok: false, error: String(err && err.message || err), accounts: [], totalRemaining: 0 }
   }
 }
 
@@ -1914,13 +2071,36 @@ async function qwenworkLogin({ siteId, pat } = {}) {
   if (!fs.existsSync(cli)) {
     return { ok: false, siteId: site, cliPath: cli, command, error: `未找到千问办公登录 CLI：${cli}（请先安装或升级 dsh-qwenwork-connect）` }
   }
+  // QwenWork is pooled, and the CLI rewrites `.credentials.yaml` itself: archive the account
+  // currently in this site's slot BEFORE the CLI runs, otherwise the previous account is gone by
+  // the time the new payload could be persisted.
+  const archivedBefore = archiveQwenworkActiveAccount(site)
   const res = await runNodeJsonCli(cli, ['login', '--site', site, '--pat', rawPat, '--json'], 60000)
   let parsedJson = null
   if (res.json) {
     try { parsedJson = JSON.parse(scrubSecret(JSON.stringify(res.json), rawPat)) } catch { parsedJson = null }
   }
   const ok = !!(res.ok && (!parsedJson || parsedJson.ok !== false))
-  if (ok) QUOTA_CACHE = { at: 0, data: null }
+  // Re-persist whatever the CLI wrote through the pool-aware save path: the new account becomes
+  // the active pool member and the record keeps the `{ kind: 'grant', payload }` shape the DSH
+  // credential store accepts (the CLI's own record shape is not ours to trust).
+  let saved = null
+  const pool = { archived: archivedBefore.archived, registered: null, error: archivedBefore.error }
+  if (ok) {
+    QUOTA_CACHE = { at: 0, data: null }
+    try {
+      const cred = readCredentialFile()
+      const rec = cred && cred.records && typeof cred.records === 'object' ? cred.records[`llm-qwenwork/${site}`] : null
+      const payload = rec && typeof rec === 'object' ? rec.payload : null
+      if (payload && typeof payload.token === 'string' && payload.token.trim() !== '') {
+        saved = saveQwenworkCredentialPayload(site, payload)
+        pool.registered = saved.pool.registered
+        pool.error = pool.error || saved.pool.error
+      }
+    } catch (err) {
+      pool.error = pool.error || String(err && err.message || err)
+    }
+  }
   return {
     ok,
     siteId: site,
@@ -1928,6 +2108,9 @@ async function qwenworkLogin({ siteId, pat } = {}) {
     command,
     exitCode: res.exitCode ?? null,
     result: parsedJson,
+    credentialFile: saved ? saved.credentialFile : path.join(effectiveDshHome(), '.credentials.yaml'),
+    recordKey: saved ? saved.recordKey : `llm-qwenwork/${site}`,
+    pool,
     error: ok ? null : (res.error || (parsedJson && (parsedJson.error || parsedJson.message)) || '千问办公登录失败'),
     stdoutTail: scrubSecret(String(res.stdout || ''), rawPat).slice(-1500),
     stderrTail: scrubSecret(String(res.stderr || ''), rawPat).slice(-1500),
@@ -2356,13 +2539,19 @@ function requireConnectorRoute(route, allowed, fallback) {
   return key
 }
 
-// Persist one QwenWork device-flow credential into <DSH_HOME>/.credentials.yaml.
+// Persist one QwenWork credential into <DSH_HOME>/.credentials.yaml.
 //
-// The record key (`llm-qwenwork/<site>`) and the `{ kind, payload, updatedAt }` shape are the
-// ones this server (quotaQwenwork / launchLogin / the qwenwork route) and the DSH credential
-// store already read, so a login completed here is indistinguishable from one the connector
-// CLI performed. Atomic write (tmp + rename) with a timestamped backup of the previous file,
-// and every unrelated record / refs entry is preserved.
+// The record key (`llm-qwenwork/<site>`) and the `{ kind: 'grant', payload }` shape are the ones
+// this server (quotaQwenwork / launchLogin / the qwenwork route) and the DSH credential store
+// already read, so a login completed here is indistinguishable from one the connector CLI
+// performed. The record carries EXACTLY those two keys: `@deepseek-ai/dsh-credentials-local`
+// refuses any other kind (`unknown kind`) and any extra field (`unknown field "updatedAt"`).
+//
+// QwenWork is pooled: the account already sitting in this site's slot is archived into
+// <DSH_HOME>/.qwenwork-pool.json (makeActive:false) BEFORE the slot is overwritten, and the
+// account just signed in is registered there as the active one — so signing into a second
+// account no longer destroys the first. Atomic write (tmp + rename) with a timestamped backup of
+// the previous file, and every unrelated record / refs entry is preserved.
 function saveQwenworkCredentialPayload(siteId, payload) {
   const site = normalizeQwenworkSiteId(siteId)
   if (site === '') throw new Error(`siteId 必须是 'cn' 或 'intl'（收到 '${siteId}'）`)
@@ -2376,7 +2565,8 @@ function saveQwenworkCredentialPayload(siteId, payload) {
     throw new Error('无法加载 yaml 模块，不能写入 .credentials.yaml')
   }
 
-  const file = path.join(ensureEffectiveDshHome(), '.credentials.yaml')
+  const home = ensureEffectiveDshHome()
+  const file = path.join(home, '.credentials.yaml')
   const existing = readCredentialFile()
   const document = existing && typeof existing === 'object' && !Array.isArray(existing) ? existing : {}
   const records = document.records && typeof document.records === 'object' && !Array.isArray(document.records)
@@ -2384,7 +2574,31 @@ function saveQwenworkCredentialPayload(siteId, payload) {
     : {}
   const recordKey = `llm-qwenwork/${site}`
   const updatedAt = new Date().toISOString()
-  records[recordKey] = { kind: 'oauth', payload, updatedAt }
+
+  // Pool step 1: archive whatever account occupies this site's slot right now, BEFORE the record
+  // is overwritten. A failure here must never block the login itself (the token in hand is what
+  // the user asked for), so it is reported instead of thrown.
+  const pool = { archived: null, registered: null, error: null }
+  const outgoing = records[recordKey] && typeof records[recordKey] === 'object' ? records[recordKey].payload : null
+  const outgoingToken = outgoing && typeof outgoing.token === 'string' ? outgoing.token.trim() : ''
+  if (outgoingToken !== '') {
+    try {
+      const archived = upsertQwenworkPoolAccount({ dshHome: home, siteId: site, payload: outgoing, makeActive: false })
+      pool.archived = { accountId: archived.accountId, accountKey: archived.accountKey }
+    } catch (err) {
+      pool.error = String(err && err.message || err)
+    }
+  }
+
+  // Schema 3 + the site id are part of the payload the credential store expects; a payload that
+  // predates them (an older connector CLI write) is upgraded instead of stored stale.
+  const version = Number.isFinite(payload.schemaVersion) ? payload.schemaVersion : 0
+  const storedPayload = {
+    ...payload,
+    schemaVersion: version >= 3 ? version : 3,
+    siteId: site,
+  }
+  records[recordKey] = { kind: 'grant', payload: storedPayload }
   document.records = records
 
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 })
@@ -2398,7 +2612,54 @@ function saveQwenworkCredentialPayload(siteId, payload) {
   fs.writeFileSync(tmp, yaml.stringify(document), { encoding: 'utf8', mode: 0o600 })
   try { fs.chmodSync(tmp, 0o600) } catch {}
   fs.renameSync(tmp, file)
-  return { ok: true, siteId: site, credentialFile: file, recordKey, backupFile, updatedAt }
+
+  // Pool step 2: the account that just signed in becomes the active pool member of its site.
+  try {
+    const registered = upsertQwenworkPoolAccount({ dshHome: home, siteId: site, payload: storedPayload, makeActive: true })
+    pool.registered = {
+      accountId: registered.accountId,
+      accountKey: registered.accountKey,
+      created: registered.created,
+      accountCount: registered.accountCount,
+    }
+  } catch (err) {
+    pool.error = pool.error || String(err && err.message || err)
+  }
+  return {
+    ok: true,
+    siteId: site,
+    credentialFile: file,
+    recordKey,
+    backupFile,
+    updatedAt,
+    schemaVersion: storedPayload.schemaVersion,
+    pool,
+  }
+}
+
+// Archive the account currently occupying one site's `.credentials.yaml` slot into the pool,
+// WITHOUT touching the credential file. Used by the PAT login, whose CLI rewrites the file
+// itself before this server sees the new payload. Never throws.
+function archiveQwenworkActiveAccount(siteId) {
+  const site = normalizeQwenworkSiteId(siteId)
+  if (site === '') return { archived: null, error: `siteId 必须是 'cn' 或 'intl'（收到 '${siteId}'）` }
+  try {
+    const cred = readCredentialFile()
+    const rec = cred && cred.records && typeof cred.records === 'object' ? cred.records[`llm-qwenwork/${site}`] : null
+    const payload = rec && typeof rec === 'object' ? rec.payload : null
+    if (!payload || typeof payload.token !== 'string' || payload.token.trim() === '') {
+      return { archived: null, error: null }
+    }
+    const archived = upsertQwenworkPoolAccount({
+      dshHome: ensureEffectiveDshHome(),
+      siteId: site,
+      payload,
+      makeActive: false,
+    })
+    return { archived: { accountId: archived.accountId, accountKey: archived.accountKey }, error: null }
+  } catch (err) {
+    return { archived: null, error: String(err && err.message || err) }
+  }
 }
 
 // Connector browser sign-in step 1: obtain a sign-in URL (and optionally open it), keeping a
@@ -2860,6 +3121,155 @@ function rotateSameRouteAccount(route, triedAccountIds) {
   return rotated
 }
 
+// ---------- QwenWork multi-account pool (dispatch side) ----------
+//
+// `.credentials.yaml` holds ONE QwenWork account per site; the pool keeps every account that has
+// signed in. A dispatch therefore has the same three pool-aware duties as WorkBuddy / Trae:
+//   1. BEFORE a dispatch, replace an expired / spent active account with a usable one;
+//   2. after a 402 / 401, retry on a DIFFERENT account of the same channel;
+//   3. let the user switch accounts by hand (qwenworkSwitchAccount / qwenwork_switch).
+
+// The account each site's `.credentials.yaml` slot currently holds.
+function activeQwenworkAccounts() {
+  const cred = readCredentialFile()
+  const out = []
+  for (const siteId of ['cn', 'intl']) {
+    const rec = cred && cred.records && typeof cred.records === 'object' ? cred.records[`llm-qwenwork/${siteId}`] : null
+    const payload = rec && typeof rec === 'object' ? rec.payload : null
+    if (!payload || typeof payload.token !== 'string' || payload.token.trim() === '') continue
+    const accountId = qwenworkAccountIdOf(payload)
+    if (accountId === '') continue
+    out.push({ siteId, accountId, accountKey: qwenworkAccountKey(siteId, accountId), payload })
+  }
+  return out
+}
+
+/** Whether one active account is past its token expiry (its payload or its pool row says so). */
+function qwenworkAccountExpired(account, row = null) {
+  const payload = account && account.payload ? account.payload : {}
+  const expiresAt = payload.expiresAt || payload.expires_at || (row && row.expiresAt) || null
+  const ms = expiresAt === null ? NaN : Date.parse(expiresAt)
+  return Number.isFinite(ms) && ms <= Date.now()
+}
+
+/**
+ * Point each site's credentials slot at a usable account BEFORE the worker reads it.
+ *
+ * An expired or demonstrably spent account (remaining <= 0 in the pool) is replaced by the best
+ * other account of that site; a healthy slot is left untouched, so the common dispatch pays only
+ * two small file reads. When nothing else is usable the slot is left alone and the worker reports
+ * the real upstream failure.
+ */
+async function ensureHealthyQwenworkRotation() {
+  const home = effectiveDshHome()
+  const pool = readQwenworkPool({ dshHome: home })
+  const attempts = []
+  for (const account of activeQwenworkAccounts()) {
+    const row = pool.accounts.find((x) => x.siteId === account.siteId && x.accountId === account.accountId) || null
+    const expired = qwenworkAccountExpired(account, row)
+    const spent = !!row && typeof row.remaining === 'number' && row.remaining <= 0
+    if (!expired && !spent) continue
+    const rotated = await rotateQwenworkPoolAccount({
+      dshHome: home,
+      siteId: account.siteId,
+      excludeAccountIds: [account.accountId],
+      onActivate: (site, payload) => saveQwenworkCredentialPayload(site, payload),
+    })
+    attempts.push({ fromAccountId: account.accountId, reason: expired ? 'expired' : 'quota-exhausted', ...rotated })
+    if (rotated.switched) {
+      QUOTA_CACHE = { at: 0, data: null }
+      return { ok: true, switched: true, attempts }
+    }
+  }
+  return { ok: true, switched: false, attempts }
+}
+
+/**
+ * Rotate one QwenWork site to its next account after a 402 / 401.
+ *
+ * The account that just failed and every account already tried in this job are excluded, so the
+ * retry lands somewhere new. Returns null when there is nowhere to go: the caller then falls back
+ * to the ordinary cross-channel path.
+ */
+async function rotateSameRouteQwenworkAccount(triedAccountIds) {
+  const home = effectiveDshHome()
+  const pool = readQwenworkPool({ dshHome: home })
+  const tried = triedAccountIds instanceof Set ? triedAccountIds : new Set()
+  for (const account of activeQwenworkAccounts()) {
+    tried.add(account.accountId)
+    // An account already known to be out of credit is not a retry target.
+    for (const row of pool.accounts) {
+      if (row.siteId === account.siteId && typeof row.remaining === 'number' && row.remaining <= 0) {
+        tried.add(row.accountId)
+      }
+    }
+    const rotated = await rotateQwenworkPoolAccount({
+      dshHome: home,
+      siteId: account.siteId,
+      excludeAccountIds: [...tried],
+      onActivate: (site, payload) => saveQwenworkCredentialPayload(site, payload),
+    })
+    if (!rotated.switched) continue
+    tried.add(rotated.accountId)
+    // The cached quota belongs to the account we just left.
+    QUOTA_CACHE = { at: 0, data: null }
+    return rotated
+  }
+  return null
+}
+
+/**
+ * Manually make one pooled account the active account of its site.
+ *
+ * Writes that account's payload into `.credentials.yaml` (as the `{ kind, payload }` record the
+ * credential store accepts), moves `rotation[siteId]` onto it, archives the account it replaces,
+ * and drops the quota cache so the next read reflects the switch.
+ */
+async function switchQwenworkAccount({ siteId, accountId } = {}) {
+  const site = normalizeQwenworkSiteId(siteId)
+  if (site === '') throw new Error(`siteId 必须是 'cn' 或 'intl'（收到 '${siteId}'）`)
+  const wanted = String(accountId || '').trim()
+  if (wanted === '') {
+    throw new Error('accountId is required（先用 deepseek_accounts { action: "list" } 查看千问办公账号池）')
+  }
+  const pool = readQwenworkPool({ dshHome: ensureEffectiveDshHome() })
+  const siteAccounts = pool.accounts.filter((row) => row.siteId === site)
+  const target = siteAccounts.find((row) => row.accountId === wanted || qwenworkAccountKey(site, row.accountId) === wanted) || null
+  if (!target) {
+    return {
+      ok: false,
+      action: 'qwenworkSwitchAccount',
+      siteId: site,
+      accountId: wanted,
+      poolFile: pool.poolFile,
+      availableAccounts: siteAccounts.map((row) => ({
+        accountId: row.accountId,
+        accountName: row.accountName ?? null,
+        remaining: typeof row.remaining === 'number' ? row.remaining : null,
+      })),
+      error: `千问办公账号池里没有 ${site}:${wanted}`,
+    }
+  }
+  const previous = activeQwenworkAccounts().find((account) => account.siteId === site) || null
+  const saved = saveQwenworkCredentialPayload(site, target.payload)
+  QUOTA_CACHE = { at: 0, data: null }
+  return {
+    ok: true,
+    action: 'qwenworkSwitchAccount',
+    siteId: site,
+    accountId: target.accountId,
+    accountKey: qwenworkAccountKey(site, target.accountId),
+    accountName: target.accountName ?? null,
+    plan: target.plan ?? null,
+    remaining: typeof target.remaining === 'number' ? target.remaining : null,
+    previousAccountId: previous ? previous.accountId : null,
+    credentialFile: saved.credentialFile,
+    recordKey: saved.recordKey,
+    poolFile: pool.poolFile,
+    pool: saved.pool,
+  }
+}
+
 // ---------- automatic daily check-in ----------
 
 let AUTO_CHECKIN_RUNNING = false
@@ -2943,38 +3353,39 @@ async function collectAccounts() {
     const file = path.join(effectiveDshHome(), '.credentials.yaml')
     const info = {
       route: 'qwenwork', displayName: '千问办公 (QwenWork)', credentialFile: file,
-      exists: fs.existsSync(file), loggedIn: false, sites: [],
+      poolFile: path.join(effectiveDshHome(), '.qwenwork-pool.json'),
+      exists: fs.existsSync(file), loggedIn: false, sites: [], accounts: [], totalRemaining: 0,
     }
     try {
-      const cred = readCredentialFile()
-      info.sites = ['cn', 'intl'].map((siteId) => {
-        const rec = cred && cred.records ? cred.records[`llm-qwenwork/${siteId}`] : null
-        const payload = rec && rec.payload
-        return {
-          siteId,
-          loggedIn: !!(payload && payload.token),
-          endpoint: (payload && (payload.endpoint || payload.baseUrl)) || null,
-          tokenExpiresAt: (payload && (payload.expiresAt || payload.expires_at)) || null,
-          accountName: null,
-          plan: null,
-          remaining: null,
-        }
-      })
-      info.loggedIn = info.sites.some((s) => s.loggedIn)
+      // The pool is the source of truth for "which accounts exist"; quotaQwenwork() merges it with
+      // `.credentials.yaml` and measures every account, so the panel sees the whole pool instead of
+      // only the two slots the credential file can hold.
+      const q = await quotaQwenwork()
+      info.accounts = (q && Array.isArray(q.accounts) ? q.accounts : []).map((a) => ({
+        accountId: a.accountId,
+        accountName: a.accountName ?? null,
+        siteId: a.siteId,
+        plan: a.plan ?? null,
+        remaining: typeof a.remaining === 'number' ? a.remaining : null,
+        selected: !!a.selected,
+        expiresAt: a.expiresAt ?? null,
+        ok: a.ok !== false,
+      }))
+      info.sites = (q && Array.isArray(q.sites) && q.sites.length)
+        ? q.sites
+        : ['cn', 'intl'].map((siteId) => ({
+          siteId, loggedIn: false, endpoint: null, tokenExpiresAt: null,
+          accountName: null, plan: null, remaining: null, expiresAt: null, accountCount: 0,
+        }))
+      info.totalRemaining = typeof (q && q.totalRemaining) === 'number' ? q.totalRemaining : 0
+      info.loggedIn = info.accounts.length > 0 || info.sites.some((s) => s.loggedIn)
       if (info.loggedIn) {
-        const q = await quotaQwenwork()
         if (q && q.ok) {
-          info.accountName = q.accountName || null
-          info.plan = q.plan || null
-          info.remaining = typeof q.remaining === 'number' ? q.remaining : null
-          for (const s of Array.isArray(q.sites) ? q.sites : []) {
-            const slot = info.sites.find((x) => x.siteId === s.siteId)
-            if (slot && s.ok) {
-              slot.accountName = s.accountName || null
-              slot.plan = s.plan || null
-              slot.remaining = s.remaining ?? null
-            }
-          }
+          const active = info.accounts.find((a) => a.selected) || info.accounts[0] || null
+          info.accountId = active ? active.accountId : null
+          info.accountName = active ? active.accountName : null
+          info.plan = active ? active.plan : null
+          info.remaining = typeof (q.totalRemaining) === 'number' ? q.totalRemaining : null
         } else if (q && q.error) { info.error = q.error }
       }
     } catch (err) { info.error = String(err && err.message || err) }
@@ -4557,44 +4968,54 @@ async function runWorkerWithFallback(input, opts = {}) {
     return cls
   }
   let failReason = recordAttempt(report, currentInput)
-  // Same-channel account failover, step 2: a first attempt that died of 402 / 401 before any
-  // tool call may simply have used an account that ran dry or was revoked. Rotate to the next
-  // account of the SAME channel and retry ONCE there, before the request is handed to a
-  // different channel (which costs the model and the session affinity). No other usable
-  // account, or a second failure, falls through to the ordinary failover below.
+  // Same-channel account failover, step 2: an attempt that died of 402 / 401 / quota before any
+  // tool call may simply have used an account that ran dry or was revoked. Drain the channel's
+  // account pool — rotate to the next account of the SAME channel and retry there — before the
+  // request is handed to a different channel (which costs the model and the session affinity).
+  // Only when no other account is usable does the ordinary cross-channel failover below run.
+  // QwenWork is pooled the same way as WorkBuddy / Trae (its active account lives in
+  // `.credentials.yaml`, its pool in `.qwenwork-pool.json`).
   if (failoverEligible(baseInput, report) && classifyAccountExhaustion(report)) {
     const routeKey = String(currentInput.route || '').trim().toLowerCase()
-    if (routeKey === 'workbuddy' || routeKey === 'trae') {
-      const liveJob = ACTIVE_JOBS.get(jobId)
-      if (!(liveJob && (liveJob.cancelled || liveJob.status === 'cancelled'))) {
-        const accountReason = classifyAccountExhaustion(report)
+    const pooledRoute = routeKey === 'workbuddy' || routeKey === 'trae' || routeKey === 'qwenwork'
+    if (pooledRoute) {
+      const accountReason = classifyAccountExhaustion(report)
+      // Bounded by the pool size in practice; the cap only guarantees the loop cannot spin.
+      const maxAccountRetries = 8
+      const tried = new Set()
+      for (let round = 0; round < maxAccountRetries; round += 1) {
+        if (!failoverEligible(baseInput, report) || !classifyAccountExhaustion(report)) break
+        const liveJob = ACTIVE_JOBS.get(jobId)
+        if (liveJob && (liveJob.cancelled || liveJob.status === 'cancelled')) break
         let rotated = null
         try {
-          rotated = rotateSameRouteAccount(routeKey, new Set())
+          rotated = routeKey === 'qwenwork'
+            ? await rotateSameRouteQwenworkAccount(tried)
+            : rotateSameRouteAccount(routeKey, tried)
         } catch {}
-        if (rotated) {
-          const retryInput = { ...currentInput }
-          delete retryInput.sessionId
-          if (liveJob) {
-            liveJob.fallbackUsed = true
-            liveJob.lastEvent = `同通道账号轮换(${accountReason}) → ${rotated.accountName || rotated.accountId}`
-          }
-          didFallback = true
-          currentInput = retryInput
-          report = await runWorker(currentInput, {
-            jobId,
-            reuseJob: true,
-            keepActiveOnRetry: true,
-            kind: options.kind || 'single',
-          })
-          const nextReason = recordAttempt(report, currentInput)
-          failReason = failoverEligible(baseInput, report)
-            ? (nextReason || classifyAccountExhaustion(report))
-            : null
-        } else {
+        if (!rotated) {
           // Nothing else to rotate to on this channel: let the cross-channel path handle it.
-          failReason = accountReason || failReason
+          failReason = classifyAccountExhaustion(report) || accountReason || failReason
+          break
         }
+        const retryInput = { ...currentInput }
+        delete retryInput.sessionId
+        if (liveJob) {
+          liveJob.fallbackUsed = true
+          liveJob.lastEvent = `同通道账号轮换(${accountReason}) → ${rotated.accountName || rotated.accountId}`
+        }
+        didFallback = true
+        currentInput = retryInput
+        report = await runWorker(currentInput, {
+          jobId,
+          reuseJob: true,
+          keepActiveOnRetry: true,
+          kind: options.kind || 'single',
+        })
+        const nextReason = recordAttempt(report, currentInput)
+        failReason = failoverEligible(baseInput, report)
+          ? (nextReason || classifyAccountExhaustion(report))
+          : null
       }
     }
   }
@@ -4751,6 +5172,15 @@ async function runWorker(input, opts = {}) {
     try {
       const rotation = ensureHealthyPoolRotation(route)
       if (rotation && rotation.rotated) QUOTA_CACHE = { at: 0, data: null }
+    } catch {}
+  }
+  // QwenWork keeps its active account in `.credentials.yaml` and its rotation in the pool file, so
+  // the same "never dispatch on a spent / expired account" check has to go through the async pool
+  // rotation (it has to rewrite the credential record).
+  if (!dryRun && route === 'qwenwork') {
+    try {
+      const rotation = await ensureHealthyQwenworkRotation()
+      if (rotation && rotation.switched) QUOTA_CACHE = { at: 0, data: null }
     } catch {}
   }
   const clampedTimeout = Math.min(7200000, Math.max(10000, Number(timeoutMs) || 600000))
@@ -5421,10 +5851,11 @@ const TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['list', 'add_apikey', 'qwenwork_pat', 'launch_login', 'oauth_start', 'oauth_poll', 'sync_desktop', 'open_browser', 'checkin_status', 'checkin_run'], description: 'list: account status for all channels; add_apikey: store official API key; qwenwork_pat: PAT login; launch_login: login instructions/status for one route; oauth_start: start a browser sign-in (WorkBuddy browser OAuth, or the QwenWork native device flow when route=qwenwork); oauth_poll: poll it; sync_desktop: import the local Trae client login; open_browser: open a login page; checkin_status: today`s WorkBuddy/Trae/Doubao check-in progress; checkin_run: claim today`s daily rewards now.' },
+        action: { type: 'string', enum: ['list', 'add_apikey', 'qwenwork_pat', 'qwenwork_switch', 'launch_login', 'oauth_start', 'oauth_poll', 'sync_desktop', 'open_browser', 'checkin_status', 'checkin_run'], description: 'list: account status for all channels (QwenWork lists every pooled account); add_apikey: store official API key; qwenwork_pat: PAT login; qwenwork_switch: make one pooled QwenWork account (siteId + accountId) the active one; launch_login: login instructions/status for one route; oauth_start: start a browser sign-in (WorkBuddy browser OAuth, or the QwenWork native device flow when route=qwenwork); oauth_poll: poll it; sync_desktop: import the local Trae client login; open_browser: open a login page; checkin_status: today`s WorkBuddy/Trae/Doubao check-in progress; checkin_run: claim today`s daily rewards now.' },
         apiKey: { type: 'string', description: 'DeepSeek API key (action=add_apikey). Never echoed back in full.' },
         siteId: { type: 'string', enum: ['cn', 'intl'], description: 'QwenWork site for action=qwenwork_pat / open_browser / oauth_start with route=qwenwork (default cn).' },
         pat: { type: 'string', description: 'QwenWork Personal Access Token (action=qwenwork_pat). Never echoed back in full.' },
+        accountId: { type: 'string', description: 'action=qwenwork_switch: which pooled QwenWork account of `siteId` to activate (the id deepseek_accounts list reports).' },
         route: { type: 'string', enum: ['qwenwork', 'doubao', 'workbuddy', 'trae'], description: 'Target route for action=launch_login / oauth_start (workbuddy or qwenwork) / oauth_poll (workbuddy or qwenwork) / sync_desktop (trae) / open_browser.' },
         region: { type: 'string', enum: ['cn', 'global', 'intl'], description: 'Sign-in region for action=oauth_start / oauth_poll: WorkBuddy cn / global, or the QwenWork site (cn / intl; global means intl). Default cn.' },
         loginId: { type: 'string', description: 'action=oauth_poll: the loginId returned by action=oauth_start.' },
@@ -5489,6 +5920,7 @@ const TOOLS = [
             'customProviderList', 'customProviderScan', 'customProviderSave', 'customProviderDelete',
             'getOrchestration', 'saveOrchestration',
             'accountsList', 'accountsAddApiKey', 'accountsQwenworkPat', 'accountsLaunchLogin', 'accountsSaveCredential',
+            'qwenworkSwitchAccount',
             'accountsOAuthStart', 'accountsOAuthPoll', 'accountsSyncDesktop', 'accountsOpenBrowser',
             'checkinStatus', 'checkinRun',
           ],
@@ -5555,6 +5987,10 @@ const TOOLS = [
         dryRun: { type: 'boolean', description: 'Used by syncRoutes: report what would change without writing (default false).' },
         siteId: { type: 'string', enum: ['cn', 'intl'], description: 'Used by accountsQwenworkPat (which QwenWork site to log in), accountsOAuthStart with route=qwenwork (which site the device flow authorises), and accountsOpenBrowser (which site login page to open: cn -> www.qwenwork.cn, intl -> www.qwenwork.ai). Default cn.' },
         pat: { type: 'string', description: 'accountsQwenworkPat: QwenWork Personal Access Token. Written by the connector CLI into <DSH_HOME>/.credentials.yaml; never echoed back.' },
+        accountId: {
+          type: 'string',
+          description: 'qwenworkSwitchAccount: which pooled QwenWork account of `siteId` to make active (the accountId deepseek_accounts / accountsList reports). The credential record, the pool rotation and the quota cache are all updated.',
+        },
         credential: {
           type: 'string',
           description: 'Optional JSON or token string for accountsSaveCredential.',
@@ -5857,6 +6293,21 @@ async function callTool(name, args) {
         return { content: [{ type: 'text', text: String(err && err.message || err) }], isError: true }
       }
     }
+    // Manual QwenWork account switch: the pool keeps every signed-in account, one of them is the
+    // active slot in `.credentials.yaml`. Switching rewrites that record (kind grant), moves the
+    // pool rotation and clears the quota cache, so the next dispatch uses the chosen account.
+    if (action === 'qwenworkSwitchAccount') {
+      try {
+        const res = await switchQwenworkAccount({ siteId: args.siteId, accountId: args.accountId })
+        return {
+          content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
+          structuredContent: res,
+          isError: !res.ok,
+        }
+      } catch (err) {
+        return { content: [{ type: 'text', text: String(err && err.message || err) }], isError: true }
+      }
+    }
     if (action === 'accountsLaunchLogin') {
       try {
         const res = { action, ...(await launchLogin({ route: args.route })) }
@@ -6144,6 +6595,15 @@ async function callTool(name, args) {
       }
       if (action === 'qwenwork_pat') {
         const res = { action, ...(await qwenworkLogin({ siteId: args.siteId, pat: args.pat })) }
+        return {
+          content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
+          structuredContent: res,
+          isError: !res.ok,
+        }
+      }
+      // Manual QwenWork account switch (same helper the app-only action uses).
+      if (action === 'qwenwork_switch') {
+        const res = await switchQwenworkAccount({ siteId: args.siteId, accountId: args.accountId })
         return {
           content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
           structuredContent: res,

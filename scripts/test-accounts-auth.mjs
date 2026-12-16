@@ -9,6 +9,9 @@
 //   7. QwenWork native PKCE device flow: the exact authorisation URL per site, the
 //      nonce/challenge check on the poll, and the credential record written to
 //      .credentials.yaml.
+//   8. QwenWork multi-account pool: the `{ kind: 'grant', payload }` record (schemaVersion 3, no
+//      updatedAt), the second login archiving the first account instead of replacing it,
+//      selectBest / rotate, and the manual qwenworkSwitchAccount / qwenwork_switch actions.
 import { spawn } from 'node:child_process'
 import { createCipheriv, createHash, randomBytes } from 'node:crypto'
 import fs from 'node:fs'
@@ -24,15 +27,23 @@ import {
   getCheckinStatus,
   normalizeQwenworkSiteId,
   openExternalUrl,
+  qwenworkAccountIdOf,
+  qwenworkAccountKey,
   qwenworkDevicePoll,
   qwenworkDeviceStart,
+  qwenworkPoolAccountRow,
+  readQwenworkPool,
   readLocalTraeDesktopLogins,
   readWorkbuddyVaultAccounts,
   rotatePoolAccount,
+  rotateQwenworkPoolAccount,
   runTraeCheckin,
   runWorkbuddyCheckin,
+  selectBestQwenworkAccount,
   selectBestPoolAccount,
   traeSyncDesktop,
+  upsertQwenworkPoolAccount,
+  writeQwenworkPool,
   workbuddyOAuthPoll,
   workbuddyOAuthStart,
   workbuddyVaultAccountId,
@@ -1465,6 +1476,26 @@ async function testPoolRotationAndCheckin() {
   }
 }
 
+// Build the REAL saveQwenworkCredentialPayload (extracted from server.mjs) bound to one fixture
+// DSH home, so the pool integration is executed rather than pattern-matched.
+function qwenworkSaveProbe(serverSource, home, yamlMod) {
+  const saveSource = extractFunction(serverSource, 'function saveQwenworkCredentialPayload(')
+  const credFile = path.join(home, '.credentials.yaml')
+  return vm.runInNewContext(`(${saveSource})`, {
+    fs,
+    path,
+    process,
+    normalizeQwenworkSiteId,
+    loadYaml: () => yamlMod,
+    ensureEffectiveDshHome: () => home,
+    readCredentialFile: () => {
+      if (!fs.existsSync(credFile)) return null
+      try { return yamlMod.parse(fs.readFileSync(credFile, 'utf8')) } catch { return null }
+    },
+    upsertQwenworkPoolAccount,
+  })
+}
+
 // ---------- 7. QwenWork native PKCE device flow ----------
 
 async function testQwenworkDeviceFlow() {
@@ -1611,7 +1642,8 @@ async function testQwenworkDeviceFlow() {
   assert(done.accountName === '千问办公用户', 'the completed poll names the account (got ' + done.accountName + ')')
   assert(!JSON.stringify(done).includes(token), 'the poll result never carries the raw token')
   assert(savedSite === 'cn', 'onCredential receives the site id')
-  assert(savedPayload.schemaVersion === 1, 'the payload carries schemaVersion 1')
+  assert(savedPayload.schemaVersion === 3, 'the payload carries schemaVersion 3 (got ' + savedPayload.schemaVersion + ')')
+  assert(savedPayload.siteId === 'cn', 'the payload records the site it was authorised for')
   assert(savedPayload.token === token, 'the payload carries the token so the caller can persist it')
   assert(savedPayload.refreshToken === 'qwen-refresh-1', 'the payload carries refreshToken')
   assert(savedPayload.loginMethod === 'device-flow', "loginMethod is 'device-flow'")
@@ -1675,7 +1707,6 @@ async function testQwenworkDeviceFlow() {
 
   // -- e) server.mjs writes the credential record into .credentials.yaml --
   const serverSource = fs.readFileSync(serverPath, 'utf8')
-  const saveSource = extractFunction(serverSource, 'function saveQwenworkCredentialPayload(')
   const yamlMod = await import('yaml')
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'acm-qwenwork-save-'))
   try {
@@ -1686,18 +1717,7 @@ async function testQwenworkDeviceFlow() {
       refs: { DEEPSEEK_API_KEY: 'sk-keep-me' },
       records: { 'deepseek-account-platform/default': { kind: 'oauth', payload: { token: 'other-token' } } },
     }), 'utf8')
-    const save = vm.runInNewContext(`(${saveSource})`, {
-      fs,
-      path,
-      process,
-      normalizeQwenworkSiteId,
-      loadYaml: () => yamlMod,
-      ensureEffectiveDshHome: () => home,
-      readCredentialFile: () => {
-        if (!fs.existsSync(credFile)) return null
-        try { return yamlMod.parse(fs.readFileSync(credFile, 'utf8')) } catch { return null }
-      },
-    })
+    const save = qwenworkSaveProbe(serverSource, home, yamlMod)
 
     const savedCn = save('cn', savedPayload)
     assert(savedCn.ok === true, 'saveQwenworkCredentialPayload reports ok')
@@ -1707,11 +1727,15 @@ async function testQwenworkDeviceFlow() {
 
     const document = yamlMod.parse(fs.readFileSync(credFile, 'utf8'))
     const record = document.records['llm-qwenwork/cn']
-    assert(record && record.kind === 'oauth', "the record is kind 'oauth'")
+    assert(record && record.kind === 'grant', "the record is kind 'grant' (got " + (record && record.kind) + ')')
+    assert(Object.keys(record).sort().join(',') === 'kind,payload',
+      'the record carries EXACTLY kind + payload — the credential store rejects `unknown field "updatedAt"` (got ' + Object.keys(record).join(',') + ')')
+    assert(record.updatedAt === undefined, 'no updatedAt is written into the credential record')
     assert(record.payload && record.payload.token === token, 'the payload (with the token) is stored')
     assert(record.payload.loginMethod === 'device-flow', 'the stored payload keeps loginMethod device-flow')
     assert(record.payload.refreshToken === 'qwen-refresh-1', 'the stored payload keeps the refresh token')
-    assert(typeof record.updatedAt === 'string' && !Number.isNaN(Date.parse(record.updatedAt)), 'updatedAt is an ISO timestamp')
+    assert(record.payload.schemaVersion === 3, 'the stored payload is schemaVersion 3 (got ' + record.payload.schemaVersion + ')')
+    assert(record.payload.siteId === 'cn', 'the stored payload names its site')
     assert(document.refs.DEEPSEEK_API_KEY === 'sk-keep-me', 'an unrelated refs entry survives the rewrite')
     assert(document.records['deepseek-account-platform/default'].payload.token === 'other-token',
       'an unrelated credential record survives the rewrite')
@@ -1814,6 +1838,288 @@ async function testQwenworkDeviceFlow() {
   }
 }
 
+// ---------- 8. QwenWork multi-account pool ----------
+
+// One `.credentials.yaml` QwenWork payload (schema 3, as the device flow / CLI write it).
+function qwenworkPoolPayload(accountId, token, extra = {}) {
+  return {
+    schemaVersion: 3,
+    siteId: 'cn',
+    token,
+    expiresAt: new Date(Date.now() + 3600e3).toISOString(),
+    loginMethod: 'device-flow',
+    user: { id: accountId, name: accountId.toUpperCase(), username: accountId },
+    ...extra,
+  }
+}
+
+async function testQwenworkPool() {
+  step('8. QwenWork pool: grant record shape, login #2 archives #1, select/rotate, manual switch')
+
+  const serverSource = fs.readFileSync(serverPath, 'utf8')
+  const yamlMod = await import('yaml')
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'acm-qwenwork-pool-'))
+  try {
+    // -- a) the credential record is `{ kind: 'grant', payload }` with schemaVersion 3 --
+    const homeA = path.join(root, 'home-a')
+    fs.mkdirSync(homeA, { recursive: true })
+    const credFileA = path.join(homeA, '.credentials.yaml')
+    const poolFileA = path.join(homeA, '.qwenwork-pool.json')
+    const saveA = qwenworkSaveProbe(serverSource, homeA, yamlMod)
+
+    const legacyPayload = qwenworkPoolPayload('acct-legacy', 'legacy-token')
+    delete legacyPayload.schemaVersion // a payload written by an older build: must be upgraded
+    const firstSave = saveA('cn', legacyPayload)
+    assert(firstSave.ok === true && firstSave.schemaVersion === 3, 'a pre-schema-3 payload is upgraded on save')
+    assert(firstSave.pool.registered.accountId === 'acct-legacy', 'the first account is registered in the pool')
+    assert(fs.existsSync(poolFileA), 'the pool file is created next to .credentials.yaml')
+
+    const firstDoc = yamlMod.parse(fs.readFileSync(credFileA, 'utf8'))
+    const firstRecord = firstDoc.records['llm-qwenwork/cn']
+    assert(firstRecord.kind === 'grant', "the record kind is 'grant' (got " + firstRecord.kind + ')')
+    assert(Object.keys(firstRecord).sort().join(',') === 'kind,payload',
+      'the record has exactly kind + payload (got ' + Object.keys(firstRecord).join(',') + ')')
+    assert(firstRecord.payload.schemaVersion === 3, 'the stored payload is schemaVersion 3')
+    ok('saveQwenworkCredentialPayload writes `{ kind: "grant", payload }` (no updatedAt, schemaVersion 3)')
+
+    // -- b) signing into a SECOND account archives the first instead of replacing it --
+    const secondSave = saveA('cn', qwenworkPoolPayload('acct-two', 'token-two'))
+    assert(secondSave.pool.archived && secondSave.pool.archived.accountId === 'acct-legacy',
+      'the outgoing account is archived before the overwrite: ' + JSON.stringify(secondSave.pool.archived))
+    assert(secondSave.pool.registered.accountId === 'acct-two' && secondSave.pool.registered.created === true,
+      'the new account is registered as a new pool member')
+
+    const poolAfterTwo = readQwenworkPool({ dshHome: homeA })
+    const idsAfterTwo = poolAfterTwo.accounts.map((row) => row.accountId).sort()
+    assert(idsAfterTwo.join(',') === 'acct-legacy,acct-two',
+      'both accounts are in the pool — the first login is NOT lost (got ' + idsAfterTwo.join(',') + ')')
+    assert(poolAfterTwo.rotation.cn === 'cn:acct-two', 'rotation.cn names the account just signed in (got ' + poolAfterTwo.rotation.cn + ')')
+    const legacyRow = poolAfterTwo.accounts.find((row) => row.accountId === 'acct-legacy')
+    assert(legacyRow.payload.token === 'legacy-token', 'the archived account keeps its own token')
+    assert(legacyRow.remaining === null && legacyRow.siteId === 'cn', 'the archived row keeps its site and an unknown quota')
+    const credAfterTwo = yamlMod.parse(fs.readFileSync(credFileA, 'utf8'))
+    assert(credAfterTwo.records['llm-qwenwork/cn'].payload.token === 'token-two',
+      'the credentials slot holds the NEW account')
+    ok('a second QwenWork login archives the first account into .qwenwork-pool.json instead of losing it')
+
+    // -- c) re-login of the SAME account updates it, it never duplicates --
+    saveA('cn', qwenworkPoolPayload('acct-two', 'token-two-refreshed'))
+    const poolAfterThree = readQwenworkPool({ dshHome: homeA })
+    assert(poolAfterThree.accounts.length === 2,
+      're-logging into the same account keeps the pool at 2 members (got ' + poolAfterThree.accounts.length + ')')
+    assert(poolAfterThree.accounts.find((row) => row.accountId === 'acct-two').payload.token === 'token-two-refreshed',
+      'the same account is updated in place')
+    // The intl site is a separate slot: signing in there must not touch the cn accounts.
+    saveA('global', { ...qwenworkPoolPayload('acct-intl', 'token-intl'), siteId: 'intl' })
+    const poolAfterIntl = readQwenworkPool({ dshHome: homeA })
+    assert(poolAfterIntl.rotation.intl === 'intl:acct-intl', 'the intl slot rotates independently')
+    assert(poolAfterIntl.rotation.cn === 'cn:acct-two', 'the cn rotation is untouched by an intl login')
+    assert(poolAfterIntl.accounts.filter((row) => row.siteId === 'cn').length === 2, 'the cn accounts survive the intl login')
+    ok('same-account re-login updates in place, and each site keeps its own rotation')
+
+    // -- d) selectBestQwenworkAccount: remaining > 0 first, expired / excluded never chosen --
+    const selectPool = {
+      rotation: { cn: 'cn:spent' },
+      accounts: [
+        { siteId: 'cn', accountId: 'spent', payload: qwenworkPoolPayload('spent', 't-spent'), remaining: 0 },
+        { siteId: 'cn', accountId: 'rich', payload: qwenworkPoolPayload('rich', 't-rich'), remaining: 40 },
+        { siteId: 'cn', accountId: 'poor', payload: qwenworkPoolPayload('poor', 't-poor'), remaining: 5 },
+        { siteId: 'cn', accountId: 'unknown', payload: qwenworkPoolPayload('unknown', 't-unknown'), remaining: null },
+        {
+          siteId: 'cn',
+          accountId: 'expired',
+          payload: qwenworkPoolPayload('expired', 't-expired'),
+          remaining: 999,
+          expiresAt: new Date(Date.now() - 60000).toISOString(),
+        },
+        { siteId: 'intl', accountId: 'other-site', payload: { ...qwenworkPoolPayload('other-site', 't-intl'), siteId: 'intl' }, remaining: 900 },
+      ],
+    }
+    const best = selectBestQwenworkAccount({ pool: selectPool, siteId: 'cn' })
+    assert(best.ok === true && best.accountId === 'rich', 'the richest unexpired account wins (got ' + best.accountId + ')')
+    assert(best.accountKey === 'cn:rich' && best.payload.token === 't-rich', 'the winner key/payload come back for activation')
+    assert(best.candidateCount === 5 && best.usableCount === 4, 'the expired account is filtered out (candidates 5 / usable 4)')
+    assert(selectBestQwenworkAccount({ pool: selectPool, siteId: 'cn', excludeAccountIds: ['rich'] }).accountId === 'poor',
+      'excluding the winner falls through to the next account with credit')
+    assert(selectBestQwenworkAccount({ pool: selectPool, siteId: 'cn', excludeAccountIds: ['cn:rich', 'poor'] }).accountId === 'unknown',
+      'exclusion accepts the `<site>:<id>` key form and an unknown quota is still usable')
+    assert(selectBestQwenworkAccount({ pool: selectPool, siteId: 'cn', excludeAccountIds: ['rich', 'poor', 'unknown'] }).ok === false,
+      'only the spent account left -> nothing usable')
+    assert(selectBestQwenworkAccount({ pool: selectPool, siteId: 'intl' }).accountId === 'other-site', 'sites are never mixed')
+    assert(selectBestQwenworkAccount({ pool: { accounts: [] }, siteId: 'cn' }).ok === false, 'an empty pool selects nothing')
+    const expiredOnly = selectBestQwenworkAccount({
+      pool: { accounts: [{ siteId: 'cn', accountId: 'x', payload: qwenworkPoolPayload('x', 't-x'), expiresAt: new Date(Date.now() - 1000).toISOString() }] },
+      siteId: 'cn',
+    })
+    assert(expiredOnly.ok === false && /过期|可用/.test(String(expiredOnly.error)), 'an expired account is refused: ' + expiredOnly.error)
+    ok('selectBestQwenworkAccount prefers remaining > 0, skips expired / excluded / other-site accounts')
+
+    // -- e) rotateQwenworkPoolAccount: activate + persist rotation, refuse when the pool is spent --
+    const homeB = path.join(root, 'home-b')
+    fs.mkdirSync(homeB, { recursive: true })
+    // The ACTIVE account is the spent one: exactly the state a 402 leaves behind.
+    writeQwenworkPool({
+      dshHome: homeB,
+      pool: {
+        rotation: { cn: 'cn:spent-1' },
+        accounts: [
+          { ...qwenworkPoolAccountRow({ siteId: 'cn', payload: qwenworkPoolPayload('spent-1', 'tok-1') }), remaining: 0 },
+          { ...qwenworkPoolAccountRow({ siteId: 'cn', payload: qwenworkPoolPayload('healthy-2', 'tok-2') }), remaining: 30 },
+        ],
+      },
+    })
+    assert(readQwenworkPool({ dshHome: homeB }).rotation.cn === 'cn:spent-1', 'the spent account is the active one')
+
+    const activated = []
+    const rotatedToHealthy = await rotateQwenworkPoolAccount({
+      dshHome: homeB,
+      siteId: 'cn',
+      excludeAccountIds: ['healthy-2'],
+      onActivate: async (siteId, payload) => { activated.push({ siteId, token: payload.token }) },
+    })
+    assert(rotatedToHealthy.ok === false && rotatedToHealthy.switched === false,
+      'the spent account is not a rotation target: ' + JSON.stringify(rotatedToHealthy))
+    assert(activated.length === 0, 'nothing is activated when there is no usable account')
+    assert(readQwenworkPool({ dshHome: homeB }).rotation.cn === 'cn:spent-1', 'a refused rotation leaves the rotation untouched')
+
+    const rotated = await rotateQwenworkPoolAccount({
+      dshHome: homeB,
+      siteId: 'cn',
+      excludeAccountIds: [],
+      onActivate: async (siteId, payload) => { activated.push({ siteId, token: payload.token }) },
+    })
+    assert(rotated.ok === true && rotated.switched === true, 'the rotation reports the switch: ' + JSON.stringify(rotated))
+    assert(rotated.accountId === 'healthy-2' && rotated.siteId === 'cn', 'it switched to the healthy account')
+    assert(rotated.previousAccountId === 'spent-1', 'the account it rotated AWAY from is reported: ' + rotated.previousAccountId)
+    assert(activated.length === 1 && activated[0].siteId === 'cn' && activated[0].token === 'tok-2',
+      'onActivate receives (siteId, payload) so the caller can write .credentials.yaml')
+    assert(readQwenworkPool({ dshHome: homeB }).rotation.cn === 'cn:healthy-2', 'the rotation is persisted to the pool file')
+    // The rotation now names the healthy account; the only one left is the spent one.
+    const exhausted = await rotateQwenworkPoolAccount({ dshHome: homeB, siteId: 'cn', excludeAccountIds: [] })
+    assert(exhausted.switched === false && /no-other-usable-account|no-accounts/.test(String(exhausted.reason)),
+      'an exhausted pool refuses to rotate: ' + JSON.stringify({ reason: exhausted.reason, error: exhausted.error }))
+    ok('rotateQwenworkPoolAccount activates the best account, persists rotation, and refuses an exhausted pool')
+
+    // -- f) manual switch over stdio: neon_dsh_state qwenworkSwitchAccount / deepseek_accounts qwenwork_switch --
+    const serverRoot = path.join(root, 'server')
+    const routesDir = path.join(serverRoot, 'routes')
+    const dataDir = path.join(serverRoot, 'data')
+    const serverHome = path.join(serverRoot, 'dsh-home')
+    const userHome = path.join(serverRoot, 'user-home')
+    for (const dir of [routesDir, dataDir, serverHome, userHome]) fs.mkdirSync(dir, { recursive: true })
+    for (const file of ['channels.json', 'apikey.yml', 'account.yml']) {
+      fs.copyFileSync(path.join(pluginRoot, 'routes', file), path.join(routesDir, file))
+    }
+    const serverCred = path.join(serverHome, '.credentials.yaml')
+    const payloadA = qwenworkPoolPayload('acct-a', 'token-a')
+    const payloadB = qwenworkPoolPayload('acct-b', 'token-b')
+    fs.writeFileSync(serverCred, yamlMod.stringify({
+      records: { 'llm-qwenwork/cn': { kind: 'grant', payload: payloadA } },
+    }), 'utf8')
+    writeQwenworkPool({
+      dshHome: serverHome,
+      pool: {
+        rotation: { cn: 'cn:acct-a' },
+        accounts: [
+          { ...qwenworkPoolAccountRow({ siteId: 'cn', payload: payloadA }), remaining: 0 },
+          { ...qwenworkPoolAccountRow({ siteId: 'cn', payload: payloadB }), remaining: 25 },
+        ],
+      },
+    })
+
+    const session = await runServerSession({
+      fixtures: {
+        root: serverRoot,
+        routesDir,
+        dataDir,
+        dshHome: serverHome,
+        home: userHome,
+        appData: path.join(serverRoot, 'AppData'),
+      },
+      requests: [
+        {
+          id: 1,
+          method: 'initialize',
+          params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'qwenwork-pool-test', version: '1.0' } },
+        },
+        {
+          id: 2,
+          method: 'tools/call',
+          params: {
+            name: 'neon_dsh_state',
+            arguments: { action: 'qwenworkSwitchAccount', siteId: 'cn', accountId: 'acct-b' },
+          },
+        },
+        {
+          id: 3,
+          method: 'tools/call',
+          params: {
+            name: 'deepseek_accounts',
+            arguments: { action: 'qwenwork_switch', siteId: 'cn', accountId: 'acct-missing' },
+          },
+        },
+        {
+          id: 4,
+          method: 'tools/call',
+          params: { name: 'neon_dsh_state', arguments: { action: 'accountsList' } },
+        },
+      ],
+    })
+    try {
+      assert(session.exit && session.exit.code === 0,
+        'server.mjs exited cleanly: ' + JSON.stringify(session.exit) + '\n' + session.stderr.slice(-2000))
+      resultOf(session, 1)
+
+      const switchRes = resultOf(session, 2)
+      assert(switchRes.isError === false, 'qwenworkSwitchAccount did not error: ' + textOf(switchRes))
+      const switched = switchRes.structuredContent || {}
+      assert(switched.ok === true, 'the switch reports ok: ' + JSON.stringify(switched))
+      assert(switched.siteId === 'cn' && switched.accountId === 'acct-b', 'the switch names the target account')
+      assert(switched.accountKey === 'cn:acct-b', 'the account key is <site>:<accountId>')
+      assert(switched.previousAccountId === 'acct-a', 'the account it replaced is reported')
+      assert(switched.plan === null || typeof switched.plan === 'string', 'plan rides along when the pool knows it')
+      assert(switched.remaining === 25, 'the cached remaining rides along (got ' + switched.remaining + ')')
+      assert(switched.credentialFile === serverCred, 'the switch rewrote <dshHome>/.credentials.yaml')
+
+      const credAfterSwitch = yamlMod.parse(fs.readFileSync(serverCred, 'utf8'))
+      const switchedRecord = credAfterSwitch.records['llm-qwenwork/cn']
+      assert(switchedRecord.kind === 'grant', "the rewritten record is kind 'grant' (got " + switchedRecord.kind + ')')
+      assert(Object.keys(switchedRecord).sort().join(',') === 'kind,payload', 'the rewritten record has exactly kind + payload')
+      assert(switchedRecord.payload.token === 'token-b', 'the credentials slot now holds the chosen account')
+      assert(switchedRecord.payload.schemaVersion === 3 && switchedRecord.payload.siteId === 'cn', 'the chosen payload stays schema 3 / cn')
+
+      const poolAfterSwitch = readQwenworkPool({ dshHome: serverHome })
+      assert(poolAfterSwitch.rotation.cn === 'cn:acct-b', 'the pool rotation moved to the chosen account')
+      const idsAfterSwitch = poolAfterSwitch.accounts.map((row) => row.accountId).sort()
+      assert(idsAfterSwitch.join(',') === 'acct-a,acct-b', 'the account it left stays in the pool (got ' + idsAfterSwitch.join(',') + ')')
+      ok('neon_dsh_state qwenworkSwitchAccount rewrites the credential record, moves the rotation and keeps the old account')
+
+      const missingRes = resultOf(session, 3)
+      assert(missingRes.isError === true, 'deepseek_accounts qwenwork_switch reports an unknown account as an error')
+      const missing = missingRes.structuredContent || {}
+      assert(missing.ok === false && /acct-missing/.test(String(missing.error)), 'the error names the missing account: ' + missing.error)
+      assert(Array.isArray(missing.availableAccounts) && missing.availableAccounts.length === 2,
+        'the failure lists the accounts that DO exist so the caller can pick one')
+      ok('deepseek_accounts qwenwork_switch refuses an unknown account and lists the real ones')
+
+      const listRes = resultOf(session, 4)
+      const listed = ((listRes.structuredContent || {}).accounts || {}).qwenwork || {}
+      assert(Array.isArray(listed.accounts) && listed.accounts.length === 2,
+        'accountsList reports both pooled QwenWork accounts: ' + JSON.stringify(listed.accounts))
+      assert(listed.accounts.map((a) => a.accountId).sort().join(',') === 'acct-a,acct-b', 'both account ids are reported')
+      const selected = listed.accounts.find((a) => a.selected) || null
+      assert(selected && selected.accountId === 'acct-b', 'the active account is the one flagged selected')
+      assert(listed.totalRemaining === 25, 'totalRemaining sums the cached pool quotas (got ' + listed.totalRemaining + ')')
+      assert(listed.poolFile === path.join(serverHome, '.qwenwork-pool.json'), 'the pool file path is reported')
+      ok('accountsList merges .credentials.yaml with the pool (accountId / plan / remaining / selected / expiresAt / totalRemaining)')
+    } finally {
+      cleanup(serverRoot)
+    }
+  } finally {
+    cleanup(root)
+  }
+}
+
 // ---------- runner ----------
 
 async function main() {
@@ -1826,6 +2132,7 @@ async function main() {
     ['WorkBuddy vault + live credits', testWorkbuddyVault],
     ['pool rotation + daily check-in', testPoolRotationAndCheckin],
     ['QwenWork device flow', testQwenworkDeviceFlow],
+    ['QwenWork account pool', testQwenworkPool],
   ]
   for (const [name, fn] of cases) {
     try {
