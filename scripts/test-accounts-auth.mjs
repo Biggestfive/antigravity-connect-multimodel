@@ -6,6 +6,9 @@
 //      callback, tamper detection (sha512 integrity) and de-duplication.
 //   3. server.mjs over stdio: neon_dsh_state / deepseek_accounts expose the new actions and
 //      really run them (trae sync import + full WorkBuddy account persistence).
+//   7. QwenWork native PKCE device flow: the exact authorisation URL per site, the
+//      nonce/challenge check on the poll, and the credential record written to
+//      .credentials.yaml.
 import { spawn } from 'node:child_process'
 import { createCipheriv, createHash, randomBytes } from 'node:crypto'
 import fs from 'node:fs'
@@ -19,7 +22,10 @@ import {
   decryptTraeStorageValue,
   fetchWorkbuddyAccountCredits,
   getCheckinStatus,
+  normalizeQwenworkSiteId,
   openExternalUrl,
+  qwenworkDevicePoll,
+  qwenworkDeviceStart,
   readLocalTraeDesktopLogins,
   readWorkbuddyVaultAccounts,
   rotatePoolAccount,
@@ -1459,6 +1465,355 @@ async function testPoolRotationAndCheckin() {
   }
 }
 
+// ---------- 7. QwenWork native PKCE device flow ----------
+
+async function testQwenworkDeviceFlow() {
+  step('7. QwenWork device flow: exact authorisation URL, nonce/challenge poll check, credential callback')
+
+  // -- a) the exact authorisation page each site needs (PKCE S256 + nonce + machine id) --
+  const started = qwenworkDeviceStart({ siteId: 'cn', openBrowser: false, machineId: 'machine-cn-1' })
+  assert(started.ok === true, 'device start ok: ' + JSON.stringify(started))
+  assert(started.route === 'qwenwork', "the result is route 'qwenwork'")
+  assert(started.siteId === 'cn', 'siteId echoed back')
+  assert(/^qwo_[0-9a-f]{32}$/.test(started.loginId), 'loginId is qwo_ + 32 hex chars (got ' + started.loginId + ')')
+  assert(started.browserOpened === false, 'openBrowser:false launches no browser')
+  assert(started.expiresIn === 300, 'the session expires in 300s')
+
+  const uri = new URL(started.verificationUri)
+  assert(`${uri.origin}${uri.pathname}` === 'https://gateway.qwenwork.cn/device/selectAccounts',
+    'cn authorises at https://gateway.qwenwork.cn/device/selectAccounts (got ' + started.verificationUri + ')')
+  assert(
+    started.verificationUri.startsWith('https://gateway.qwenwork.cn/device/selectAccounts?challenge='),
+    'the cn URL starts with the exact upstream prefix',
+  )
+  const qs = uri.searchParams
+  assert([...qs.keys()].join(',') === 'challenge,challenge_method,nonce,machine_id,client_id,redirect_uri',
+    'the query parameter order is the upstream buildAuthUrl order (got ' + [...qs.keys()].join(',') + ')')
+  assert(/^[A-Za-z0-9_-]{43}$/.test(qs.get('challenge')), 'challenge is a base64url sha256 (43 chars)')
+  assert(qs.get('challenge_method') === 'S256', 'challenge_method=S256')
+  assert(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(qs.get('nonce')),
+    'nonce is a uuid (got ' + qs.get('nonce') + ')')
+  assert(qs.get('machine_id') === 'machine-cn-1', 'machine_id is the one that was passed in')
+  assert(qs.get('client_id') === 'e883ade2-e6e3-4d6d-adf7-f92ceff5fdcb', 'cn client_id matches the upstream constant')
+  assert(qs.get('redirect_uri') === 'qwenwork-cn://', 'cn redirect_uri is qwenwork-cn://')
+  assert(started.verificationUri.includes('redirect_uri=qwenwork-cn%3A%2F%2F'), 'the redirect scheme is percent-encoded like the upstream')
+  ok('qwenworkDeviceStart builds the exact cn /device/selectAccounts URL (S256 challenge, uuid nonce, machine_id)')
+
+  const intl = qwenworkDeviceStart({ siteId: 'global', openBrowser: false, machineId: 'machine-intl-1' })
+  assert(intl.ok === true && intl.siteId === 'intl', "siteId 'global' normalises to 'intl'")
+  const intlUri = new URL(intl.verificationUri)
+  assert(intlUri.origin === 'https://gateway.qwenwork.ai' && intlUri.pathname === '/device/selectAccounts',
+    'intl authorises at https://gateway.qwenwork.ai/device/selectAccounts (got ' + intl.verificationUri + ')')
+  assert(intlUri.searchParams.get('client_id') === 'cc65e5fc-05bd-4f5d-a4e8-0df19aa3d75a', 'intl client_id matches the upstream constant')
+  assert(intlUri.searchParams.get('redirect_uri') === 'qwenwork://', 'intl redirect_uri is qwenwork://')
+  assert(intlUri.searchParams.get('machine_id') === 'machine-intl-1', 'intl session keeps its own machine id')
+  assert(intl.loginId !== started.loginId, 'each start issues a distinct login session')
+  ok('siteId=intl/global uses the .ai gateway, its own client_id and the qwenwork:// redirect')
+
+  assert(normalizeQwenworkSiteId('') === 'cn' && normalizeQwenworkSiteId('CN') === 'cn', 'an omitted siteId defaults to cn')
+  assert(normalizeQwenworkSiteId('mars') === '', 'an unknown site name normalises to an empty id')
+  const badSite = qwenworkDeviceStart({ siteId: 'mars', openBrowser: false })
+  assert(badSite.ok === false && /siteId/.test(badSite.error), 'an unknown siteId is refused before anything is issued: ' + badSite.error)
+
+  // -- b) the browser really receives that URL (launcher stubbed, nothing is spawned) --
+  const launches = []
+  const opened = qwenworkDeviceStart({
+    siteId: 'cn',
+    machineId: 'machine-browser',
+    spawnImpl: (cmd, args) => { launches.push({ cmd, args }); return { unref() {}, on() {} } },
+    platform: 'win32',
+  })
+  assert(opened.browserOpened === true && launches.length === 1, 'openBrowser defaults to true and launches once')
+  assert(
+    launches[0].args[launches[0].args.length - 1] === `Start-Process -FilePath '${opened.verificationUri}'`,
+    'the authorisation URL reaches the launcher as a PowerShell literal (its `&` survives)',
+  )
+  ok('the authorisation page is handed to the browser launcher verbatim')
+
+  // -- c) poll: 404 keeps waiting, a mismatched nonce is refused, a matching token completes --
+  const token = makeJwt({
+    user_id: 'u-1',
+    username: 'qwen-user',
+    email: 'q@example.com',
+    biz_org_id: 'org-9',
+    team_id: 'team-3',
+    exp: Math.floor(Date.now() / 1000) + 3600,
+  })
+  const pollCalls = []
+  let phase = 'pending'
+  const fetchImpl = async (url, init = {}) => {
+    pollCalls.push({ url, init })
+    assert(init.method === 'GET', 'the device token poll is a GET')
+    const parsed = new URL(url)
+    assert(parsed.pathname === '/api/v1/deviceToken/poll', 'poll path is /api/v1/deviceToken/poll (got ' + parsed.pathname + ')')
+    assert([...parsed.searchParams.keys()].join(',') === 'nonce,verifier,challenge_method',
+      'the poll query order is nonce, verifier, challenge_method (got ' + [...parsed.searchParams.keys()].join(',') + ')')
+    assert(parsed.searchParams.get('challenge_method') === 'S256', 'the poll announces S256')
+    const verifier = parsed.searchParams.get('verifier')
+    assert(/^[A-Za-z0-9_-]{64}$/.test(String(verifier || '')), 'verifier is 48 random bytes base64url (64 chars)')
+    if (phase === 'pending') return jsonResponse({}, 404)
+    if (phase === 'http500') return { ok: false, status: 500, text: async () => 'gateway exploded' }
+    const nonce = parsed.searchParams.get('nonce')
+    return jsonResponse({
+      token,
+      refresh_token: 'qwen-refresh-1',
+      expires_in: 3600,
+      refresh_token_expires_in: 86400,
+      nonce: phase === 'mismatch' ? 'other-nonce' : nonce,
+      // The upstream echoes the challenge it stored for THIS verifier: deriving it the same
+      // way here proves the module's PKCE pairing, not just a copied query parameter.
+      code_challenge: createHash('sha256').update(verifier).digest('base64url'),
+      code_challenge_method: 'S256',
+      user_id: 'u-1',
+      user_name: '千问办公用户',
+    })
+  }
+
+  const pending = await qwenworkDevicePoll({ loginId: started.loginId, fetchImpl })
+  assert(pending.ok === true && pending.done === false, 'a 404 from the gateway means "still waiting": ' + JSON.stringify(pending))
+  assert(pollCalls.length === 1, 'one request per poll')
+  assert(pollCalls[0].url.startsWith('https://gateway.qwenwork.cn/api/v1/deviceToken/poll?'), 'the cn session polls the cn gateway')
+  const firstPoll = new URL(pollCalls[0].url)
+  assert(firstPoll.searchParams.get('nonce') === qs.get('nonce'), 'the poll reuses the authorisation nonce')
+  assert(
+    createHash('sha256').update(firstPoll.searchParams.get('verifier')).digest('base64url') === qs.get('challenge'),
+    'the poll verifier hashes to the challenge the browser authorised (PKCE pairing)',
+  )
+  ok('a 404 poll stays pending and the verifier provably belongs to the authorisation challenge')
+
+  // A response minted for another authorisation must never be stored.
+  const mismatchSession = qwenworkDeviceStart({ siteId: 'cn', openBrowser: false, machineId: 'machine-mismatch' })
+  phase = 'mismatch'
+  let mismatchCallback = 0
+  const mismatch = await qwenworkDevicePoll({
+    loginId: mismatchSession.loginId,
+    fetchImpl,
+    onCredential: () => { mismatchCallback += 1 },
+  })
+  assert(mismatch.ok === false && mismatch.done === true, 'a nonce/challenge mismatch is terminal')
+  assert(/不匹配/.test(String(mismatch.error)), 'the refusal explains the mismatch: ' + mismatch.error)
+  assert(mismatchCallback === 0, 'nothing is persisted for a mismatched response')
+  const afterMismatch = await qwenworkDevicePoll({ loginId: mismatchSession.loginId, fetchImpl })
+  assert(afterMismatch.ok === false && /会话/.test(String(afterMismatch.error)), 'a mismatched session is dropped')
+  ok('a device token minted for another nonce/challenge is refused and the session dropped')
+
+  phase = 'ok'
+  const successSession = qwenworkDeviceStart({ siteId: 'cn', openBrowser: false, machineId: 'machine-ok-1' })
+  let savedSite = null
+  let savedPayload = null
+  const done = await qwenworkDevicePoll({
+    loginId: successSession.loginId,
+    fetchImpl,
+    onCredential: async (siteId, payload) => { savedSite = siteId; savedPayload = payload },
+  })
+  assert(done.ok === true && done.done === true, 'a matching token completes the login: ' + JSON.stringify(done))
+  assert(done.siteId === 'cn', 'the completed poll names its site')
+  assert(done.accountName === '千问办公用户', 'the completed poll names the account (got ' + done.accountName + ')')
+  assert(!JSON.stringify(done).includes(token), 'the poll result never carries the raw token')
+  assert(savedSite === 'cn', 'onCredential receives the site id')
+  assert(savedPayload.schemaVersion === 1, 'the payload carries schemaVersion 1')
+  assert(savedPayload.token === token, 'the payload carries the token so the caller can persist it')
+  assert(savedPayload.refreshToken === 'qwen-refresh-1', 'the payload carries refreshToken')
+  assert(savedPayload.loginMethod === 'device-flow', "loginMethod is 'device-flow'")
+  assert(savedPayload.loginDeviceId === 'machine-ok-1', 'loginDeviceId is the machine id the session started with')
+  assert(
+    typeof savedPayload.expiresAt === 'string' && Date.parse(savedPayload.expiresAt) > Date.now(),
+    'expiresAt comes from expires_in as a FUTURE ISO timestamp (got ' + savedPayload.expiresAt + ')',
+  )
+  assert(
+    typeof savedPayload.refreshTokenExpiresAt === 'string'
+      && Date.parse(savedPayload.refreshTokenExpiresAt) > Date.parse(savedPayload.expiresAt),
+    'refreshTokenExpiresAt comes from refresh_token_expires_in',
+  )
+  assert(savedPayload.user.id === 'u-1' && savedPayload.user.username === 'qwen-user', 'user id/username parsed')
+  assert(savedPayload.user.name === '千问办公用户', 'user name from the poll body')
+  assert(savedPayload.user.email === 'q@example.com', 'email recovered from the JWT claims')
+  assert(savedPayload.user.organizationId === 'org-9', 'organizationId from biz_org_id')
+  assert(savedPayload.user.teamId === 'team-3', 'teamId from the JWT claims')
+  assert(savedPayload.user.dataPolicyAgreed === true, 'dataPolicyAgreed recorded')
+  const afterDone = await qwenworkDevicePoll({ loginId: successSession.loginId, fetchImpl })
+  assert(afterDone.ok === false && /会话/.test(String(afterDone.error)), 'a completed session is dropped, so a re-poll is terminal')
+  ok('a matching 200 completes the login, hands the full device-flow credential to onCredential, and never returns the token')
+
+  // -- d) terminal failures are reported, never thrown --
+  const failSession = qwenworkDeviceStart({ siteId: 'cn', openBrowser: false, machineId: 'machine-500' })
+  phase = 'http500'
+  const httpFailed = await qwenworkDevicePoll({ loginId: failSession.loginId, fetchImpl })
+  assert(httpFailed.ok === false && httpFailed.done === true, 'a non-200/404 answer is terminal')
+  assert(/http 500/.test(String(httpFailed.error)) && /gateway exploded/.test(String(httpFailed.error)),
+    'the failure sentence carries the status and the body preview: ' + httpFailed.error)
+
+  phase = 'ok'
+  const throwSession = qwenworkDeviceStart({ siteId: 'cn', openBrowser: false, machineId: 'machine-throw' })
+  const persistFailed = await qwenworkDevicePoll({
+    loginId: throwSession.loginId,
+    fetchImpl,
+    onCredential: () => { throw new Error('yaml 写入失败') },
+  })
+  assert(persistFailed.ok === false && persistFailed.done === true, 'a persistence failure is a terminal answer')
+  assert(/yaml 写入失败/.test(String(persistFailed.error)), 'the persistence error reaches the caller: ' + persistFailed.error)
+
+  const unknown = await qwenworkDevicePoll({ loginId: 'qwo_missing' })
+  assert(unknown.ok === false && unknown.done === true && /会话/.test(String(unknown.error)), 'an unknown loginId is terminal')
+  const noId = await qwenworkDevicePoll({})
+  assert(noId.ok === false && /loginId/.test(String(noId.error)), 'loginId is required')
+  const networkDown = await qwenworkDevicePoll({
+    loginId: qwenworkDeviceStart({ siteId: 'cn', openBrowser: false, machineId: 'machine-net' }).loginId,
+    fetchImpl: async () => { throw new Error('ECONNRESET') },
+  })
+  assert(networkDown.ok === true && networkDown.done === false, 'a transient network failure stays pending')
+  ok('http failures / persistence failures / unknown sessions are reported, a network blip only stays pending')
+
+  // The intl session must poll its own gateway.
+  phase = 'pending'
+  const intlPoll = await qwenworkDevicePoll({ loginId: intl.loginId, fetchImpl })
+  assert(intlPoll.ok === true && intlPoll.done === false && intlPoll.siteId === 'intl', 'the intl session polls and stays pending')
+  const lastPoll = new URL(pollCalls[pollCalls.length - 1].url)
+  assert(lastPoll.origin === 'https://gateway.qwenwork.ai', 'the intl session polls the .ai gateway (got ' + lastPoll.origin + ')')
+  assert(lastPoll.searchParams.get('nonce') === intlUri.searchParams.get('nonce'), 'the intl poll reuses its own nonce')
+  ok('each session polls the gateway it was started for')
+
+  // -- e) server.mjs writes the credential record into .credentials.yaml --
+  const serverSource = fs.readFileSync(serverPath, 'utf8')
+  const saveSource = extractFunction(serverSource, 'function saveQwenworkCredentialPayload(')
+  const yamlMod = await import('yaml')
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'acm-qwenwork-save-'))
+  try {
+    const home = path.join(root, 'dsh-home')
+    fs.mkdirSync(home, { recursive: true })
+    const credFile = path.join(home, '.credentials.yaml')
+    fs.writeFileSync(credFile, yamlMod.stringify({
+      refs: { DEEPSEEK_API_KEY: 'sk-keep-me' },
+      records: { 'deepseek-account-platform/default': { kind: 'oauth', payload: { token: 'other-token' } } },
+    }), 'utf8')
+    const save = vm.runInNewContext(`(${saveSource})`, {
+      fs,
+      path,
+      process,
+      normalizeQwenworkSiteId,
+      loadYaml: () => yamlMod,
+      ensureEffectiveDshHome: () => home,
+      readCredentialFile: () => {
+        if (!fs.existsSync(credFile)) return null
+        try { return yamlMod.parse(fs.readFileSync(credFile, 'utf8')) } catch { return null }
+      },
+    })
+
+    const savedCn = save('cn', savedPayload)
+    assert(savedCn.ok === true, 'saveQwenworkCredentialPayload reports ok')
+    assert(savedCn.recordKey === 'llm-qwenwork/cn', 'the record key is llm-qwenwork/cn (got ' + savedCn.recordKey + ')')
+    assert(savedCn.credentialFile === credFile, 'the write landed in <dshHome>/.credentials.yaml')
+    assert(savedCn.backupFile && fs.existsSync(savedCn.backupFile), 'the previous file is backed up before the rewrite')
+
+    const document = yamlMod.parse(fs.readFileSync(credFile, 'utf8'))
+    const record = document.records['llm-qwenwork/cn']
+    assert(record && record.kind === 'oauth', "the record is kind 'oauth'")
+    assert(record.payload && record.payload.token === token, 'the payload (with the token) is stored')
+    assert(record.payload.loginMethod === 'device-flow', 'the stored payload keeps loginMethod device-flow')
+    assert(record.payload.refreshToken === 'qwen-refresh-1', 'the stored payload keeps the refresh token')
+    assert(typeof record.updatedAt === 'string' && !Number.isNaN(Date.parse(record.updatedAt)), 'updatedAt is an ISO timestamp')
+    assert(document.refs.DEEPSEEK_API_KEY === 'sk-keep-me', 'an unrelated refs entry survives the rewrite')
+    assert(document.records['deepseek-account-platform/default'].payload.token === 'other-token',
+      'an unrelated credential record survives the rewrite')
+
+    const savedIntl = save('global', { ...savedPayload, token: 'intl-token-abc' })
+    assert(savedIntl.recordKey === 'llm-qwenwork/intl', "'global' persists under llm-qwenwork/intl")
+    const merged = yamlMod.parse(fs.readFileSync(credFile, 'utf8'))
+    assert(merged.records['llm-qwenwork/cn'].payload.token === token, 'the cn record is still there after the intl write')
+    assert(merged.records['llm-qwenwork/intl'].payload.token === 'intl-token-abc', 'the intl record was added')
+    assert(Object.keys(merged.records).length === 3, 'no record was dropped or duplicated')
+    assert(!fs.readdirSync(home).some((name) => name.includes('.tmp')), 'no temp file is left behind')
+
+    let badSite = null
+    try { save('mars', savedPayload) } catch (err) { badSite = err }
+    assert(badSite && /siteId/.test(badSite.message), 'an unknown site is refused')
+    let noToken = null
+    try { save('cn', { schemaVersion: 1 }) } catch (err) { noToken = err }
+    assert(noToken && /token/.test(noToken.message), 'a payload without a token is refused')
+    ok('saveQwenworkCredentialPayload writes / merges llm-qwenwork/<site> records atomically with a backup')
+
+    // -- f) the tool actions route route=qwenwork into the device flow (no network, no browser) --
+    const serverRoot = path.join(root, 'server')
+    const routesDir = path.join(serverRoot, 'routes')
+    const dataDir = path.join(serverRoot, 'data')
+    const serverHome = path.join(serverRoot, 'dsh-home')
+    const userHome = path.join(serverRoot, 'user-home')
+    for (const dir of [routesDir, dataDir, serverHome, userHome]) fs.mkdirSync(dir, { recursive: true })
+    for (const file of ['channels.json', 'apikey.yml', 'account.yml']) {
+      fs.copyFileSync(path.join(pluginRoot, 'routes', file), path.join(routesDir, file))
+    }
+    const session = await runServerSession({
+      fixtures: {
+        root: serverRoot,
+        routesDir,
+        dataDir,
+        dshHome: serverHome,
+        home: userHome,
+        appData: path.join(serverRoot, 'AppData'),
+      },
+      requests: [
+        {
+          id: 1,
+          method: 'initialize',
+          params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'qwenwork-flow-test', version: '1.0' } },
+        },
+        {
+          id: 2,
+          method: 'tools/call',
+          params: {
+            name: 'neon_dsh_state',
+            arguments: { action: 'accountsOAuthStart', route: 'qwenwork', siteId: 'intl', openBrowser: false },
+          },
+        },
+        {
+          id: 3,
+          method: 'tools/call',
+          params: { name: 'neon_dsh_state', arguments: { action: 'accountsOAuthPoll', loginId: 'qwo_missing' } },
+        },
+        {
+          id: 4,
+          method: 'tools/call',
+          params: {
+            name: 'deepseek_accounts',
+            arguments: { action: 'oauth_start', route: 'qwenwork', region: 'cn', openBrowser: false },
+          },
+        },
+      ],
+    })
+    try {
+      assert(session.exit && session.exit.code === 0, 'server.mjs exited cleanly: ' + JSON.stringify(session.exit) + '\n' + session.stderr.slice(-2000))
+      resultOf(session, 1)
+
+      const startRes = resultOf(session, 2)
+      assert(startRes.isError === false, 'accountsOAuthStart route=qwenwork did not error: ' + textOf(startRes))
+      const startStructured = startRes.structuredContent || {}
+      assert(startStructured.route === 'qwenwork' && startStructured.siteId === 'intl', 'the start reports the qwenwork route and site')
+      assert(/^qwo_/.test(String(startStructured.loginId)), 'the start hands back a qwo_ loginId')
+      assert(String(startStructured.verificationUri).startsWith('https://gateway.qwenwork.ai/device/selectAccounts?'),
+        'siteId=intl produced the .ai authorisation URL: ' + startStructured.verificationUri)
+      assert(startStructured.browserOpened === false, 'openBrowser:false opened nothing')
+      assert(startStructured.next && startStructured.next.action === 'accountsOAuthPoll', 'the result points at accountsOAuthPoll')
+
+      const pollRes = resultOf(session, 3)
+      assert(pollRes.structuredContent.action === 'accountsOAuthPoll', 'the poll is dispatched')
+      assert(pollRes.structuredContent.route === 'qwenwork', 'a qwo_ loginId is routed to the qwenwork flow even without a route')
+      assert(pollRes.structuredContent.ok === false && pollRes.structuredContent.done === true, 'an unknown qwo_ session is terminal')
+      assert(/会话/.test(textOf(pollRes)), 'the error explains the session is unknown')
+
+      const aliasRes = resultOf(session, 4)
+      assert(aliasRes.isError === false, 'deepseek_accounts oauth_start route=qwenwork did not error: ' + textOf(aliasRes))
+      assert(aliasRes.structuredContent.siteId === 'cn', 'region=cn maps to the cn site')
+      assert(String(aliasRes.structuredContent.verificationUri).startsWith('https://gateway.qwenwork.cn/device/selectAccounts?'),
+        'the alias produced the cn authorisation URL')
+      ok('both tool dispatchers route route=qwenwork into the device flow (start -> URL, poll -> terminal answer)')
+    } finally {
+      cleanup(serverRoot)
+    }
+  } finally {
+    cleanup(root)
+  }
+}
+
 // ---------- runner ----------
 
 async function main() {
@@ -1470,6 +1825,7 @@ async function main() {
     ['panel / server contract', testPanelAndServerContract],
     ['WorkBuddy vault + live credits', testWorkbuddyVault],
     ['pool rotation + daily check-in', testPoolRotationAndCheckin],
+    ['QwenWork device flow', testQwenworkDeviceFlow],
   ]
   for (const [name, fn] of cases) {
     try {

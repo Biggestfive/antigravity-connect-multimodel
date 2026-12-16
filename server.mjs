@@ -39,9 +39,12 @@ import {
   checkinDayBeijing,
   fetchWorkbuddyAccountCredits,
   getCheckinStatus,
+  normalizeQwenworkSiteId,
   normalizeTraeAccount,
   normalizeWorkbuddyRegion,
   openExternalUrl,
+  qwenworkDevicePoll,
+  qwenworkDeviceStart,
   readWorkbuddyVaultAccounts,
   rotatePoolAccount,
   runDoubaoCheckin,
@@ -2353,15 +2356,75 @@ function requireConnectorRoute(route, allowed, fallback) {
   return key
 }
 
-// WorkBuddy browser OAuth step 1: obtain a sign-in URL (and optionally open it). The
-// session lives in-process for 10 minutes; a poll completes it.
-async function accountsOAuthStart({ route, region, openBrowser } = {}) {
-  const key = requireConnectorRoute(route, 'workbuddy', 'workbuddy')
+// Persist one QwenWork device-flow credential into <DSH_HOME>/.credentials.yaml.
+//
+// The record key (`llm-qwenwork/<site>`) and the `{ kind, payload, updatedAt }` shape are the
+// ones this server (quotaQwenwork / launchLogin / the qwenwork route) and the DSH credential
+// store already read, so a login completed here is indistinguishable from one the connector
+// CLI performed. Atomic write (tmp + rename) with a timestamped backup of the previous file,
+// and every unrelated record / refs entry is preserved.
+function saveQwenworkCredentialPayload(siteId, payload) {
+  const site = normalizeQwenworkSiteId(siteId)
+  if (site === '') throw new Error(`siteId 必须是 'cn' 或 'intl'（收到 '${siteId}'）`)
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    throw new Error('saveQwenworkCredentialPayload: payload 必须是对象')
+  }
+  const token = typeof payload.token === 'string' ? payload.token.trim() : ''
+  if (!token) throw new Error('saveQwenworkCredentialPayload: payload 缺少 token')
+  const yaml = loadYaml()
+  if (!yaml || typeof yaml.stringify !== 'function') {
+    throw new Error('无法加载 yaml 模块，不能写入 .credentials.yaml')
+  }
+
+  const file = path.join(ensureEffectiveDshHome(), '.credentials.yaml')
+  const existing = readCredentialFile()
+  const document = existing && typeof existing === 'object' && !Array.isArray(existing) ? existing : {}
+  const records = document.records && typeof document.records === 'object' && !Array.isArray(document.records)
+    ? document.records
+    : {}
+  const recordKey = `llm-qwenwork/${site}`
+  const updatedAt = new Date().toISOString()
+  records[recordKey] = { kind: 'oauth', payload, updatedAt }
+  document.records = records
+
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 })
+  let backupFile = null
+  if (fs.existsSync(file)) {
+    const stamp = updatedAt.replace(/[:.]/g, '-')
+    backupFile = `${file}.bak-${stamp}`
+    try { fs.copyFileSync(file, backupFile) } catch { backupFile = null }
+  }
+  const tmp = `${file}.tmp-${process.pid}-${Date.now()}`
+  fs.writeFileSync(tmp, yaml.stringify(document), { encoding: 'utf8', mode: 0o600 })
+  try { fs.chmodSync(tmp, 0o600) } catch {}
+  fs.renameSync(tmp, file)
+  return { ok: true, siteId: site, credentialFile: file, recordKey, backupFile, updatedAt }
+}
+
+// Connector browser sign-in step 1: obtain a sign-in URL (and optionally open it), keeping a
+// session in-process that a poll completes.
+//   - workbuddy: browser OAuth (the upstream hands back a `state`), 10 min window;
+//   - qwenwork: native PKCE device flow (no upstream call here), 5 min window.
+async function accountsOAuthStart({ route, region, siteId, openBrowser } = {}) {
+  const key = String(route || 'workbuddy').trim().toLowerCase()
+  if (key === 'qwenwork') {
+    const res = qwenworkDeviceStart({
+      siteId: siteId || region || 'cn',
+      openBrowser: openBrowser !== false,
+    })
+    const out = { action: 'accountsOAuthStart', route: key, ...res }
+    if (res.ok) {
+      out.next = { tool: 'neon_dsh_state', action: 'accountsOAuthPoll', loginId: res.loginId }
+      out.hint = '在浏览器里完成千问办公一键登录后，用 accountsOAuthPoll 轮询结果；登录成功会立刻写入 .credentials.yaml 的 llm-qwenwork/<site> 记录。'
+    }
+    return out
+  }
+  const workbuddyKey = requireConnectorRoute(route, 'workbuddy', 'workbuddy')
   const res = await workbuddyOAuthStart({
     region: region || 'cn',
     openBrowser: openBrowser !== false,
   })
-  const out = { action: 'accountsOAuthStart', route: key, ...res }
+  const out = { action: 'accountsOAuthStart', route: workbuddyKey, ...res }
   if (res.ok) {
     out.next = { tool: 'neon_dsh_state', action: 'accountsOAuthPoll', loginId: res.loginId }
     out.hint = '在浏览器里完成登录后，用 accountsOAuthPoll 轮询结果；登录成功会立刻写入 WorkBuddy 凭据文件。'
@@ -2369,13 +2432,39 @@ async function accountsOAuthStart({ route, region, openBrowser } = {}) {
   return out
 }
 
-// WorkBuddy browser OAuth step 2: poll once. A completed login is persisted through the
-// same code path as a manual import, so the pool / account files and QUOTA_CACHE agree.
-async function accountsOAuthPoll({ route, loginId, region } = {}) {
-  const key = requireConnectorRoute(route, 'workbuddy', 'workbuddy')
+// Connector browser sign-in step 2: poll once.
+//   - workbuddy: a completed login is persisted through the same code path as a manual
+//     import, so the pool / account files and QUOTA_CACHE agree;
+//   - qwenwork: a `qwo_` session (or an explicit route) polls the device token endpoint and
+//     writes the credential record into .credentials.yaml.
+async function accountsOAuthPoll({ route, loginId, region, siteId } = {}) {
   const id = String(loginId || '').trim()
+  const key = String(route || '').trim().toLowerCase()
+  if (key === 'qwenwork' || id.startsWith('qwo_')) {
+    if (!id) {
+      return { action: 'accountsOAuthPoll', route: 'qwenwork', ok: false, done: true, error: 'loginId is required（先调用 accountsOAuthStart 拿到 loginId）' }
+    }
+    let saved = null
+    const res = await qwenworkDevicePoll({
+      loginId: id,
+      onCredential: (credentialSite, payload) => {
+        saved = saveQwenworkCredentialPayload(credentialSite, payload)
+        // The quota panel read .credentials.yaml earlier: drop its 15s cache so the new
+        // account shows up on the very next read.
+        QUOTA_CACHE = { at: 0, data: null }
+      },
+    })
+    const out = { action: 'accountsOAuthPoll', route: 'qwenwork', ...res }
+    if (saved) {
+      out.credentialFile = saved.credentialFile
+      out.recordKey = saved.recordKey
+      if (saved.backupFile) out.backupFile = saved.backupFile
+    }
+    return out
+  }
+  const workbuddyKey = requireConnectorRoute(route, 'workbuddy', 'workbuddy')
   if (!id) {
-    return { action: 'accountsOAuthPoll', route: key, ok: false, done: true, error: 'loginId is required（先调用 accountsOAuthStart 拿到 loginId）' }
+    return { action: 'accountsOAuthPoll', route: workbuddyKey, ok: false, done: true, error: 'loginId is required（先调用 accountsOAuthStart 拿到 loginId）' }
   }
   let saved = null
   const res = await workbuddyOAuthPoll({
@@ -2386,7 +2475,7 @@ async function accountsOAuthPoll({ route, loginId, region } = {}) {
       QUOTA_CACHE = { at: 0, data: null }
     },
   })
-  const out = { action: 'accountsOAuthPoll', route: key, ...res }
+  const out = { action: 'accountsOAuthPoll', route: workbuddyKey, ...res }
   if (saved) {
     out.credentialFile = saved.credentialFile
     out.accountCount = saved.accountCount
@@ -5332,12 +5421,12 @@ const TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['list', 'add_apikey', 'qwenwork_pat', 'launch_login', 'oauth_start', 'oauth_poll', 'sync_desktop', 'open_browser', 'checkin_status', 'checkin_run'], description: 'list: account status for all channels; add_apikey: store official API key; qwenwork_pat: PAT login; launch_login: login instructions/status for one route; oauth_start: start WorkBuddy browser OAuth; oauth_poll: poll it; sync_desktop: import the local Trae client login; open_browser: open a login page; checkin_status: today`s WorkBuddy/Trae/Doubao check-in progress; checkin_run: claim today`s daily rewards now.' },
+        action: { type: 'string', enum: ['list', 'add_apikey', 'qwenwork_pat', 'launch_login', 'oauth_start', 'oauth_poll', 'sync_desktop', 'open_browser', 'checkin_status', 'checkin_run'], description: 'list: account status for all channels; add_apikey: store official API key; qwenwork_pat: PAT login; launch_login: login instructions/status for one route; oauth_start: start a browser sign-in (WorkBuddy browser OAuth, or the QwenWork native device flow when route=qwenwork); oauth_poll: poll it; sync_desktop: import the local Trae client login; open_browser: open a login page; checkin_status: today`s WorkBuddy/Trae/Doubao check-in progress; checkin_run: claim today`s daily rewards now.' },
         apiKey: { type: 'string', description: 'DeepSeek API key (action=add_apikey). Never echoed back in full.' },
-        siteId: { type: 'string', enum: ['cn', 'intl'], description: 'QwenWork site for action=qwenwork_pat / open_browser (default cn).' },
+        siteId: { type: 'string', enum: ['cn', 'intl'], description: 'QwenWork site for action=qwenwork_pat / open_browser / oauth_start with route=qwenwork (default cn).' },
         pat: { type: 'string', description: 'QwenWork Personal Access Token (action=qwenwork_pat). Never echoed back in full.' },
-        route: { type: 'string', enum: ['qwenwork', 'doubao', 'workbuddy', 'trae'], description: 'Target route for action=launch_login / oauth_start / oauth_poll (workbuddy) / sync_desktop (trae) / open_browser.' },
-        region: { type: 'string', enum: ['cn', 'global'], description: 'WorkBuddy sign-in region for action=oauth_start / oauth_poll (default cn).' },
+        route: { type: 'string', enum: ['qwenwork', 'doubao', 'workbuddy', 'trae'], description: 'Target route for action=launch_login / oauth_start (workbuddy or qwenwork) / oauth_poll (workbuddy or qwenwork) / sync_desktop (trae) / open_browser.' },
+        region: { type: 'string', enum: ['cn', 'global', 'intl'], description: 'Sign-in region for action=oauth_start / oauth_poll: WorkBuddy cn / global, or the QwenWork site (cn / intl; global means intl). Default cn.' },
         loginId: { type: 'string', description: 'action=oauth_poll: the loginId returned by action=oauth_start.' },
         openBrowser: { type: 'boolean', description: 'action=oauth_start: open the sign-in page in the default browser (default true).' },
         url: { type: 'string', description: 'action=open_browser: explicit http(s) URL; omit to open the default login page of `route`.' },
@@ -5388,7 +5477,7 @@ const TOOLS = [
   {
     name: 'neon_dsh_state',
     description:
-      'App-only tool to read/write panel preferences and dispatch history. Also acts as the app-visible fallback for model-catalog management (manageModelsList / manageModelsSet) when the host has not enabled the regular deepseek_manage_models tool, and for connector checks/updates and route sync (connectorsCheck / connectorsUpdate / syncRoutes) when the host has not enabled deepseek_connectors / deepseek_sync_routes. Third-party OpenAI/Anthropic/Gemini-compatible endpoints are managed here too: customProviderList / customProviderScan (auto-discover models from /models) / customProviderSave (persist channel + enabled models + context/effort, regenerate routes/<route>.yml) / customProviderDelete. The planner/executor/reviewer orchestration record is read/written here as well (getOrchestration / saveOrchestration) so the app-only panel can manage presets. Account/credential login has an app-only fallback here too: accountsList / accountsAddApiKey / accountsQwenworkPat / accountsLaunchLogin / accountsSaveCredential (manual import of a WorkBuddy pool or Trae auth credential), plus native sign-in that needs no DSH desktop: accountsOAuthStart / accountsOAuthPoll (WorkBuddy browser OAuth: start returns a sign-in URL and opens the browser, poll completes it and persists the account), accountsSyncDesktop (decrypt and import the local Trae client`s login state), accountsOpenBrowser (open a connector login page in the default browser). Daily check-in lives here as well: checkinStatus reads today`s WorkBuddy / Trae / Doubao progress from disk (no network) and checkinRun claims the daily rewards for `routes` (default: every installed channel; `force` re-checks accounts already recorded done). API keys are stored in <DSH_HOME>/.env and only ever returned masked.',
+      'App-only tool to read/write panel preferences and dispatch history. Also acts as the app-visible fallback for model-catalog management (manageModelsList / manageModelsSet) when the host has not enabled the regular deepseek_manage_models tool, and for connector checks/updates and route sync (connectorsCheck / connectorsUpdate / syncRoutes) when the host has not enabled deepseek_connectors / deepseek_sync_routes. Third-party OpenAI/Anthropic/Gemini-compatible endpoints are managed here too: customProviderList / customProviderScan (auto-discover models from /models) / customProviderSave (persist channel + enabled models + context/effort, regenerate routes/<route>.yml) / customProviderDelete. The planner/executor/reviewer orchestration record is read/written here as well (getOrchestration / saveOrchestration) so the app-only panel can manage presets. Account/credential login has an app-only fallback here too: accountsList / accountsAddApiKey / accountsQwenworkPat / accountsLaunchLogin / accountsSaveCredential (manual import of a WorkBuddy pool or Trae auth credential), plus native sign-in that needs no DSH desktop: accountsOAuthStart / accountsOAuthPoll (browser sign-in: WorkBuddy OAuth, or the QwenWork native PKCE device flow when route=qwenwork — start returns a sign-in URL and opens the browser, poll completes it and persists the account/credential), accountsSyncDesktop (decrypt and import the local Trae client`s login state), accountsOpenBrowser (open a connector login page in the default browser). Daily check-in lives here as well: checkinStatus reads today`s WorkBuddy / Trae / Doubao progress from disk (no network) and checkinRun claims the daily rewards for `routes` (default: every installed channel; `force` re-checks accounts already recorded done). API keys are stored in <DSH_HOME>/.env and only ever returned masked.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -5464,7 +5553,7 @@ const TOOLS = [
         },
         discover: { type: 'boolean', description: 'Used by syncRoutes: discover new connector routes while syncing (default true).' },
         dryRun: { type: 'boolean', description: 'Used by syncRoutes: report what would change without writing (default false).' },
-        siteId: { type: 'string', enum: ['cn', 'intl'], description: 'Used by accountsQwenworkPat (which QwenWork site to log in) and accountsOpenBrowser (which site login page to open: cn -> www.qwenwork.cn, intl -> www.qwenwork.ai). Default cn.' },
+        siteId: { type: 'string', enum: ['cn', 'intl'], description: 'Used by accountsQwenworkPat (which QwenWork site to log in), accountsOAuthStart with route=qwenwork (which site the device flow authorises), and accountsOpenBrowser (which site login page to open: cn -> www.qwenwork.cn, intl -> www.qwenwork.ai). Default cn.' },
         pat: { type: 'string', description: 'accountsQwenworkPat: QwenWork Personal Access Token. Written by the connector CLI into <DSH_HOME>/.credentials.yaml; never echoed back.' },
         credential: {
           type: 'string',
@@ -5472,8 +5561,8 @@ const TOOLS = [
         },
         region: {
           type: 'string',
-          enum: ['cn', 'global'],
-          description: 'accountsOAuthStart / accountsOAuthPoll: which WorkBuddy region the browser sign-in is issued for (default cn). A token issued at one region/domain is refused by the other.',
+          enum: ['cn', 'global', 'intl'],
+          description: 'accountsOAuthStart / accountsOAuthPoll: which WorkBuddy region the browser sign-in is issued for (default cn) — or, with route=qwenwork, which QwenWork site (cn / intl; global also means intl). A WorkBuddy token issued at one region/domain is refused by the other.',
         },
         loginId: {
           type: 'string',
@@ -5795,6 +5884,7 @@ async function callTool(name, args) {
         const res = await accountsOAuthStart({
           route: args.route,
           region: args.region,
+          siteId: args.siteId,
           openBrowser: args.openBrowser,
         })
         return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }], structuredContent: res, isError: !res.ok }
@@ -6066,7 +6156,7 @@ async function callTool(name, args) {
       }
       // Native sign-in (no DSH desktop), mirroring the neon_dsh_state app-only actions.
       if (action === 'oauth_start') {
-        const res = await accountsOAuthStart({ route: args.route, region: args.region, openBrowser: args.openBrowser })
+        const res = await accountsOAuthStart({ route: args.route, region: args.region, siteId: args.siteId, openBrowser: args.openBrowser })
         return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }], structuredContent: res, isError: !res.ok }
       }
       if (action === 'oauth_poll') {

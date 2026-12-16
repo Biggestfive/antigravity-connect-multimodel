@@ -9,7 +9,7 @@
 // flows. Zero dependencies: only node builtins plus the global fetch().
 
 import { spawn } from 'node:child_process'
-import { createDecipheriv, createHash, randomUUID } from 'node:crypto'
+import { createDecipheriv, createHash, randomBytes, randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -566,6 +566,353 @@ export function cancelWorkbuddyOAuth(loginId) {
   const id = String(loginId || '').trim()
   if (!id) return { ok: false, error: 'loginId is required' }
   return { ok: OAUTH_SESSIONS.delete(id) }
+}
+
+// ---------- QwenWork native PKCE device flow ----------
+//
+// Protocol ported from dsh-qwenwork-connect (`src/protocol/auth/device-flow.ts`, reachable as
+// `dist/cli/login.mjs`): the browser authorises ONE device at
+// `<gateway>/device/selectAccounts?challenge=…`, and the client polls
+// `<gateway>/api/v1/deviceToken/poll?nonce=…&verifier=…&challenge_method=S256` until the
+// token appears. Porting it (instead of shelling out to the connector CLI) keeps the sign-in
+// available when the CLI is only installed as a library, and lets a completed login feed
+// `<DSH home>/.credentials.yaml` through the same callback the WorkBuddy flow uses.
+//
+// The gateway, OAuth client id and redirect scheme are the upstream constants verbatim: the
+// browser authorises against the client id the token endpoint later validates.
+
+/** The two QwenWork deployments; each has its own gateway, OAuth client and redirect scheme. */
+export const QWENWORK_SITES = Object.freeze({
+  cn: Object.freeze({
+    id: 'cn',
+    label: 'QwenWork',
+    provider: 'qwenwork',
+    gateway: 'https://gateway.qwenwork.cn',
+    clientId: 'e883ade2-e6e3-4d6d-adf7-f92ceff5fdcb',
+    redirectUri: 'qwenwork-cn://',
+  }),
+  intl: Object.freeze({
+    id: 'intl',
+    label: 'QwenWork Global',
+    provider: 'qwenwork-intl',
+    gateway: 'https://gateway.qwenwork.ai',
+    clientId: 'cc65e5fc-05bd-4f5d-a4e8-0df19aa3d75a',
+    redirectUri: 'qwenwork://',
+  }),
+})
+
+/** A device-flow sign-in must be completed within this window (upstream: 5 minutes). */
+export const QWENWORK_DEVICE_SESSION_TTL_MS = 300000
+
+/** In-process device-flow sessions, keyed by `qwo_<uuid>`; never persisted. */
+const QWENWORK_SESSIONS = new Map()
+
+/**
+ * The canonical QwenWork site id, or '' when the value names no known site.
+ *
+ * `global` is accepted for `intl` because the rest of this module (and the panels) call the
+ * international deployment "global", while the upstream connector calls it "intl".
+ *
+ * @param {string} [siteId]
+ * @returns {'cn'|'intl'|''}
+ */
+export function normalizeQwenworkSiteId(siteId) {
+  const value = String(siteId || '').trim().toLowerCase()
+  if (value === '') return 'cn'
+  if (value === 'cn' || value === 'china' || value === 'qwenwork' || value === 'qwenwork-cn') return 'cn'
+  if (value === 'intl' || value === 'global' || value === 'international' || value === 'ai' || value === 'qwenwork-intl') return 'intl'
+  return ''
+}
+
+/** Drop expired device-flow sessions so a long-lived server does not grow the map. */
+function pruneQwenworkSessions() {
+  const now = Date.now()
+  for (const [loginId, session] of QWENWORK_SESSIONS) {
+    if (now > session.expiresAtMs) QWENWORK_SESSIONS.delete(loginId)
+  }
+}
+
+/** PKCE pair for one login: 48 random bytes, challenge = base64url(sha256(verifier)). */
+function qwenworkPkce() {
+  const verifier = randomBytes(48).toString('base64url')
+  return { verifier, challenge: createHash('sha256').update(verifier).digest('base64url') }
+}
+
+/** The exact authorisation page the upstream `buildAuthUrl` builds (same param order). */
+function qwenworkAuthUrl({ site, challenge, nonce, machineId }) {
+  const query = new URLSearchParams({
+    challenge,
+    challenge_method: 'S256',
+    nonce,
+    machine_id: machineId,
+    client_id: site.clientId,
+    redirect_uri: site.redirectUri,
+  })
+  return `${site.gateway}/device/selectAccounts?${query.toString()}`
+}
+
+/** Unsigned JWT payload of a QwenWork token (never trusted, only used for display metadata). */
+function qwenworkJwtClaims(token) {
+  if (typeof token !== 'string' || token === '') return {}
+  const parts = token.split('.')
+  if (parts.length < 2 || !parts[1]) return {}
+  try {
+    const parsed = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'))
+    return isPlainObject(parsed) ? parsed : {}
+  } catch {
+    return {}
+  }
+}
+
+/** One wire timestamp as an ISO string, or null (upstream `normalizeTimestampIso`). */
+function qwenworkIsoTimestamp(value) {
+  if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+    return new Date(value > 1e12 ? Math.round(value) : Math.round(value * 1000)).toISOString()
+  }
+  if (typeof value === 'string' && value.trim() !== '') {
+    const trimmed = value.trim()
+    if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+      const numeric = Number(trimmed)
+      if (Number.isFinite(numeric) && numeric > 0) {
+        return new Date(numeric > 1e12 ? Math.round(numeric) : Math.round(numeric * 1000)).toISOString()
+      }
+    }
+    const parsed = Date.parse(trimmed)
+    if (Number.isFinite(parsed)) return new Date(parsed).toISOString()
+  }
+  return null
+}
+
+/** A positive number of seconds, or null. */
+function qwenworkPositiveSeconds(value) {
+  if (typeof value === 'number' && Number.isFinite(value) && value > 0) return value
+  if (typeof value === 'string' && value.trim() !== '') {
+    const parsed = Number(value.trim())
+    if (Number.isFinite(parsed) && parsed > 0) return parsed
+  }
+  return null
+}
+
+/** An ISO timestamp only when it is still in the future (upstream `futureIsoOrNull`). */
+function qwenworkFutureIso(iso, nowMs) {
+  if (iso === null) return null
+  const parsed = Date.parse(iso)
+  return Number.isFinite(parsed) && parsed > nowMs ? iso : null
+}
+
+/**
+ * Token lifetimes, in the upstream precedence: an explicit `expires_at` first, then the
+ * relative `expires_in`, then the JWT `exp`. Expired values become null.
+ */
+function qwenworkExpiries(body, jwtExp, nowMs) {
+  const pick = (...keys) => {
+    for (const key of keys) {
+      if (body[key] !== undefined && body[key] !== null) return body[key]
+    }
+    return undefined
+  }
+  const expiresIn = qwenworkPositiveSeconds(pick('expires_in', 'expiresIn'))
+  const relativeExpiresAt = expiresIn === null ? null : new Date(nowMs + Math.round(expiresIn * 1000)).toISOString()
+  const refreshIn = qwenworkPositiveSeconds(pick('refresh_token_expires_in', 'refreshTokenExpiresIn'))
+  const relativeRefreshAt = refreshIn === null ? null : new Date(nowMs + Math.round(refreshIn * 1000)).toISOString()
+  return {
+    expiresAt: qwenworkFutureIso(qwenworkIsoTimestamp(pick('expires_at', 'expiresAt')), nowMs)
+      ?? qwenworkFutureIso(relativeExpiresAt, nowMs)
+      ?? qwenworkFutureIso(qwenworkIsoTimestamp(jwtExp), nowMs),
+    refreshTokenExpiresAt: qwenworkFutureIso(qwenworkIsoTimestamp(pick('refresh_token_expires_at', 'refreshTokenExpiresAt')), nowMs)
+      ?? qwenworkFutureIso(relativeRefreshAt, nowMs),
+  }
+}
+
+/** First 200 characters of a response body, for an error sentence (never a token dump). */
+async function readBodyPreview(response, max = 200) {
+  try {
+    const text = await response.text()
+    return String(text || '').replace(/\s+/g, ' ').trim().slice(0, max)
+  } catch {
+    return ''
+  }
+}
+
+/**
+ * Start one QwenWork device-flow sign-in (PKCE).
+ *
+ * Pure local work plus (optionally) opening the browser: nothing is sent to the gateway, so
+ * a caller can hand the URL to the user instead. The session is kept in-process for
+ * {@link QWENWORK_DEVICE_SESSION_TTL_MS}; {@link qwenworkDevicePoll} completes it.
+ *
+ * @param {{ siteId?: string, openBrowser?: boolean, machineId?: string,
+ *   spawnImpl?: Function, platform?: NodeJS.Platform }} [options]
+ * @returns {{ ok: boolean, route: 'qwenwork', siteId?: string, loginId?: string,
+ *   verificationUri?: string, browserOpened?: boolean, browserError?: string,
+ *   expiresIn?: number, error?: string }}
+ */
+export function qwenworkDeviceStart({ siteId = 'cn', openBrowser = true, machineId, spawnImpl, platform } = {}) {
+  const siteKey = normalizeQwenworkSiteId(siteId)
+  if (siteKey === '') {
+    return { ok: false, route: 'qwenwork', error: `siteId 必须是 'cn' 或 'intl'（收到 '${siteId}'）` }
+  }
+  const site = QWENWORK_SITES[siteKey]
+  const { verifier, challenge } = qwenworkPkce()
+  const nonce = randomUUID()
+  const deviceId = String(machineId || '').trim() || randomUUID()
+  const verificationUri = qwenworkAuthUrl({ site, challenge, nonce, machineId: deviceId })
+
+  pruneQwenworkSessions()
+  const loginId = `qwo_${randomUUID().replace(/-/g, '')}`
+  QWENWORK_SESSIONS.set(loginId, {
+    loginId,
+    siteId: siteKey,
+    verifier,
+    challenge,
+    nonce,
+    machineId: deviceId,
+    expiresAtMs: Date.now() + QWENWORK_DEVICE_SESSION_TTL_MS,
+    done: false,
+  })
+
+  let browserOpened = false
+  let browserError
+  if (openBrowser !== false) {
+    try {
+      // `platform` stays undefined unless the caller pinned one, so openExternalUrl keeps
+      // defaulting to process.platform.
+      const opened = openExternalUrl(verificationUri, { spawnImpl, platform })
+      browserOpened = !!opened.ok
+      if (!opened.ok) browserError = opened.error
+    } catch (error) {
+      browserError = messageOf(error)
+    }
+  }
+
+  return {
+    ok: true,
+    route: 'qwenwork',
+    siteId: siteKey,
+    loginId,
+    verificationUri,
+    browserOpened,
+    ...browserError === undefined ? {} : { browserError },
+    expiresIn: QWENWORK_DEVICE_SESSION_TTL_MS / 1000,
+  }
+}
+
+/**
+ * Poll a QwenWork device-flow sign-in ONCE.
+ *
+ * `404` is the upstream's "the browser has not finished yet" answer and stays
+ * `{ ok: true, done: false }`; a completed token is verified against the nonce / PKCE
+ * challenge this session was created with (a response that does not match is refused),
+ * assembled into the `.credentials.yaml` payload, and handed to `onCredential(siteId,
+ * payload)` so the caller can persist it. The raw token is never part of the result.
+ *
+ * @param {{ loginId?: string, fetchImpl?: Function,
+ *   onCredential?: (siteId: string, payload: object) => any }} [options]
+ * @returns {Promise<{ ok: boolean, done: boolean, siteId?: string,
+ *   accountName?: string|null, error?: string }>}
+ */
+export async function qwenworkDevicePoll({ loginId, fetchImpl, onCredential } = {}) {
+  const id = String(loginId || '').trim()
+  if (!id) return { ok: false, done: true, error: 'loginId is required (accountsOAuthStart first)' }
+  const session = QWENWORK_SESSIONS.get(id)
+  if (!session) return { ok: false, done: true, error: '登录会话不存在或已结束，请重新发起登录' }
+  if (session.done) return { ok: false, done: true, error: '登录会话已结束，请重新发起登录' }
+  if (Date.now() > session.expiresAtMs) {
+    QWENWORK_SESSIONS.delete(id)
+    return { ok: false, done: true, error: '登录已超时，请重新发起' }
+  }
+
+  const doFetch = resolveFetch(fetchImpl)
+  if (!doFetch) return { ok: false, done: false, error: 'this Node runtime has no global fetch(); pass fetchImpl' }
+
+  const site = QWENWORK_SITES[session.siteId]
+  const query = new URLSearchParams({
+    nonce: session.nonce,
+    verifier: session.verifier,
+    challenge_method: 'S256',
+  })
+  const url = `${site.gateway}/api/v1/deviceToken/poll?${query.toString()}`
+
+  let response
+  try {
+    response = await doFetch(url, { method: 'GET', headers: { Accept: 'application/json' }, signal: timeoutSignal() })
+  } catch {
+    // A transient network failure is not a terminal state: let the client poll again.
+    return { ok: true, done: false, siteId: session.siteId }
+  }
+
+  if (response.status === 404) {
+    try {
+      if (response.body && typeof response.body.cancel === 'function') await response.body.cancel()
+    } catch {}
+    return { ok: true, done: false, siteId: session.siteId }
+  }
+  if (response.status !== 200) {
+    const preview = await readBodyPreview(response)
+    QWENWORK_SESSIONS.delete(id)
+    return {
+      ok: false,
+      done: true,
+      siteId: session.siteId,
+      error: `deviceToken/poll 失败（http ${response.status}${preview === '' ? '' : `: ${preview}`}）`,
+    }
+  }
+
+  const body = await readJson(response) || {}
+  const token = firstString(body, ['token'])
+  if (token === '') return { ok: true, done: false, siteId: session.siteId }
+
+  // The answer must belong to THIS login: a mismatched nonce / challenge means the token was
+  // minted for another authorisation and must never be stored.
+  if (body.nonce !== session.nonce
+    || body.code_challenge !== session.challenge
+    || body.code_challenge_method !== 'S256') {
+    QWENWORK_SESSIONS.delete(id)
+    return { ok: false, done: true, siteId: session.siteId, error: '设备登录响应与本次授权不匹配，请重新登录' }
+  }
+
+  const claims = qwenworkJwtClaims(token)
+  const nowMs = Date.now()
+  const { expiresAt, refreshTokenExpiresAt } = qwenworkExpiries(body, claims.exp, nowMs)
+  const user = {
+    id: firstString(body, ['user_id']) || firstString(claims, ['user_id', 'sub']) || null,
+    name: firstString(body, ['user_name']) || firstString(claims, ['username']) || null,
+    username: firstString(claims, ['username']) || null,
+    email: firstString(claims, ['email']) || null,
+    organizationId: firstString(claims, ['biz_org_id', 'org_id']) || null,
+    teamId: firstString(claims, ['team_id']) || null,
+    dataPolicyAgreed: true,
+  }
+  const payload = {
+    schemaVersion: 1,
+    token,
+    refreshToken: firstString(body, ['refresh_token', 'refreshToken']),
+    expiresAt,
+    refreshTokenExpiresAt,
+    loginDeviceId: session.machineId,
+    loginMethod: 'device-flow',
+    user,
+  }
+  const accountName = user.name || user.username || user.id || null
+
+  session.done = true
+  if (typeof onCredential === 'function') {
+    try {
+      await onCredential(session.siteId, payload)
+    } catch (error) {
+      QWENWORK_SESSIONS.delete(id)
+      return { ok: false, done: true, siteId: session.siteId, error: messageOf(error) }
+    }
+  }
+  QWENWORK_SESSIONS.delete(id)
+  return { ok: true, done: true, siteId: session.siteId, accountName }
+}
+
+/** Drop a device-flow session (the user closed the panel / cancelled). */
+export function cancelQwenworkDevice(loginId) {
+  const id = String(loginId || '').trim()
+  if (!id) return { ok: false, error: 'loginId is required' }
+  return { ok: QWENWORK_SESSIONS.delete(id) }
 }
 
 // ---------- WorkBuddy credential vault (shared with dsh-connect-workbuddy) ----------

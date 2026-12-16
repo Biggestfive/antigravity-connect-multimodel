@@ -1421,6 +1421,8 @@ html[data-theme="dark"] {
     checkinPrefSaving: false,
     oauthPollTimer: null,
     loginGuideRun: 0,
+    qwenOAuthPollTimer: null,
+    qwenOAuthRun: 0,
     activeJobs: [],
     recentJobs: [],
     connectors: null,
@@ -1597,7 +1599,15 @@ html[data-theme="dark"] {
 
   // ---------- tabs ----------
   function switchTab(tab) {
-    if (tab !== 'manage') clearLoginOAuthPolling();
+    if (tab !== 'manage') {
+      clearLoginOAuthPolling();
+      clearQwenworkOAuthPolling();
+      if ($('qwOAuthStartBtn')) {
+        $('qwOAuthStatus').textContent = '已离开账号页面，授权等待已停止；可返回后重新开始浏览器登录。';
+        $('qwOAuthCancelBtn').hidden = true;
+        $('qwOAuthStartBtn').disabled = false;
+      }
+    }
     state.activeTab = tab;
     Array.prototype.forEach.call(document.querySelectorAll('.tab[data-tab]'), function (btn) {
       btn.setAttribute('aria-selected', btn.getAttribute('data-tab') === tab ? 'true' : 'false');
@@ -2528,6 +2538,7 @@ html[data-theme="dark"] {
 
   function renderAccountSection() {
     clearLoginOAuthPolling();
+    clearQwenworkOAuthPolling();
     var card = $('accountSection');
     var route = state.mgrRoute;
     var info = (state.accounts && state.accounts[route]) || null;
@@ -2584,13 +2595,18 @@ html[data-theme="dark"] {
         }).join('') + '</ul>';
       }
       bd += '<div class="acct-form">' +
+        '<div class="acct-actions">' +
+          '<button class="btn btn--primary btn--sm" type="button" id="qwOAuthStartBtn">🌐 浏览器一键登录（Device Flow）</button>' +
+          '<button class="btn btn--sm" type="button" id="qwOAuthCancelBtn" hidden>取消等待</button>' +
+        '</div>' +
+        '<p class="hint" id="qwOAuthStatus" aria-live="polite">选择 cn / intl 站点，然后点击按钮开始浏览器授权登录。</p>' +
         '<div class="input-row">' +
           '<select class="input input--sm" id="qwSiteSel" style="flex:0 0 76px"><option value="cn">cn</option><option value="intl">intl</option></select>' +
           '<input class="input input--sm input--mono" id="qwPatInput" type="password" placeholder="粘贴千问办公 PAT 令牌…">' +
-          '<button class="btn btn--primary btn--sm" type="button" id="qwPatBtn">PAT 登录</button>' +
+          '<button class="btn btn--primary btn--sm" type="button" id="qwPatLoginBtn">PAT 登录</button>' +
         '</div>' +
         '<div class="acct-actions"><button class="btn btn--sm" type="button" id="launchLoginBtn">浏览器登录指引</button>' +
-          '<button class="btn btn--sm" type="button" id="openQwenworkBtn">🌐 打开千问办公</button></div>' +
+          '<button class="btn btn--sm" type="button" id="qwOpenBrowserBtn">🌐 打开千问官网</button></div>' +
         '<div id="loginGuideBox"></div></div>';
     } else if (route === 'apikey') {
       bd += '<div class="acct-status"><span class="dot ' + (info.configured ? 'dot--ok' : 'dot--warn') + '"></span><span>' +
@@ -2644,7 +2660,120 @@ html[data-theme="dark"] {
         cpDeleteBtn.classList.remove('is-confirming');
       }, 4000);
     });
-    var patBtn = $('qwPatBtn');
+    var qwOAuthStartBtn = $('qwOAuthStartBtn');
+    if (qwOAuthStartBtn) {
+      $('qwOAuthCancelBtn').addEventListener('click', function () {
+        clearQwenworkOAuthPolling();
+        $('qwOAuthStatus').textContent = '已取消等待，可重新开始浏览器登录。';
+        $('qwOAuthCancelBtn').hidden = true;
+        qwOAuthStartBtn.disabled = false;
+      });
+      $('qwOAuthStatus').addEventListener('click', async function (event) {
+        var link = event.target && event.target.closest ? event.target.closest('[data-oauth-url]') : null;
+        var copyBtn = event.target && event.target.closest ? event.target.closest('[data-oauth-copy]') : null;
+        var reopenBtn = event.target && event.target.closest ? event.target.closest('[data-oauth-reopen]') : null;
+        if (copyBtn) {
+          var copied = await copyTextWithFallback(copyBtn.getAttribute('data-oauth-copy'));
+          showToast(copied ? '已复制授权链接' : '复制失败，请手动选择并复制授权链接', copied ? 'ok' : 'warn');
+          return;
+        }
+        if (reopenBtn) {
+          var reopenUrl = reopenBtn.getAttribute('data-oauth-reopen');
+          try { await openExternalLink(reopenUrl); } catch (err) {}
+          try { await callAccountsTool('open_browser', 'accountsOpenBrowser', { url: reopenUrl }); } catch (err) {}
+          return;
+        }
+        if (!link) return;
+        // 保留原生 <a target="_blank"> 导航，同时异步通知宿主，避免拦截 WebView 手势。
+        rpcRequest('ui/open-link', { url: link.getAttribute('data-oauth-url') }, 2000).catch(function () {});
+      });
+      qwOAuthStartBtn.addEventListener('click', async function () {
+        var placeholder = null;
+        try { placeholder = window.open('about:blank', '_blank'); } catch (e) {}
+        if (qwOAuthStartBtn.disabled) return;
+        clearQwenworkOAuthPolling(false);
+        var currentRun = state.qwenOAuthRun;
+        var cancelBtn = $('qwOAuthCancelBtn');
+        var status = $('qwOAuthStatus');
+        qwOAuthStartBtn.disabled = true;
+        status.textContent = '正在请求 OAuth 授权…';
+        try {
+          var sc = await callAccountsTool('oauth_start', 'accountsOAuthStart', {
+            route: 'qwenwork', siteId: $('qwSiteSel').value || 'cn', openBrowser: true
+          });
+          if (currentRun !== state.qwenOAuthRun || !document.body.contains(status)) return;
+          if (!sc || sc.ok === false || sc.error) throw new Error((sc && sc.error) || 'OAuth 启动失败');
+          var loginId = sc.loginId;
+          var verificationUri = sc.verificationUri || sc.verification_uri;
+          if (!loginId || !verificationUri) throw new Error('OAuth 返回缺少 loginId 或 verificationUri');
+          var browserOpened = sc.browserOpened === true;
+          if (placeholder && !placeholder.closed) {
+            placeholder.location.href = verificationUri;
+            browserOpened = true;
+          } else if (!browserOpened) {
+            browserOpened = await openExternalLink(verificationUri);
+            if (!browserOpened) {
+              try {
+                await callAccountsTool('open_browser', 'accountsOpenBrowser', { url: verificationUri });
+              } catch (openErr) {
+                // 保留页面上的授权链接，供用户手动复制。
+              }
+            }
+          }
+          if (currentRun !== state.qwenOAuthRun || !document.body.contains(status)) return;
+          status.innerHTML = qwenworkOAuthWaitingHtml(browserOpened, verificationUri);
+          cancelBtn.hidden = false;
+          var attempts = 0;
+          var polling = false;
+          var poll = async function () {
+            if (currentRun !== state.qwenOAuthRun || polling) return;
+            if (attempts >= 150) {
+              clearQwenworkOAuthPolling();
+              status.innerHTML = '<span style="color:var(--warn)">等待授权超时（已轮询 150 次），请重新开始浏览器登录。</span>';
+              cancelBtn.hidden = true;
+              qwOAuthStartBtn.disabled = false;
+              return;
+            }
+            attempts += 1;
+            polling = true;
+            try {
+              var result = await callAccountsTool('oauth_poll', 'accountsOAuthPoll', { route: 'qwenwork', loginId: loginId });
+              if (currentRun !== state.qwenOAuthRun || !document.body.contains(status)) return;
+              if (result && result.error) throw new Error(result.error);
+              if (result && result.done === true) {
+                clearQwenworkOAuthPolling();
+                var names = accountNamesFromResult(result);
+                status.innerHTML = '<span style="color:var(--ok)">✅ 千问办公登录成功' + (names.length ? '：' + esc(names.join('、')) : '') + '。</span>';
+                showToast('千问办公登录成功' + (names.length ? '：' + names.join('、') : ''), 'ok');
+                cancelBtn.hidden = true;
+                qwOAuthStartBtn.disabled = false;
+                await loadAccounts();
+                refreshQuota(true);
+                return;
+              }
+              status.innerHTML = qwenworkOAuthWaitingHtml(browserOpened, verificationUri, attempts);
+            } catch (err) {
+              if (currentRun !== state.qwenOAuthRun || !document.body.contains(status)) return;
+              clearQwenworkOAuthPolling();
+              status.innerHTML = '<span style="color:var(--err)">千问办公登录失败：' + esc(err.message) + '</span>';
+              cancelBtn.hidden = true;
+              qwOAuthStartBtn.disabled = false;
+            } finally {
+              polling = false;
+            }
+          };
+          state.qwenOAuthPollTimer = setInterval(poll, 2000);
+          poll();
+        } catch (err) {
+          try { if (placeholder && !placeholder.closed) placeholder.close(); } catch (e) {}
+          if (currentRun !== state.qwenOAuthRun || !document.body.contains(status)) return;
+          status.innerHTML = '<span style="color:var(--err)">千问办公登录启动失败：' + esc(err.message) + '</span>';
+          cancelBtn.hidden = true;
+          qwOAuthStartBtn.disabled = false;
+        }
+      });
+    }
+    var patBtn = $('qwPatLoginBtn');
     if (patBtn) patBtn.addEventListener('click', submitQwenworkPat);
     var keyBtn = $('saveApiKeyBtn');
     if (keyBtn) keyBtn.addEventListener('click', submitApiKey);
@@ -2661,7 +2790,7 @@ html[data-theme="dark"] {
     if (saveCredentialBtn) saveCredentialBtn.addEventListener('click', function () { submitConnectorCredential(route); });
     var loginBtn = $('launchLoginBtn');
     if (loginBtn) loginBtn.addEventListener('click', function () { showLoginGuide(route); });
-    var openQwenworkBtn = $('openQwenworkBtn');
+    var openQwenworkBtn = $('qwOpenBrowserBtn');
     if (openQwenworkBtn) openQwenworkBtn.addEventListener('click', function () {
       var siteSel = $('qwSiteSel');
       var siteId = (siteSel && siteSel.value ? siteSel.value : 'cn').toLowerCase();
@@ -2673,7 +2802,7 @@ html[data-theme="dark"] {
     var pat = ($('qwPatInput').value || '').trim();
     var siteId = $('qwSiteSel').value || 'cn';
     if (!pat) { showToast('请输入 PAT 令牌', 'err'); return; }
-    $('qwPatBtn').disabled = true;
+    $('qwPatLoginBtn').disabled = true;
     try {
       var sc = await callAccountsTool({ action: 'qwenwork_pat', siteId: siteId, pat: pat });
       if (sc && sc.ok) {
@@ -2688,7 +2817,7 @@ html[data-theme="dark"] {
     } catch (err) {
       showToast('登录失败：' + err.message, 'err');
     } finally {
-      if ($('qwPatBtn')) $('qwPatBtn').disabled = false;
+      if ($('qwPatLoginBtn')) $('qwPatLoginBtn').disabled = false;
     }
   }
 
@@ -2742,6 +2871,12 @@ html[data-theme="dark"] {
     if (state.oauthPollTimer) clearInterval(state.oauthPollTimer);
     state.oauthPollTimer = null;
     if (invalidate !== false) state.loginGuideRun += 1;
+  }
+
+  function clearQwenworkOAuthPolling(invalidate) {
+    if (state.qwenOAuthPollTimer) clearInterval(state.qwenOAuthPollTimer);
+    state.qwenOAuthPollTimer = null;
+    if (invalidate !== false) state.qwenOAuthRun += 1;
   }
 
   function connectorCredentialFormHtml(route) {
@@ -2842,6 +2977,15 @@ html[data-theme="dark"] {
         '<button class="btn btn--sm" type="button" data-oauth-reopen="' + esc(verificationUri) + '">🌐 重新打开</button>' +
       '</div>' +
       (typeof attempts === 'number' ? '<br><span class="hint">正在等待授权（' + attempts + ' / 180）…</span>' : '');
+  }
+
+  function qwenworkOAuthWaitingHtml(browserOpened, verificationUri, attempts) {
+    return (browserOpened ? '已打开浏览器，' : '') + '请在页面中完成扫码/授权登录…<br>若浏览器未自动弹出，请点击或复制此链接：' + oauthVerificationLink(verificationUri) +
+      '<div class="acct-actions" style="margin-top:8px">' +
+        '<button class="btn btn--sm" type="button" data-oauth-copy="' + esc(verificationUri) + '">📋 复制授权链接</button>' +
+        '<button class="btn btn--sm" type="button" data-oauth-reopen="' + esc(verificationUri) + '">🌐 重新打开</button>' +
+      '</div>' +
+      (typeof attempts === 'number' ? '<br><span class="hint">正在等待授权（' + attempts + ' / 150）…</span>' : '');
   }
 
   function showWorkbuddyLogin(runId) {
@@ -5274,6 +5418,10 @@ html[data-theme="dark"] {
   if (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
     document.documentElement.setAttribute('data-theme', 'dark');
   }
+  window.addEventListener('pagehide', function () {
+    clearLoginOAuthPolling();
+    clearQwenworkOAuthPolling();
+  });
   initScrollMasks();
   connect();
 })();
