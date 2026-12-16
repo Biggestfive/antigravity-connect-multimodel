@@ -13,73 +13,77 @@
   color-scheme: light dark;
 
   /* 2.2.1 宿主透传层 */
-  --host-bg-0:        var(--color-background-primary,   #ffffff);
-  --host-bg-1:        var(--color-background-secondary, #f7f8fa);
-  --host-bg-2:        var(--color-background-tertiary,  #eef0f3);
-  --host-fg-0:        var(--color-text-primary,         #16181d);
-  --host-fg-1:        var(--color-text-secondary,       #5c636e);
-  --host-fg-2:        var(--color-text-tertiary,        #8b929d);
-  --host-line:        var(--color-border-primary,       #e3e6ea);
-  --host-line-strong: var(--color-border-secondary,     #cfd4da);
-  --host-ok:          var(--color-text-success,         #0f7b4f);
-  --host-warn:        var(--color-text-warning,         #8a5a00);
-  --host-err:         var(--color-text-danger,          #b42318);
-  --host-accent:      var(--color-accent,               #3567e8);
-  --host-font:        var(--font-sans, system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif);
+  /* Claude 羊皮纸暖白：不跟随宿主冷色变量，任何宿主里都保持一致的品牌观感 */
+  --host-bg-0:        #ffffff;
+  --host-bg-1:        #FAF9F5;
+  --host-bg-2:        #F3F0E8;
+  --host-fg-0:        #1E1D1B;
+  --host-fg-1:        #6B665E;
+  --host-fg-2:        #9B958C;
+  --host-line:        #E6E2D8;
+  --host-line-strong: #D5CFC2;
+  --host-ok:          #15803D;
+  --host-warn:        #B45309;
+  --host-err:         #B91C1C;
+  --host-accent:      #D97757;
+  --host-accent-hover:#C46545;
+  --host-accent-weak: rgba(217, 119, 87, .12);
+  --host-font:        system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
 
   /* 2.2.2 语义层 */
   --surface-0: var(--host-bg-0);
   --surface-1: var(--host-bg-1);
   --surface-2: var(--host-bg-2);
-  --surface-3: #e5e8ed;
+  --surface-3: #EBE7DC;
   --line:        var(--host-line);
   --line-strong: var(--host-line-strong);
-  --line-subtle: #eceef1;
+  --line-subtle: #EFECE3;
   --fg:        var(--host-fg-0);
   --fg-muted:  var(--host-fg-1);
   --fg-subtle: var(--host-fg-2);
 
   /* 2.2.3 墨色主按钮 */
-  --ink:       #16181d;
+  --ink:       #1E1D1B;
   --ink-fg:    #ffffff;
-  --ink-hover: #2a2e35;
+  --ink-hover: #34322D;
 
   /* 2.2.4 强调色 */
   --accent:      var(--host-accent);
   --accent-fg:   #ffffff;
-  --accent-weak: rgba(53, 103, 232, .12);
-  --accent-line: rgba(53, 103, 232, .35);
+  --accent-weak: var(--host-accent-weak);
+  --accent-line: rgba(217, 119, 87, .35);
 
   /* 2.2.5 语义色 */
   --ok:       var(--host-ok);
-  --ok-dot:   #22a06b;
-  --ok-weak:  rgba(34, 160, 107, .12);
-  --ok-line:  rgba(34, 160, 107, .35);
+  --ok-dot:   #15803D;
+  --ok-weak:  rgba(21, 128, 61, .10);
+  --ok-line:  rgba(21, 128, 61, .30);
 
   --warn:      var(--host-warn);
-  --warn-dot:  #d99a1c;
-  --warn-weak: rgba(217, 154, 28, .14);
-  --warn-line: rgba(217, 154, 28, .40);
+  --warn-dot:  #B45309;
+  --warn-weak: rgba(180, 83, 9, .10);
+  --warn-line: rgba(180, 83, 9, .30);
 
   --err:      var(--host-err);
-  --err-dot:  #e5484d;
-  --err-weak: rgba(229, 72, 77, .12);
-  --err-line: rgba(229, 72, 77, .35);
+  --err-dot:  #B91C1C;
+  --err-weak: rgba(185, 28, 28, .10);
+  --err-line: rgba(185, 28, 28, .30);
 
   /* 2.2.6 叠加层 / 阴影 */
-  --overlay-hover:  rgba(22, 24, 29, .04);
-  --overlay-active: rgba(22, 24, 29, .08);
-  --overlay-scrim:  rgba(22, 24, 29, .32);
-  --shadow-pop:   0 1px 2px rgba(16, 18, 23, .06), 0 10px 28px -8px rgba(16, 18, 23, .18);
-  --shadow-card:  0 1px 2px rgba(16, 18, 23, .05);
-  --shadow-ctrl:  0 1px 2px rgba(16, 18, 23, .10);
-  --card-line:    #d3d8e0;
+  --overlay-hover:  rgba(30, 29, 27, .04);
+  --overlay-active: rgba(30, 29, 27, .08);
+  --overlay-scrim:  rgba(30, 29, 27, .34);
+  --shadow-pop:   0 1px 2px rgba(60, 50, 35, .08), 0 12px 30px -10px rgba(60, 50, 35, .22);
+  --shadow-card:  0 1px 2px rgba(60, 50, 35, .06);
+  --shadow-ctrl:  0 1px 2px rgba(60, 50, 35, .10);
+  --card-line:    #E2DED2;
   --seg-active-bg: var(--surface-0);
-  --seg-active-hi: rgba(255, 255, 255, .60);
-  --shadow-toast: 0 1px 2px rgba(16, 18, 23, .08), 0 6px 18px -6px rgba(16, 18, 23, .22);
+  --seg-active-hi: rgba(255, 255, 255, .70);
+  --shadow-toast: 0 1px 2px rgba(60, 50, 35, .10), 0 8px 20px -8px rgba(60, 50, 35, .26);
 
   /* 2.2.7 字体 */
   --font-sans: var(--host-font);
+  --font-serif: "Tiempos Text", "Iowan Old Style", "Palatino Linotype", Georgia, "Songti SC", "Noto Serif CJK SC", serif;
   --font-mono: ui-monospace, "SF Mono", "JetBrains Mono", "Cascadia Mono", Menlo, Consolas, monospace;
   --text-2xs: 10px;
   --text-xs:  11px;
@@ -95,7 +99,13 @@
   /* 2.2.8 间距 / 圆角 / 尺寸 */
   --sp-1: 2px;  --sp-2: 4px;  --sp-3: 6px;  --sp-4: 8px;
   --sp-5: 10px; --sp-6: 12px; --sp-7: 16px; --sp-8: 20px; --sp-9: 24px;
-  --r-xs: 4px; --r-sm: 6px; --r-md: 8px; --r-lg: 10px; --r-full: 999px;
+  --r-xs: 4px; --r-sm: 7px; --r-md: 9px; --r-lg: 12px; --r-full: 999px;
+
+  /* 2.2.10 通道可视化配色（暖调、彼此可区分） */
+  --ch-workbuddy: #D97757;
+  --ch-qwenwork:  #5E8C6A;
+  --ch-trae:      #6E7FBF;
+  --ch-doubao:    #C98A2B;
 
   --topbar-h: 34px;
   --tabbar-h: 34px;
@@ -121,64 +131,72 @@
 html[data-theme="dark"] {
   color-scheme: dark;
 
-  --host-bg-0:        var(--color-background-primary,   #141517);
-  --host-bg-1:        var(--color-background-secondary, #1b1d20);
-  --host-bg-2:        var(--color-background-tertiary,  #222528);
-  --host-fg-0:        var(--color-text-primary,         #eceef1);
-  --host-fg-1:        var(--color-text-secondary,       #a2a9b3);
-  --host-fg-2:        var(--color-text-tertiary,        #767d88);
-  --host-line:        var(--color-border-primary,       #2c3035);
-  --host-line-strong: var(--color-border-secondary,     #3b4046);
-  --host-ok:          var(--color-text-success,         #4cc38a);
-  --host-warn:        var(--color-text-warning,         #e8b339);
-  --host-err:         var(--color-text-danger,          #f87171);
-  --host-accent:      var(--color-accent,               #5b8cff);
+  /* Claude 暖炭黑 */
+  --host-bg-0:        #22201D;
+  --host-bg-1:        #191815;
+  --host-bg-2:        #2B2924;
+  --host-fg-0:        #F3F0EA;
+  --host-fg-1:        #ADA79C;
+  --host-fg-2:        #7F796E;
+  --host-line:        #38342D;
+  --host-line-strong: #4A453C;
+  --host-ok:          #6FBF8A;
+  --host-warn:        #E0A84E;
+  --host-err:         #F08A80;
+  --host-accent:      #E08365;
+  --host-accent-hover:#E89678;
+  --host-accent-weak: rgba(224, 131, 101, .16);
 
   --surface-0: var(--host-bg-0);
   --surface-1: var(--host-bg-1);
   --surface-2: var(--host-bg-2);
-  --surface-3: #2b2f33;
+  --surface-3: #33302A;
   --line:        var(--host-line);
   --line-strong: var(--host-line-strong);
-  --line-subtle: #232629;
+  --line-subtle: #2A2723;
   --fg:        var(--host-fg-0);
   --fg-muted:  var(--host-fg-1);
   --fg-subtle: var(--host-fg-2);
 
-  --ink:       #eceef1;
-  --ink-fg:    #141517;
+  --ink:       #F3F0EA;
+  --ink-fg:    #191815;
   --ink-hover: #ffffff;
 
   --accent:      var(--host-accent);
-  --accent-fg:   #0d1117;
-  --accent-weak: rgba(91, 140, 255, .16);
-  --accent-line: rgba(91, 140, 255, .40);
+  --accent-fg:   #1E1D1B;
+  --accent-weak: var(--host-accent-weak);
+  --accent-line: rgba(224, 131, 101, .40);
 
   --ok:       var(--host-ok);
-  --ok-dot:   #34d399;
-  --ok-weak:  rgba(52, 211, 153, .14);
-  --ok-line:  rgba(52, 211, 153, .35);
+  --ok-dot:   #6FBF8A;
+  --ok-weak:  rgba(111, 191, 138, .14);
+  --ok-line:  rgba(111, 191, 138, .32);
 
   --warn:      var(--host-warn);
-  --warn-dot:  #f5b83d;
-  --warn-weak: rgba(245, 184, 61, .14);
-  --warn-line: rgba(245, 184, 61, .35);
+  --warn-dot:  #E0A84E;
+  --warn-weak: rgba(224, 168, 78, .14);
+  --warn-line: rgba(224, 168, 78, .32);
 
   --err:      var(--host-err);
-  --err-dot:  #f87171;
-  --err-weak: rgba(248, 113, 113, .14);
-  --err-line: rgba(248, 113, 113, .35);
+  --err-dot:  #F08A80;
+  --err-weak: rgba(240, 138, 128, .14);
+  --err-line: rgba(240, 138, 128, .32);
 
   --overlay-hover:  rgba(255, 255, 255, .05);
   --overlay-active: rgba(255, 255, 255, .09);
-  --overlay-scrim:  rgba(0, 0, 0, .50);
-  --shadow-pop:   0 1px 2px rgba(0, 0, 0, .50), 0 12px 32px -8px rgba(0, 0, 0, .65);
-  --shadow-card:  0 1px 2px rgba(0, 0, 0, .34);
-  --shadow-ctrl:  0 1px 2px rgba(0, 0, 0, .55);
-  --card-line:    #3a4048;
+  --overlay-scrim:  rgba(0, 0, 0, .55);
+  --shadow-pop:   0 1px 2px rgba(0, 0, 0, .55), 0 12px 32px -10px rgba(0, 0, 0, .70);
+  --shadow-card:  0 1px 2px rgba(0, 0, 0, .30);
+  --shadow-ctrl:  0 1px 2px rgba(0, 0, 0, .50);
+  --card-line:    #38342D;
   --seg-active-bg: var(--surface-3);
-  --seg-active-hi: rgba(255, 255, 255, .07);
-  --shadow-toast: 0 1px 2px rgba(0, 0, 0, .50), 0 8px 22px -8px rgba(0, 0, 0, .70);
+  --seg-active-hi: rgba(255, 255, 255, .06);
+  --shadow-toast: 0 1px 2px rgba(0, 0, 0, .55), 0 8px 22px -8px rgba(0, 0, 0, .72);
+
+  --ch-workbuddy: #E08365;
+  --ch-qwenwork:  #7FB08C;
+  --ch-trae:      #8E9ED6;
+  --ch-doubao:    #E0A84E;
 }
 
 /* ============================================================
@@ -219,8 +237,9 @@ body { margin: 0; overflow: hidden; }
 }
 .topbar > .topbar-inner,
 .tabbar > .tabbar-inner { display: flex; align-items: center; gap: var(--sp-4); width: 100%; max-width: var(--page-max); margin: 0 auto; }
-.brand { display: inline-flex; align-items: center; gap: var(--sp-3); font: 600 var(--text-md)/1 var(--font-sans); letter-spacing: -.01em; white-space: nowrap; }
-.brand-mark { width: 14px; height: 14px; color: var(--fg); flex: none; }
+.brand { display: inline-flex; align-items: center; gap: var(--sp-3); font: 600 var(--text-md)/1 var(--font-serif); letter-spacing: -.01em; white-space: nowrap; }
+.brand-mark { width: 16px; height: 16px; color: var(--accent); flex: none; transition: transform var(--dur-3) var(--ease); }
+.brand:hover .brand-mark { transform: rotate(22deg) scale(1.06); }
 .conn { display: inline-flex; align-items: center; gap: var(--sp-2); font-size: var(--text-xs); color: var(--fg-muted); white-space: nowrap; min-width: 0; }
 .conn-text { overflow: hidden; text-overflow: ellipsis; }
 .ico { width: 14px; height: 14px; flex: none; }
@@ -356,15 +375,15 @@ body { margin: 0; overflow: hidden; }
 .dot--err  { background: var(--err-dot); }
 .dot--live { background: var(--ok-dot); animation: dot-pulse 1.6s var(--ease) infinite; }
 @keyframes dot-pulse {
-  0%   { box-shadow: 0 0 0 0 rgba(34, 160, 107, .45); }
-  70%  { box-shadow: 0 0 0 6px rgba(34, 160, 107, 0); }
-  100% { box-shadow: 0 0 0 0 rgba(34, 160, 107, 0); }
+  0%   { box-shadow: 0 0 0 0 rgba(21, 128, 61, .40); }
+  70%  { box-shadow: 0 0 0 6px rgba(21, 128, 61, 0); }
+  100% { box-shadow: 0 0 0 0 rgba(21, 128, 61, 0); }
 }
 html[data-theme="dark"] .dot--live { animation-name: dot-pulse-dark; }
 @keyframes dot-pulse-dark {
-  0%   { box-shadow: 0 0 0 0 rgba(52, 211, 153, .45); }
-  70%  { box-shadow: 0 0 0 6px rgba(52, 211, 153, 0); }
-  100% { box-shadow: 0 0 0 0 rgba(52, 211, 153, 0); }
+  0%   { box-shadow: 0 0 0 0 rgba(111, 191, 138, .40); }
+  70%  { box-shadow: 0 0 0 6px rgba(111, 191, 138, 0); }
+  100% { box-shadow: 0 0 0 0 rgba(111, 191, 138, 0); }
 }
 
 /* 5.4 分段控件 / 胶囊组 */
@@ -627,8 +646,72 @@ html[data-theme="dark"] .dot--live { animation-name: dot-pulse-dark; }
 .pool-accts li { display: flex; align-items: center; gap: var(--sp-3); font-size: var(--text-xs); color: var(--fg-muted); }
 .pool-accts .acct-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pool-accts .num { font-variant-numeric: tabular-nums; color: var(--fg); }
-.pool-accts li.is-selected .acct-name::before { content: "★ "; color: var(--warn-dot); }
+.pool-accts li.is-selected { color: var(--accent); font-weight: 600; }
+.pool-accts li.is-selected .acct-name::before { content: "★ "; color: var(--accent); }
 .pool-accts li.is-err .num { color: var(--err); }
+
+/* 8.1 额度与消耗总览看板（KPI / 通道柱状图 / 占比分布条 / 消耗迷你条） */
+.viz-dashboard {
+  display: flex; flex-direction: column; gap: var(--sp-5); min-width: 0;
+  margin-bottom: var(--gap); padding: var(--card-pad);
+  border: 1px solid var(--card-line); border-radius: var(--r-lg);
+  background: var(--surface-1); box-shadow: var(--shadow-card);
+}
+.viz-hd { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-3) var(--sp-4); min-width: 0; }
+.viz-title { margin: 0; font: 600 var(--text-md)/1.2 var(--font-serif); letter-spacing: -.01em; color: var(--fg); }
+.viz-sub { font-size: var(--text-2xs); color: var(--fg-subtle); white-space: nowrap; }
+
+.viz-kpis { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--gap); min-width: 0; }
+.viz-kpi {
+  display: flex; flex-direction: column; gap: 4px; min-width: 0;
+  padding: var(--sp-5); border: 1px solid var(--line); border-radius: var(--r-md);
+  background: var(--surface-0);
+  transition: border-color var(--dur-2) var(--ease), box-shadow var(--dur-2) var(--ease);
+}
+.viz-kpi:hover { border-color: var(--line-strong); box-shadow: var(--shadow-card); }
+.viz-kpi-k { font: 500 var(--text-2xs)/1.2 var(--font-sans); letter-spacing: .02em; color: var(--fg-subtle); }
+.viz-kpi-v { display: flex; align-items: baseline; gap: 4px; min-width: 0;
+             font: 600 var(--text-xl)/1.1 var(--font-sans); letter-spacing: -.01em;
+             font-variant-numeric: tabular-nums; color: var(--fg); }
+.viz-kpi-u { font: 400 var(--text-2xs)/1 var(--font-sans); color: var(--fg-subtle); }
+.viz-kpi-s { font-size: var(--text-2xs); line-height: 1.35; color: var(--fg-muted); overflow-wrap: anywhere; }
+
+.viz-sec { display: flex; flex-direction: column; gap: var(--sp-4); min-width: 0; }
+.viz-sec-hd { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--sp-2) var(--sp-4); min-width: 0; }
+.viz-sec-title { margin: 0; font: 600 var(--text-2xs)/1 var(--font-sans); letter-spacing: .06em; color: var(--fg-muted); }
+
+.viz-ch-list { display: flex; flex-direction: column; gap: var(--sp-4); min-width: 0; }
+.viz-ch { display: grid; grid-template-columns: 78px minmax(0, 1fr) auto; align-items: center;
+          gap: var(--sp-4); min-width: 0; }
+.viz-ch-name { display: inline-flex; align-items: center; gap: 6px; min-width: 0;
+               font: 500 var(--text-xs)/1.2 var(--font-sans); color: var(--fg-muted);
+               overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.viz-ch-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--ch-color, var(--fg-subtle)); flex: none; }
+.viz-ch-track { display: block; height: 8px; border-radius: var(--r-full); background: var(--surface-3); overflow: hidden; }
+.viz-ch-fill { display: block; height: 100%; width: 0; border-radius: inherit;
+               background: var(--ch-color, var(--accent));
+               transition: width var(--dur-3) var(--ease); }
+.viz-ch-val { font: 600 var(--text-xs)/1 var(--font-mono); font-variant-numeric: tabular-nums;
+              color: var(--fg); white-space: nowrap; }
+.viz-ch-pct { margin-left: 5px; font-weight: 500; color: var(--fg-subtle); }
+
+.viz-share { display: flex; height: 10px; border-radius: var(--r-full); overflow: hidden; background: var(--surface-3); }
+.viz-share > i { display: block; height: 100%; min-width: 2px; background: var(--ch-color, var(--accent));
+                 transition: width var(--dur-3) var(--ease); }
+.viz-legend { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2) var(--sp-5); min-width: 0; }
+.viz-legend-item { display: inline-flex; align-items: center; gap: 5px; min-width: 0;
+                   font-size: var(--text-2xs); color: var(--fg-muted); }
+
+.viz-usage { display: flex; flex-direction: column; gap: var(--sp-4); min-width: 0; }
+.viz-usage[hidden] { display: none; }
+.viz-mini { display: flex; flex-direction: column; align-items: flex-end; gap: 3px; margin-top: 4px; min-width: 56px; }
+.viz-mini-track { display: block; width: 100%; height: 4px; border-radius: var(--r-full);
+                  background: var(--surface-3); overflow: hidden; }
+.viz-mini-fill { display: block; height: 100%; width: 0; border-radius: inherit;
+                 background: var(--ch-color, var(--accent));
+                 transition: width var(--dur-3) var(--ease); }
+.viz-mini-pct { font: 500 var(--text-2xs)/1 var(--font-mono); color: var(--fg-subtle); }
+.table .ch .viz-ch-dot { width: 7px; height: 7px; }
 
 /* ============================================================
    §9  Tab 4 · 模型与账号
@@ -752,26 +835,26 @@ html[data-theme="dark"] .dot--live { animation-name: dot-pulse-dark; }
    §11  Tab 1 · 角色编排预设（规划 · 执行 · 审核）
    ============================================================ */
 :root {
-  --role-plan:      #6d4aff;
-  --role-plan-weak: rgba(109, 74, 255, .12);
-  --role-plan-line: rgba(109, 74, 255, .34);
-  --role-exec:      #0b8a63;
-  --role-exec-weak: rgba(11, 138, 99, .12);
-  --role-exec-line: rgba(11, 138, 99, .34);
-  --role-rev:       #a86500;
-  --role-rev-weak:  rgba(217, 154, 28, .16);
-  --role-rev-line:  rgba(217, 154, 28, .42);
+  --role-plan:      #7A5CD0;
+  --role-plan-weak: rgba(122, 92, 208, .12);
+  --role-plan-line: rgba(122, 92, 208, .32);
+  --role-exec:      #2F7D5B;
+  --role-exec-weak: rgba(47, 125, 91, .12);
+  --role-exec-line: rgba(47, 125, 91, .32);
+  --role-rev:       #B45309;
+  --role-rev-weak:  rgba(180, 83, 9, .12);
+  --role-rev-line:  rgba(180, 83, 9, .32);
 }
 html[data-theme="dark"] {
-  --role-plan:      #a78bff;
-  --role-plan-weak: rgba(167, 139, 255, .16);
-  --role-plan-line: rgba(167, 139, 255, .40);
-  --role-exec:      #34d399;
-  --role-exec-weak: rgba(52, 211, 153, .14);
-  --role-exec-line: rgba(52, 211, 153, .36);
-  --role-rev:       #f5b83d;
-  --role-rev-weak:  rgba(245, 184, 61, .14);
-  --role-rev-line:  rgba(245, 184, 61, .36);
+  --role-plan:      #A995E8;
+  --role-plan-weak: rgba(169, 149, 232, .16);
+  --role-plan-line: rgba(169, 149, 232, .38);
+  --role-exec:      #6FBF8A;
+  --role-exec-weak: rgba(111, 191, 138, .14);
+  --role-exec-line: rgba(111, 191, 138, .34);
+  --role-rev:       #E0A84E;
+  --role-rev-weak:  rgba(224, 168, 78, .14);
+  --role-rev-line:  rgba(224, 168, 78, .34);
 }
 
 .orch-wrap { min-width: 0; margin-bottom: var(--gap); }
@@ -892,6 +975,26 @@ html[data-theme="dark"] {
 .toast { text-align: left; overflow-wrap: anywhere; word-break: break-word; }
 .hint { overflow-wrap: anywhere; }
 
+/* §12.1 Claude 质感微调：按钮 / 标签 / 卡片的细腻反馈 + 看板断点 */
+.btn { transition: background var(--dur-1) var(--ease), border-color var(--dur-1) var(--ease),
+                  color var(--dur-1) var(--ease), opacity var(--dur-1) var(--ease),
+                  box-shadow var(--dur-2) var(--ease), transform var(--dur-1) var(--ease); }
+.btn:hover:not(:disabled) { box-shadow: var(--shadow-ctrl); }
+.btn:active:not(:disabled) { transform: translateY(.5px); box-shadow: none; }
+.btn--primary:hover:not(:disabled) { box-shadow: 0 2px 8px -2px rgba(30, 29, 27, .35); }
+.btn--primary:active:not(:disabled) { transform: translateY(.5px); }
+.tag { transition: background var(--dur-1) var(--ease), border-color var(--dur-1) var(--ease), color var(--dur-1) var(--ease); }
+.tag--accent:hover, .tag--ok:hover, .tag--warn:hover, .tag--err:hover { filter: saturate(1.08); }
+.pool { transition: border-color var(--dur-2) var(--ease), box-shadow var(--dur-2) var(--ease); }
+.pool:hover { border-color: var(--line-strong); box-shadow: var(--shadow-card); }
+@media (max-width: 359px) {
+  .viz-kpis { grid-template-columns: minmax(0, 1fr); }
+  .viz-ch { grid-template-columns: 64px minmax(0, 1fr) auto; gap: var(--sp-3); }
+}
+@media (min-width: 480px) {
+  .viz-kpis { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+}
+
 /* ============================================================
    §4.3  断点（420 短标签 / 320 基线 / 340 / 480 / 720 全页 / 960 两栏）
    ============================================================ */
@@ -987,9 +1090,21 @@ html[data-theme="dark"] {
   <header class="topbar">
     <div class="topbar-inner">
       <span class="brand">
-        <svg class="brand-mark" viewBox="0 0 16 16" aria-hidden="true">
-          <path d="M8 1.5 14 5v6l-6 3.5L2 11V5z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>
-          <path d="M8 8 14 5M8 8 2 5M8 8v6.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>
+        <svg class="brand-mark" viewBox="0 0 24 24" aria-hidden="true">
+          <g fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round">
+            <path d="M12 12 12 3.2M12 12 18.4 6.9M12 12 20.8 12M12 12 18.4 17.1M12 12 12 20.8M12 12 5.6 17.1M12 12 3.2 12M12 12 5.6 6.9"/>
+          </g>
+          <g fill="currentColor">
+            <circle cx="12" cy="12" r="2.3"/>
+            <circle cx="12" cy="3.2" r="1.35"/>
+            <circle cx="18.4" cy="6.9" r="1.35"/>
+            <circle cx="20.8" cy="12" r="1.35"/>
+            <circle cx="18.4" cy="17.1" r="1.35"/>
+            <circle cx="12" cy="20.8" r="1.35"/>
+            <circle cx="5.6" cy="17.1" r="1.35"/>
+            <circle cx="3.2" cy="12" r="1.35"/>
+            <circle cx="5.6" cy="6.9" r="1.35"/>
+          </g>
         </svg>
         MultiModel
       </span>
@@ -1207,6 +1322,58 @@ html[data-theme="dark"] {
 
       <!-- ============ Tab 3 · 额度与消耗 ============ -->
       <section class="page" id="tab-quota" role="tabpanel" aria-labelledby="tabbtn-quota" data-tab="quota" hidden>
+        <!-- 额度与消耗总览看板：KPI + 通道可用额度柱状图 / 占比条 + 通道消耗分布 -->
+        <section class="viz-dashboard" id="quotaVizBoard" aria-label="额度与消耗总览看板">
+          <div class="viz-hd">
+            <h2 class="viz-title">额度与消耗总览</h2>
+            <span class="viz-sub" id="vizBoardSub">点击「刷新额度」获取实时数据</span>
+          </div>
+
+          <div class="viz-kpis" id="vizKpis">
+            <div class="viz-kpi">
+              <span class="viz-kpi-k">非官方可用总积分</span>
+              <span class="viz-kpi-v"><span class="num" id="vizKpiCredits">—</span><span class="viz-kpi-u">积分</span></span>
+              <span class="viz-kpi-s" id="vizKpiCreditsSub">WorkBuddy · 千问办公 · Trae · 豆包</span>
+            </div>
+            <div class="viz-kpi">
+              <span class="viz-kpi-k">今日派单次数</span>
+              <span class="viz-kpi-v"><span class="num" id="vizKpiRuns">—</span><span class="viz-kpi-u">次</span></span>
+              <span class="viz-kpi-s" id="vizKpiRunsSub">成功率 —</span>
+            </div>
+            <div class="viz-kpi">
+              <span class="viz-kpi-k">今日消耗积分</span>
+              <span class="viz-kpi-v"><span class="num" id="vizKpiSpent">—</span><span class="viz-kpi-u">积分</span></span>
+              <span class="viz-kpi-s" id="vizKpiSpentSub">来自任务前后额度快照差值</span>
+            </div>
+            <div class="viz-kpi">
+              <span class="viz-kpi-k">已接入活跃账号</span>
+              <span class="viz-kpi-v"><span class="num" id="vizKpiAccounts">—</span><span class="viz-kpi-u">个</span></span>
+              <span class="viz-kpi-s" id="vizKpiAccountsSub">跨通道账号池合计</span>
+            </div>
+          </div>
+
+          <div class="viz-sec">
+            <div class="viz-sec-hd">
+              <h3 class="viz-sec-title">各通道可用额度</h3>
+              <span class="hint" id="vizChannelHint">按各通道剩余积分占比展示</span>
+            </div>
+            <div class="viz-ch-list" id="vizChannelBars">
+              <p class="hint">暂无额度数据</p>
+            </div>
+            <div class="viz-share" id="vizChannelShare" role="img" aria-label="各通道可用额度占比分布"></div>
+            <div class="viz-legend" id="vizChannelLegend"></div>
+          </div>
+
+          <div class="viz-sec viz-usage" id="vizUsageSec" hidden>
+            <div class="viz-sec-hd">
+              <h3 class="viz-sec-title">通道消耗分布</h3>
+              <span class="hint" id="vizUsageHint">按当前统计区间</span>
+            </div>
+            <div class="viz-share" id="vizUsageShare" role="img" aria-label="各通道消耗积分占比分布"></div>
+            <div class="viz-legend" id="vizUsageLegend"></div>
+          </div>
+        </section>
+
         <div class="card">
           <div class="card-hd">
             <h2 class="card-title">账号池</h2>
@@ -1237,7 +1404,7 @@ html[data-theme="dark"] {
           </div>
           <div class="card-bd">
             <table class="table table--stack" id="usageTable">
-              <thead><tr><th>通道</th><th>派单</th><th>总耗时</th><th>积分</th></tr></thead>
+              <thead><tr><th>通道</th><th>派单</th><th>总耗时</th><th>积分</th><th>占比</th></tr></thead>
               <tbody id="usageTableBody"></tbody>
               <tfoot id="usageTableFoot"></tfoot>
             </table>

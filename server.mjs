@@ -1905,7 +1905,10 @@ async function sampleRouteQuotaNumber(route, timeoutMs = QUOTA_SAMPLE_TIMEOUT_MS
       }
       if (key === 'qwenwork') {
         const q = await quotaQwenwork()
-        return q && q.ok ? firstNumber(q.remaining) : null
+        // The qwenwork pool reports `totalRemaining` across every account; `remaining` is only
+        // the active slot. Sample the pool total first so before/after deltas are comparable
+        // when dispatch rotates between accounts.
+        return q && q.ok ? firstNumber(q.totalRemaining, q.remaining) : null
       }
       if (key === 'trae') {
         const q = await quotaTrae()
@@ -6116,6 +6119,14 @@ async function callTool(name, args) {
     const quota = await getQuota(!!args.force)
     // Backward compatible: every existing quota field is untouched, channel cooldowns ride along.
     const res = { ...quota, routeCooldowns: ROUTE_HEALTH.snapshot() }
+    // Per-channel usage stats ride along so the panel can reconcile the quota it just read against
+    // local dispatch history in one round-trip. A broken/unreadable state file returns null stats
+    // instead of failing the quota probe.
+    try {
+      res.usageStats = buildUsageStats(readPanelState().history)
+    } catch {
+      res.usageStats = null
+    }
     return {
       content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
       structuredContent: res,

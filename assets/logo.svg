@@ -1,4 +1,26 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <rect x="6" y="6" width="52" height="52" rx="12" fill="#1f6feb"/>
-  <path d="M20 44V20l24 24V20" fill="none" stroke="#ffffff" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Multi-model orchestration">
+  <defs>
+    <linearGradient id="claudeTerracotta" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#D97757"/>
+      <stop offset="1" stop-color="#C25E3E"/>
+    </linearGradient>
+  </defs>
+  <!-- Claude-style warm terracotta rounded tile -->
+  <rect x="0" y="0" width="64" height="64" rx="14" fill="url(#claudeTerracotta)"/>
+  <!-- Orchestration star: a planning core with three tapered arms fanning out to
+       parallel model nodes (plan once, dispatch many). -->
+  <g fill="#FAF9F5">
+    <!-- core -->
+    <circle cx="32" cy="32" r="3.4"/>
+    <!-- arm: up -->
+    <path d="M34.55 29.8 L32.65 19.6 L31.35 19.6 L29.45 29.8 Z"/>
+    <!-- arm: lower right (30 deg) -->
+    <path d="M32.63 35.31 L42.41 38.76 L43.06 37.64 L35.18 30.89 Z"/>
+    <!-- arm: lower left (150 deg) -->
+    <path d="M31.37 35.31 L21.59 38.76 L20.94 37.64 L28.82 30.89 Z"/>
+    <!-- parallel worker nodes at each arm tip -->
+    <circle cx="32" cy="18.2" r="2.3"/>
+    <circle cx="43.95" cy="38.9" r="2.3"/>
+    <circle cx="20.05" cy="38.9" r="2.3"/>
+  </g>
 </svg>
