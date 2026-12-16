@@ -36,10 +36,15 @@ import {
 // Native connector sign-in without the DSH desktop: WorkBuddy browser OAuth,
 // Trae local-client credential decryption, and opening login pages.
 import {
+  fetchWorkbuddyAccountCredits,
+  normalizeWorkbuddyRegion,
   openExternalUrl,
+  readWorkbuddyVaultAccounts,
   traeSyncDesktop,
   workbuddyOAuthPoll,
   workbuddyOAuthStart,
+  workbuddyVaultAccountId,
+  writeWorkbuddyVaultEntry,
 } from './src/accounts/connector-auth.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
@@ -92,6 +97,9 @@ const MAX_RECENT_JOBS = 10
 const MAX_JOB_RESULTS = 50
 const JOB_POLL_INTERVAL_MS = 800
 const QUOTA_SAMPLE_TIMEOUT_MS = 4000
+// Per-account deadline for a real-time WorkBuddy meter query. One slow account must not
+// hold the whole quota panel (the panel caches for 15s and probes with a 4s budget).
+const QUOTA_WORKBUDDY_ACCOUNT_TIMEOUT_MS = 6000
 const CONNECTORS_DIR_ENV = resolveEnvPath(process.env.NEON_DSH_CONNECTORS_DIR, '')
 const DESKTOP_PROFILE_DIR = path.join(DESKTOP_HOME, 'profiles', 'desktop')
 
@@ -1049,23 +1057,277 @@ function withDeadline(promise, ms) {
   })
 }
 
+/** Every DSH home a WorkBuddy vault / account file may live in, desktop home first. */
+function workbuddyHomeList() {
+  const homes = []
+  for (const home of [DESKTOP_HOME, STANDALONE_DSH_HOME]) {
+    if (typeof home === 'string' && home !== '' && !homes.includes(home)) homes.push(home)
+  }
+  return homes
+}
+
+/**
+ * Canonical identity of one WorkBuddy account across every source that can describe it
+ * (vault entry, pool account, `.workbuddy-accounts.json` row, desktop / CLI live row).
+ *
+ * The vault account id is the shared key when the row carries an identity (`uin` / `uid` /
+ * `nickname`), because the same account is named differently by each store (pool
+ * `wb_…` id, vault 24-hex id, desktop numeric id). A row without any identity falls back
+ * to its own accountId.
+ */
+function workbuddyIdentityKey(account) {
+  const src = account && typeof account === 'object' ? account : {}
+  const hasIdentity = ['uin', 'uid', 'nickname'].some((key) => {
+    const value = src[key]
+    return (typeof value === 'string' && value.trim() !== '') || (typeof value === 'number' && Number.isFinite(value))
+  })
+  if (hasIdentity) return 'vault:' + workbuddyVaultAccountId(src)
+  const id = src.accountId === undefined || src.accountId === null ? '' : String(src.accountId).trim()
+  return id === '' ? 'vault:' + workbuddyVaultAccountId(src) : 'id:' + id
+}
+
+function workbuddyRegionKey(value) {
+  return normalizeWorkbuddyRegion(value) || 'cn'
+}
+
+/** The pool's `accounts` may be a map or an array; normalise to a map keyed by account id. */
+function workbuddyPoolAccountMap(pool) {
+  const out = {}
+  if (!pool || typeof pool !== 'object') return out
+  if (Array.isArray(pool.accounts)) {
+    for (const [index, row] of pool.accounts.entries()) {
+      if (!row || typeof row !== 'object') continue
+      out[String(row.accountId || row.uid || `index-${index}`)] = row
+    }
+    return out
+  }
+  if (pool.accounts && typeof pool.accounts === 'object') {
+    for (const [id, row] of Object.entries(pool.accounts)) {
+      if (row && typeof row === 'object') out[id] = row
+    }
+  }
+  return out
+}
+
+/** Identity fields of an account, as the display rows carry them. */
+function workbuddyIdentityFields(account) {
+  const src = account && typeof account === 'object' ? account : {}
+  const out = {}
+  for (const key of ['uid', 'nickname', 'uin']) {
+    if (typeof src[key] === 'string' && src[key] !== '') out[key] = src[key]
+    else if (typeof src[key] === 'number' && Number.isFinite(src[key])) out[key] = String(src[key])
+  }
+  return out
+}
+
+/** Package rows from the pool cache, in the shape the panel already renders. */
+function workbuddyCachedPackages(cached) {
+  return (Array.isArray(cached.packages) ? cached.packages : []).map((p) => ({
+    name: p.packageName, remain: p.remain, size: p.size, monthly: !!p.monthly,
+    expiresAtMs: p.expiresAtMs || null, refreshAtMs: p.refreshAtMs || null,
+  }))
+}
+
+/**
+ * Remaining quota for the WorkBuddy pool, measured against the upstream billing meter.
+ *
+ * Sources, in precedence order:
+ *   1. the shared credential vault (`<DSH home>/workbuddy-vault/<region>/*.json`) — the same
+ *      store `dsh-connect-workbuddy` and `dsh` dispatch read, and the only one that holds the
+ *      tokens a real-time query needs;
+ *   2. the DSH desktop HTTP endpoint, then the connector CLI (`status --json`) — a running
+ *      desktop answers without us re-querying the meter;
+ *   3. the pool file's cached `credits` (`<DSH home>/.workbuddy-pool.cn.json`), which only
+ *      describes the moment of the last sign-in.
+ *
+ * Accounts recorded by a native login but missing from the vault are written back into it
+ * (`backfilled`) so the connector stops ignoring an account this server already knows.
+ * Per-account query failures are reported, never fatal.
+ */
 async function quotaWorkbuddy() {
   // Effective-home resolution so app-only imported credentials are readable in standalone mode.
   const file = connectorCredentialFile('workbuddy')
-  if (!fs.existsSync(file)) return { ok: false, error: '未找到 WorkBuddy 池文件' }
-  const j = JSON.parse(fs.readFileSync(file, 'utf8'))
-  const credits = j.credits || {}
-  const accounts = Object.entries(credits).map(([id, v]) => ({
-    accountId: id,
-    total: v.credits && typeof v.credits.total === 'number' ? v.credits.total : null,
-    atMs: v.atMs || null,
-    expiringSoon: v.credits ? v.credits.expiringSoon : null,
-    nearestExpiryMs: v.credits ? v.credits.nearestExpiryMs : null,
-    packages: ((v.credits && v.credits.packages) || []).map((p) => ({
-      name: p.packageName, remain: p.remain, size: p.size, monthly: !!p.monthly,
-      expiresAtMs: p.expiresAtMs || null, refreshAtMs: p.refreshAtMs || null,
-    })),
+  const poolExists = !!file && fs.existsSync(file)
+  let j = {}
+  if (poolExists) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''))
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) j = parsed
+    } catch { j = {} }
+  }
+  const credits = j.credits && typeof j.credits === 'object' && !Array.isArray(j.credits) ? j.credits : {}
+  const poolAccounts = workbuddyPoolAccountMap(j)
+
+  // -- 1) cached credit rows from the pool file (pre-vault source, kept as the last resort) --
+  const cachedRows = Object.entries(credits).map(([id, v]) => {
+    const account = poolAccounts[id] || {}
+    const cached = v && typeof v === 'object' && v.credits && typeof v.credits === 'object' ? v.credits : {}
+    return {
+      accountId: id,
+      accountName: account.accountName || account.nickname || null,
+      ...workbuddyIdentityFields(account),
+      region: workbuddyRegionKey(account.region),
+      total: typeof cached.total === 'number' ? cached.total : null,
+      atMs: (v && v.atMs) || null,
+      expiringSoon: cached.expiringSoon ?? null,
+      nearestExpiryMs: cached.nearestExpiryMs ?? null,
+      packages: workbuddyCachedPackages(cached),
+      source: 'pool-cache',
+      cached: true,
+    }
+  })
+
+  // -- 2) the shared credential vault, read from every home (newer local write wins) --
+  const vaultAccounts = []
+  const vaultFiles = []
+  const vaultErrors = []
+  const vaultById = new Map()
+  for (const dshHome of workbuddyHomeList()) {
+    const read = readWorkbuddyVaultAccounts({ dshHome })
+    for (const entry of read.accounts) {
+      const previous = vaultById.get(entry.accountId)
+      if (previous && (previous.refreshedAtMs || 0) >= (entry.refreshedAtMs || 0)) continue
+      vaultById.set(entry.accountId, { ...entry, dshHome })
+    }
+    for (const error of read.errors || []) vaultErrors.push(error)
+  }
+  for (const entry of vaultById.values()) {
+    vaultAccounts.push(entry)
+    if (entry.vaultFile) vaultFiles.push(entry.vaultFile)
+  }
+
+  // -- 3) accounts a native login recorded in `.workbuddy-accounts.json` only --
+  const accountsFile = workbuddyAccountsFile()
+  const accountsDoc = readConnectorCredentialJson(accountsFile)
+  const recordedAccounts = Array.isArray(accountsDoc && accountsDoc.accounts)
+    ? accountsDoc.accounts.filter((row) => row && typeof row === 'object')
+    : []
+  const backfilled = []
+  const vaultKeys = new Set(vaultAccounts.map((account) => workbuddyIdentityKey(account)))
+  for (const row of recordedAccounts) {
+    if (String(row.accessToken || '') === '') continue
+    const key = workbuddyIdentityKey(row)
+    if (vaultKeys.has(key)) continue
+    // The vault is what the connector scans: an account known only to this file has to be
+    // written there or the connector keeps reporting an empty pool.
+    try {
+      const written = writeWorkbuddyVaultEntry({
+        dshHome: path.dirname(accountsFile),
+        region: workbuddyRegionKey(row.region),
+        account: row,
+      })
+      vaultAccounts.push({
+        ...row,
+        route: 'workbuddy',
+        accountId: written.accountId,
+        region: written.region,
+        source: 'backfill',
+        vaultFile: written.file,
+      })
+      vaultKeys.add(key)
+      backfilled.push(written.file)
+    } catch (error) {
+      vaultErrors.push({ path: accountsFile, accountId: row.accountId || null, error: String((error && error.message) || error) })
+    }
+  }
+
+  // -- 4) probe the meter for every account we hold a token for (one failure is not fatal) --
+  const candidates = new Map()
+  const addCandidate = (row) => {
+    if (!row || typeof row !== 'object') return
+    const accessToken = typeof row.accessToken === 'string' ? row.accessToken.trim() : ''
+    if (accessToken === '') return
+    const key = workbuddyIdentityKey(row)
+    const existing = candidates.get(key)
+    if (!existing) {
+      candidates.set(key, {
+        key,
+        accountId: row.accountId === undefined || row.accountId === null ? null : String(row.accountId),
+        accountName: row.accountName || row.nickname || row.uin || row.uid || null,
+        ...workbuddyIdentityFields(row),
+        region: workbuddyRegionKey(row.region),
+        ...typeof row.domain === 'string' && row.domain !== '' ? { domain: row.domain } : {},
+        accessToken,
+      })
+      return
+    }
+    // The vault copy is the refreshed one: its token, domain and region win, while a
+    // human-facing accountId from the pool / account file is kept for display.
+    if (row.source === 'vault' || row.source === 'backfill' || row.vaultFile) {
+      existing.accessToken = accessToken
+      existing.region = workbuddyRegionKey(row.region)
+      if (existing.domain === undefined && typeof row.domain === 'string' && row.domain !== '') existing.domain = row.domain
+    }
+    if (!existing.accountId && row.accountId) existing.accountId = String(row.accountId)
+    if (!existing.accountName && (row.accountName || row.nickname)) existing.accountName = row.accountName || row.nickname
+    for (const [field, value] of Object.entries(workbuddyIdentityFields(row))) {
+      if (existing[field] === undefined) existing[field] = value
+    }
+  }
+  for (const row of Object.values(poolAccounts)) addCandidate(row)
+  for (const row of recordedAccounts) addCandidate(row)
+  for (const row of vaultAccounts) addCandidate(row)
+
+  const probes = await Promise.all([...candidates.values()].map(async (candidate) => {
+    const result = await withDeadline(
+      fetchWorkbuddyAccountCredits({
+        accountId: candidate.accountId,
+        accessToken: candidate.accessToken,
+        region: candidate.region,
+        ...candidate.domain === undefined ? {} : { domain: candidate.domain },
+      }),
+      QUOTA_WORKBUDDY_ACCOUNT_TIMEOUT_MS,
+    )
+    return { candidate, result }
   }))
+  const measuredRows = []
+  // Accounts we hold a token for but could not measure: still real accounts, so they are
+  // listed (with `total: null`) instead of vanishing from the pool count.
+  const unmeasuredRows = []
+  const fetchErrors = vaultErrors.slice()
+  for (const { candidate, result } of probes) {
+    const failure = !result ? '实时额度查询超时' : (result.ok !== true ? (result.error || '实时额度查询失败') : null)
+    if (failure !== null) {
+      fetchErrors.push({ accountId: candidate.accountId, accountName: candidate.accountName, error: failure })
+      unmeasuredRows.push({
+        accountId: candidate.accountId,
+        accountName: candidate.accountName,
+        ...workbuddyIdentityFields(candidate),
+        region: candidate.region,
+        total: null,
+        packages: [],
+        expiringSoon: null,
+        nearestExpiryMs: null,
+        atMs: null,
+        measured: false,
+        selected: false,
+        source: 'vault',
+        key: candidate.key,
+        error: failure,
+      })
+      continue
+    }
+    measuredRows.push({
+      accountId: candidate.accountId,
+      accountName: candidate.accountName,
+      ...workbuddyIdentityFields(candidate),
+      region: result.region || candidate.region,
+      total: result.total,
+      packages: (Array.isArray(result.packages) ? result.packages : []).map((p) => ({
+        name: p.packageName, remain: p.remain, size: p.size, monthly: !!p.monthly,
+        expiresAtMs: p.expiresAtMs || null, refreshAtMs: p.refreshAtMs || null,
+      })),
+      expiringSoon: result.expiringSoon,
+      nearestExpiryMs: result.nearestExpiryMs ?? null,
+      atMs: result.atMs,
+      measured: true,
+      selected: false,
+      source: 'vault',
+      key: candidate.key,
+    })
+  }
+
+  // -- 5) a running desktop (or its connector CLI) as a second opinion / fallback answer --
   let live = null
   let liveSource = 'local'
   try {
@@ -1113,9 +1375,100 @@ async function quotaWorkbuddy() {
       }
     } catch {}
   }
-  const poolList = (live && live.length) ? live : accounts
-  const totalCredits = poolList.reduce((sum, a) => sum + (typeof a.total === 'number' ? a.total : 0), 0)
-  return { ok: true, accountCount: poolList.length, totalCredits, accounts, rotation: j.rotation || null, live, liveSource }
+
+  const liveRows = Array.isArray(live) ? live : []
+  if (!poolExists && !measuredRows.length && !liveRows.length && !vaultAccounts.length) {
+    return { ok: false, error: '未找到 WorkBuddy 池文件' }
+  }
+
+  // -- 6) merge by identity, realtime meter first, live desktop/CLI next, cache last --
+  const merged = []
+  const byKey = new Map()
+  const byId = new Map()
+  const byName = new Map()
+  const findRow = (row) => {
+    if (row.key && byKey.has(row.key)) return byKey.get(row.key)
+    const id = row.accountId === undefined || row.accountId === null ? '' : String(row.accountId).trim()
+    if (id !== '' && byId.has(id)) return byId.get(id)
+    const name = row.accountName ? String(row.accountName) : ''
+    if (name !== '' && byName.has(name)) return byName.get(name)
+    return null
+  }
+  const putRow = (row) => {
+    const existing = findRow(row)
+    if (!existing) {
+      const copy = { ...row }
+      merged.push(copy)
+      if (copy.key) byKey.set(copy.key, copy)
+      const id = copy.accountId === undefined || copy.accountId === null ? '' : String(copy.accountId).trim()
+      if (id !== '') byId.set(id, copy)
+      if (copy.accountName) byName.set(String(copy.accountName), copy)
+      return copy
+    }
+    // A later (weaker) layer may only fill gaps: a measured number is never overwritten.
+    for (const field of ['accountId', 'accountName', 'uid', 'nickname', 'uin', 'region']) {
+      const value = row[field]
+      if ((existing[field] === null || existing[field] === undefined || existing[field] === '')
+        && value !== null && value !== undefined && value !== '') existing[field] = value
+    }
+    if (row.selected) existing.selected = true
+    if (!existing.measured && existing.cached && row.cached !== true) {
+      existing.total = row.total
+      existing.atMs = row.atMs ?? null
+      existing.expiringSoon = row.expiringSoon ?? null
+      existing.nearestExpiryMs = row.nearestExpiryMs ?? null
+      existing.packages = row.packages || []
+      existing.source = row.source
+      existing.cached = false
+    } else if (typeof existing.total !== 'number' && typeof row.total === 'number') {
+      existing.total = row.total
+      existing.atMs = row.atMs ?? existing.atMs ?? null
+      existing.expiringSoon = row.expiringSoon ?? existing.expiringSoon ?? null
+      existing.nearestExpiryMs = row.nearestExpiryMs ?? existing.nearestExpiryMs ?? null
+      if (Array.isArray(row.packages) && row.packages.length) existing.packages = row.packages
+    } else if ((!existing.packages || !existing.packages.length) && Array.isArray(row.packages) && row.packages.length) {
+      existing.packages = row.packages
+    }
+    if (!existing.key && row.key) {
+      existing.key = row.key
+      byKey.set(row.key, existing)
+    }
+    return existing
+  }
+  for (const row of measuredRows) putRow(row)
+  for (const row of liveRows) putRow({ ...row, source: liveSource })
+  for (const row of unmeasuredRows) putRow(row)
+  for (const row of cachedRows) putRow(row)
+
+  // What counts towards accountCount / totalCredits: everything when the meter answered;
+  // otherwise the live answer (a cached row that the live answer did not mention cannot be
+  // proven to be another account, so it must not inflate the sum); else the cache itself.
+  let counted = merged
+  if (!measuredRows.length && liveRows.length) counted = merged.filter((row) => !row.cached)
+  if (!counted.length) counted = merged
+  const totalCredits = counted.reduce((sum, a) => sum + (typeof a.total === 'number' ? a.total : 0), 0)
+  const source = measuredRows.length ? 'vault' : liveSource
+  // Internal merge plumbing, not part of the tool contract.
+  for (const row of merged) { delete row.key; delete row.cached }
+  for (const row of measuredRows) { delete row.key; delete row.cached }
+
+  return {
+    ok: true,
+    accountCount: counted.length,
+    totalCredits,
+    accounts: counted,
+    allAccounts: merged,
+    rotation: j.rotation || null,
+    live: measuredRows.length ? counted : (liveRows.length ? counted : live),
+    liveSource: source,
+    credentialFile: file,
+    measuredCount: measuredRows.length,
+    measured: measuredRows,
+    backfilled,
+    vaultFiles,
+    vaultAccountCount: vaultAccounts.length,
+    errors: fetchErrors,
+  }
 }
 
 async function quotaTrae() {
@@ -1864,6 +2217,9 @@ function saveConnectorCredential({ route, credential } = {}) {
   // Set only for a WorkBuddy account object: the supplementary full-record file.
   let accountsFile = null
   let accountsFileCount = null
+  // Set only for a WorkBuddy account object: the shared connector vault entry.
+  let vault = null
+  let vaultError = null
 
   if (key === 'workbuddy') {
     let parsed = null
@@ -1908,6 +2264,19 @@ function saveConnectorCredential({ route, credential } = {}) {
       const mirror = mergeWorkbuddyAccountRecord(entry)
       accountsFile = mirror.file
       accountsFileCount = mirror.accountCount
+      // The shared credential vault (`<DSH home>/workbuddy-vault/<region>/<accountId>.json`).
+      // `dsh-connect-workbuddy` scans THAT directory for the account pool and `dsh` dispatch
+      // selects from it, so a login that only updated the pool would still look signed out to
+      // both. Written next to the pool file we just wrote, so both stores always agree.
+      try {
+        vault = writeWorkbuddyVaultEntry({
+          dshHome: path.dirname(target),
+          region: workbuddyRegionKey(entry.region),
+          account: entry,
+        })
+      } catch (err) {
+        vaultError = String((err && err.message) || err)
+      }
     }
   } else {
     let parsed = null
@@ -1945,6 +2314,12 @@ function saveConnectorCredential({ route, credential } = {}) {
     accountCount,
     backupFile,
     ...accountsFile === null ? {} : { accountsFile, accountsFileCount },
+    ...vault === null ? {} : {
+      vaultFile: vault.file,
+      vaultAccountId: vault.accountId,
+      vaultRegion: vault.region,
+    },
+    ...vaultError === null ? {} : { vaultError },
     updatedAt: payload.updatedAt || null,
   }
 }
@@ -2006,6 +2381,8 @@ async function accountsOAuthPoll({ route, loginId, region } = {}) {
     out.accountCount = saved.accountCount
     if (saved.accountsFile) out.accountsFile = saved.accountsFile
     if (saved.accountsFileCount !== undefined) out.accountsFileCount = saved.accountsFileCount
+    if (saved.vaultFile) out.vaultFile = saved.vaultFile
+    if (saved.vaultError) out.vaultError = saved.vaultError
   }
   return out
 }

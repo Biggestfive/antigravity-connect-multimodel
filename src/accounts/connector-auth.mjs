@@ -567,6 +567,443 @@ export function cancelWorkbuddyOAuth(loginId) {
   return { ok: OAUTH_SESSIONS.delete(id) }
 }
 
+// ---------- WorkBuddy credential vault (shared with dsh-connect-workbuddy) ----------
+//
+// The desktop connector keeps every account it knows of in
+// `<DSH home>/workbuddy-vault/<region>/<accountId>.json` (upstream `writeVaultEntry` in
+// `src/auth.ts`). A browser sign-in completed HERE has to land in that same store: the
+// connector scans the vault for the account pool, and `dsh` dispatch selects from the pool.
+// Without the vault write the login succeeds, the panel says "signed in", and the connector
+// still sees no account.
+//
+// The id derivation, the document shape and the credit parser are ported from the upstream
+// so the two sides agree on what one account is — a mismatched id makes the connector skip
+// the file (`readVaultEntries` compares the document id with the file name).
+
+/** Directory name (inside the DSH home) of the shared WorkBuddy credential vault. */
+export const WORKBUDDY_VAULT_DIRNAME = 'workbuddy-vault'
+/** The region directories the vault can hold. */
+export const WORKBUDDY_VAULT_REGIONS = ['cn', 'global']
+/** On-disk format of one vault entry; a document of another version is rejected on read. */
+export const WORKBUDDY_VAULT_FORMAT_VERSION = 1
+/** A vault account id: sha256 hex sliced to 24 chars, i.e. always a safe path segment. */
+const VAULT_ACCOUNT_ID_RE = /^[0-9a-f]{24}$/
+
+/** The upstream billing endpoint that answers the remaining credit per package. */
+const BILLING_METER_PATH = '/v2/billing/meter/get-user-resource'
+/**
+ * The meter window the desktop client sends: now .. now + ~36.9 days, formatted as local
+ * `YYYY-MM-DD HH:mm:ss`. Values are copied from the upstream request body.
+ */
+const BILLING_METER_WINDOW_MS = 3185136e6
+/** A package expiring within three days counts towards `expiringSoon` (upstream value). */
+const BILLING_EXPIRING_SOON_MS = 2592e5
+/** `CapacityType` of a monthly-cycle package (`4`), as opposed to a one-off package. */
+const BILLING_MONTHLY_CAPACITY_TYPE = 4
+
+/** trim + non-empty, else undefined; finite numbers are stringified. */
+function vaultString(value) {
+  if (typeof value === 'string') {
+    const trimmed = value.trim()
+    return trimmed === '' ? undefined : trimmed
+  }
+  if (typeof value === 'number' && Number.isFinite(value)) return String(value)
+  return undefined
+}
+
+/**
+ * The identity seed the upstream hashes: `uin` first (the billing identity, stable across a
+ * re-login), then `uid`, then `nickname`, else `unknown`.
+ */
+function vaultStableIdentity(identity) {
+  const source = isPlainObject(identity) ? identity : {}
+  for (const key of ['uin', 'uid', 'nickname']) {
+    const value = vaultString(source[key])
+    if (value !== undefined) return value
+  }
+  return 'unknown'
+}
+
+/**
+ * Stable account id of one WorkBuddy account: `sha256("workbuddy\0" + stable)` sliced to
+ * 24 hex chars — exactly the upstream `workbuddyAccountId`, so the id this server writes is
+ * the id the desktop connector computes when it reads the vault back.
+ *
+ * @param {{ uin?: string|number, uid?: string|number, nickname?: string|number }} [identity]
+ * @returns {string}
+ */
+export function workbuddyVaultAccountId(identity) {
+  const stable = vaultStableIdentity(identity)
+  return createHash('sha256').update(`workbuddy\0${stable}`).digest('hex').slice(0, 24)
+}
+
+/** `expiresAtMs` -> the document's second-precision `expiresAt` (0 when unknown). */
+function vaultExpirySeconds(value) {
+  const ms = typeof value === 'number' ? value : Number(value)
+  if (!Number.isFinite(ms) || ms <= 0) return 0
+  return Math.floor(ms / 1000)
+}
+
+/**
+ * Serialise one credential into the vault's on-disk document.
+ *
+ * The FIELD NAMES are the desktop document's (`expiresAt` in SECONDS), not this module's
+ * runtime camelCase (`expiresAtMs`): the connector parses the vault with
+ * `parseWorkBuddyAuth`, which reads `expiresAt` and would read `expiresAtMs` as "no expiry"
+ * — every restart would then re-refresh (or drop) a perfectly healthy account.
+ */
+function vaultDocument(credential, accountId) {
+  const uid = vaultString(credential.uid)
+  const nickname = vaultString(credential.nickname)
+  const uin = vaultString(credential.uin)
+  const enterpriseId = vaultString(credential.enterpriseId)
+  const domain = vaultString(credential.domain)
+  const refreshExpiresAt = vaultExpirySeconds(credential.refreshExpiresAtMs)
+  return {
+    version: WORKBUDDY_VAULT_FORMAT_VERSION,
+    accountId,
+    refreshedAtMs: Date.now(),
+    auth: {
+      accessToken: credential.accessToken,
+      refreshToken: vaultString(credential.refreshToken) ?? '',
+      expiresAt: vaultExpirySeconds(credential.expiresAtMs),
+      ...refreshExpiresAt === 0 ? {} : { refreshExpiresAt },
+      domain: domain ?? '',
+    },
+    account: {
+      uid: uid ?? '',
+      nickname: nickname ?? '',
+      uin: uin ?? '',
+      ...enterpriseId === undefined ? {} : { enterpriseId },
+    },
+  }
+}
+
+/**
+ * Write one account into the shared credential vault, atomically.
+ *
+ * The file name is the account id this module derives from the identity (see
+ * {@link workbuddyVaultAccountId}), so a re-login of the same account overwrites its entry
+ * instead of duplicating it, and no caller-supplied string ever becomes a path segment.
+ *
+ * @param {{ dshHome?: string, region?: string, account?: object }} [options]
+ * @returns {{ ok: boolean, accountId: string, region: string, vaultDir: string, file: string, refreshedAtMs: number }}
+ */
+export function writeWorkbuddyVaultEntry({ dshHome, region = DEFAULT_REGION, account } = {}) {
+  const home = String(dshHome || '').trim()
+  if (!home) throw new Error('writeWorkbuddyVaultEntry: dshHome is required')
+  const normalizedRegion = normalizeWorkbuddyRegion(region)
+  if (normalizedRegion === '') {
+    throw new Error(`writeWorkbuddyVaultEntry: region 必须是 'cn' 或 'global'（收到 '${region}'）`)
+  }
+  if (!isPlainObject(account)) throw new Error('writeWorkbuddyVaultEntry: account must be an object')
+  const accessToken = vaultString(account.accessToken)
+  if (accessToken === undefined) throw new Error('writeWorkbuddyVaultEntry: account 缺少 accessToken')
+
+  const credential = { ...account, accessToken }
+  const accountId = workbuddyVaultAccountId(credential)
+  if (!VAULT_ACCOUNT_ID_RE.test(accountId)) throw new Error('writeWorkbuddyVaultEntry: derived account id is malformed')
+  const document = vaultDocument(credential, accountId)
+
+  const vaultDir = path.join(home, WORKBUDDY_VAULT_DIRNAME, normalizedRegion)
+  fs.mkdirSync(vaultDir, { recursive: true, mode: 0o700 })
+  const file = path.join(vaultDir, `${accountId}.json`)
+  // tmp + rename: a reader (the connector, a `dsh` dispatch) never sees a half-written file.
+  const tmp = `${file}.${process.pid}-${Date.now()}.tmp`
+  fs.writeFileSync(tmp, `${JSON.stringify(document, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 })
+  try { fs.chmodSync(tmp, 0o600) } catch {}
+  fs.renameSync(tmp, file)
+
+  return {
+    ok: true,
+    accountId,
+    region: normalizedRegion,
+    vaultDir,
+    file,
+    refreshedAtMs: document.refreshedAtMs,
+  }
+}
+
+/** One vault credential read back into the runtime account shape (tokens included). */
+function vaultAccountFromDocument(document, { accountId, region, file }) {
+  const auth = objectOrUndefined(document.auth) || {}
+  const identity = objectOrUndefined(document.account) || {}
+  const expiresAtMs = timeToMs(auth.expiresAt)
+  const refreshExpiresAtMs = timeToMs(auth.refreshExpiresAt)
+  const uid = vaultString(identity.uid)
+  const nickname = vaultString(identity.nickname)
+  const uin = vaultString(identity.uin)
+  const enterpriseId = vaultString(identity.enterpriseId)
+  const domain = vaultString(auth.domain)
+  const refreshedAtMs = typeof document.refreshedAtMs === 'number' && document.refreshedAtMs > 0 ? document.refreshedAtMs : undefined
+  return {
+    route: 'workbuddy',
+    accountId,
+    accountName: nickname || uin || uid || accountId,
+    ...uid === undefined ? {} : { uid },
+    ...nickname === undefined ? {} : { nickname },
+    ...uin === undefined ? {} : { uin },
+    ...enterpriseId === undefined ? {} : { enterpriseId },
+    ...domain === undefined ? {} : { domain },
+    accessToken: vaultString(auth.accessToken),
+    ...vaultString(auth.refreshToken) === undefined ? {} : { refreshToken: vaultString(auth.refreshToken) },
+    expiresAtMs: expiresAtMs === undefined ? 0 : expiresAtMs,
+    ...refreshExpiresAtMs === undefined ? {} : { refreshExpiresAtMs },
+    ...refreshedAtMs === undefined ? {} : { refreshedAtMs },
+    region,
+    source: 'vault',
+    vaultFile: file,
+  }
+}
+
+/**
+ * Read every account the shared vault holds, for both regions.
+ *
+ * Only `<id>.json` files whose stem is a real account id contribute: the vault directory
+ * also holds bookkeeping (`.dismissed.json`) and transient `<id>.json.<hex>.tmp` siblings,
+ * and neither is a credential. A document whose id disagrees with its file name is skipped
+ * as well — a file copied between accounts must not answer for the wrong one.
+ *
+ * The result carries raw tokens ON PURPOSE (the server queries credits with them); it must
+ * never be returned to a tool call as-is.
+ *
+ * @param {{ dshHome?: string, regions?: string[] }} [options]
+ * @returns {{ ok: boolean, accounts: object[], dirs: string[], errors: object[] }}
+ */
+export function readWorkbuddyVaultAccounts({ dshHome, regions = WORKBUDDY_VAULT_REGIONS } = {}) {
+  const home = String(dshHome || '').trim()
+  const accounts = []
+  const dirs = []
+  const errors = []
+  if (!home) return { ok: false, accounts, dirs, errors: [{ error: 'dshHome is required' }] }
+
+  const wanted = Array.isArray(regions) && regions.length ? regions : WORKBUDDY_VAULT_REGIONS
+  const seen = new Set()
+  for (const candidate of wanted) {
+    const region = normalizeWorkbuddyRegion(candidate)
+    if (region === '' || seen.has(region)) continue
+    seen.add(region)
+    const dir = path.join(home, WORKBUDDY_VAULT_DIRNAME, region)
+    dirs.push(dir)
+    let names
+    try {
+      names = fs.readdirSync(dir)
+    } catch (error) {
+      // A missing region directory is normal: that region simply never signed in here.
+      if (error && (error.code === 'ENOENT' || error.code === 'ENOTDIR')) continue
+      errors.push({ dir, error: messageOf(error) })
+      continue
+    }
+    for (const name of names) {
+      if (name.startsWith('.')) continue
+      const match = /^([0-9a-f]{24})\.json$/.exec(name)
+      if (!match) continue
+      const file = path.join(dir, name)
+      let document
+      try {
+        document = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''))
+      } catch (error) {
+        errors.push({ path: file, error: messageOf(error) })
+        continue
+      }
+      if (!isPlainObject(document)) { errors.push({ path: file, error: 'vault document is not an object' }); continue }
+      if (document.version !== WORKBUDDY_VAULT_FORMAT_VERSION) {
+        errors.push({ path: file, error: `unsupported vault version ${JSON.stringify(document.version)}` })
+        continue
+      }
+      const accountId = match[1]
+      const declared = vaultString(document.accountId)
+      if (declared !== undefined && declared !== accountId) {
+        errors.push({ path: file, error: 'vault account id does not match its file name' })
+        continue
+      }
+      if (!isPlainObject(document.auth) || vaultString(document.auth.accessToken) === undefined) {
+        errors.push({ path: file, error: 'vault document has no accessToken' })
+        continue
+      }
+      accounts.push(vaultAccountFromDocument(document, { accountId, region, file }))
+    }
+  }
+  return { ok: errors.length === 0, accounts, dirs, errors }
+}
+
+/** Local `YYYY-MM-DD HH:mm:ss`, the shape the desktop client's meter window uses. */
+function billingClock(date) {
+  const pad = (value, size = 2) => String(value).padStart(size, '0')
+  const day = `${pad(date.getFullYear(), 4)}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`
+  const time = `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`
+  return `${day} ${time}`
+}
+
+/** Billing base for one account: the region decides, the domain only when it is absent. */
+function billingBaseOf(account) {
+  const explicit = String(account.region === undefined || account.region === null ? '' : account.region).trim()
+  if (explicit !== '') {
+    const region = normalizeWorkbuddyRegion(explicit)
+    if (region === 'global') return { region: 'global', base: GLOBAL_BILLING_BASE }
+    if (region === 'cn') return { region: 'cn', base: CN_BILLING_BASE }
+  }
+  // No usable region: the upstream brands the global host on the domain.
+  const domain = String(account.domain || '').toLowerCase()
+  if (domain.includes('workbuddy')) return { region: 'global', base: GLOBAL_BILLING_BASE }
+  return { region: DEFAULT_REGION, base: CN_BILLING_BASE }
+}
+
+function meterNumberField(source, key) {
+  const value = source[key]
+  return typeof value === 'number' && Number.isFinite(value) ? value : 0
+}
+
+/**
+ * `XxxPrecise` (a decimal string) wins over the rounded integer field, exactly like the
+ * upstream: the card shows `250.75`, not `250`.
+ */
+function meterPreciseField(source, key) {
+  const precise = source[`${key}Precise`]
+  if (typeof precise === 'string' && precise.trim() !== '') {
+    const parsed = Number.parseFloat(precise)
+    if (Number.isFinite(parsed)) return parsed
+  }
+  if (typeof precise === 'number' && Number.isFinite(precise)) return precise
+  return meterNumberField(source, key)
+}
+
+/** One `Accounts[]` row, or undefined when the row is unusable / already gone. */
+function meterPackageOf(row, nowMs) {
+  const monthly = meterNumberField(row, 'CapacityType') === BILLING_MONTHLY_CAPACITY_TYPE
+  const size = meterPreciseField(row, 'CycleCapacitySize') || meterPreciseField(row, 'CapacitySize')
+  const hasCycleRemain = row.CycleCapacityRemain !== undefined || row.CycleCapacityRemainPrecise !== undefined
+  const remain = hasCycleRemain ? meterPreciseField(row, 'CycleCapacityRemain') : meterPreciseField(row, 'CapacityRemain')
+  const cappedRemain = remain < 0 ? 0 : remain
+  const cycleEndMs = timeToMs(row.CycleEndTime)
+  // A monthly package never "expires" — it resets; a one-off package expires.
+  const expiresAtMs = monthly ? undefined : timeToMs(row.ExpiredTime) ?? cycleEndMs
+  const refreshAtMs = monthly ? (cycleEndMs === undefined ? undefined : cycleEndMs + 1000) : undefined
+  // An exhausted / already expired one-off package adds nothing and must not become a row.
+  if (!monthly && (cappedRemain <= 0 || (expiresAtMs !== undefined && expiresAtMs <= nowMs))) return undefined
+  return {
+    package: {
+      packageName: typeof row.PackageName === 'string' ? row.PackageName : '(unnamed)',
+      remain: cappedRemain,
+      size,
+      monthly,
+      ...refreshAtMs === undefined ? {} : { refreshAtMs },
+      ...expiresAtMs === undefined ? {} : { expiresAtMs },
+    },
+    cappedRemain,
+    expiresAtMs,
+  }
+}
+
+/**
+ * Query one account's REAL remaining credit from the upstream billing meter.
+ *
+ * Endpoint, headers and body are the desktop connector's (`fetchCredits`): the pool file's
+ * cached `credits` only describes the moment of the last sign-in, so a quota panel built on
+ * it alone keeps showing stale numbers after every use.
+ *
+ * Never throws: a per-account failure answers `{ ok: false, error }` so a quota sweep can
+ * report one broken account without losing the others.
+ *
+ * @param {object} account account with at least an `accessToken` (region/domain optional)
+ * @param {{ fetchImpl?: Function }} [options]
+ * @returns {Promise<object>}
+ */
+export async function fetchWorkbuddyAccountCredits(account, { fetchImpl } = {}) {
+  const source = isPlainObject(account) ? account : {}
+  const accessToken = vaultString(source.accessToken)
+  const accountId = vaultString(source.accountId)
+  if (accessToken === undefined) {
+    return { ok: false, accountId: accountId ?? null, error: '账号没有 accessToken，无法查询实时额度' }
+  }
+  const doFetch = resolveFetch(fetchImpl)
+  if (!doFetch) {
+    return { ok: false, accountId: accountId ?? null, error: 'this Node runtime has no global fetch(); pass fetchImpl' }
+  }
+
+  const { region, base } = billingBaseOf(source)
+  const domain = vaultString(source.domain)
+  const headers = {
+    Authorization: `Bearer ${accessToken}`,
+    'Content-Type': 'application/json',
+    Accept: 'application/json',
+  }
+  if (domain !== undefined) headers['X-Domain'] = domain
+
+  const now = new Date()
+  const body = {
+    PageNumber: 1,
+    PageSize: 100,
+    ProductCode: 'p_tcaca',
+    Status: [0, 3],
+    PackageEndTimeRangeBegin: billingClock(now),
+    PackageEndTimeRangeEnd: billingClock(new Date(now.getTime() + BILLING_METER_WINDOW_MS)),
+  }
+
+  const meta = { accountId: accountId ?? null, region, base }
+  let response
+  try {
+    response = await doFetch(`${base}${BILLING_METER_PATH}`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(body),
+      signal: timeoutSignal(),
+    })
+  } catch (error) {
+    return { ok: false, ...meta, error: `无法连接 ${base} 查询额度（${messageOf(error)}）` }
+  }
+
+  const document = await readJson(response)
+  if (document === undefined) {
+    return { ok: false, ...meta, error: `额度服务返回了非 JSON 响应（http ${response.status}）` }
+  }
+  const code = typeof document.code === 'number' ? document.code : 0
+  if (!response.ok || code !== 0) {
+    const reason = firstString(document, ['msg', 'message', 'Message', 'error'])
+    return {
+      ok: false,
+      ...meta,
+      code,
+      httpStatus: response.status,
+      error: `额度查询失败（http ${response.status}${code === 0 ? '' : `, code ${code}`}${reason === '' ? '' : `, ${reason}`}）`,
+    }
+  }
+
+  // Envelope: data.Response.Data.Accounts — one row per purchased package.
+  const data = envelopeData(document)
+  const responseWrapper = objectOrUndefined(data.Response) || {}
+  const inner = objectOrUndefined(responseWrapper.Data) || {}
+  const rows = Array.isArray(inner.Accounts) ? inner.Accounts : []
+
+  const nowMs = Date.now()
+  const packages = []
+  let total = 0
+  let expiringSoon = 0
+  let nearestExpiryMs
+  for (const row of rows) {
+    if (!isPlainObject(row)) continue
+    const parsed = meterPackageOf(row, nowMs)
+    if (!parsed) continue
+    total += parsed.cappedRemain
+    if (parsed.expiresAtMs !== undefined) {
+      if (nearestExpiryMs === undefined || parsed.expiresAtMs < nearestExpiryMs) nearestExpiryMs = parsed.expiresAtMs
+      if (parsed.expiresAtMs - nowMs <= BILLING_EXPIRING_SOON_MS) expiringSoon += parsed.cappedRemain
+    }
+    packages.push(parsed.package)
+  }
+
+  return {
+    ok: true,
+    ...meta,
+    atMs: nowMs,
+    total,
+    packages,
+    packageCount: packages.length,
+    expiringSoon,
+    ...nearestExpiryMs === undefined ? {} : { nearestExpiryMs },
+  }
+}
+
 // ---------- Trae local-client credential sync ----------
 
 // Salt halves the Trae client XORs together before deriving the AES key. Values are the

@@ -16,11 +16,15 @@ import vm from 'node:vm'
 
 import {
   decryptTraeStorageValue,
+  fetchWorkbuddyAccountCredits,
   openExternalUrl,
   readLocalTraeDesktopLogins,
+  readWorkbuddyVaultAccounts,
   traeSyncDesktop,
   workbuddyOAuthPoll,
   workbuddyOAuthStart,
+  workbuddyVaultAccountId,
+  writeWorkbuddyVaultEntry,
 } from '../src/accounts/connector-auth.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
@@ -794,6 +798,292 @@ async function testPanelAndServerContract() {
   ok('accountsOpenBrowser returns browserOpened (boolean) plus browserError on failure')
 }
 
+// ---------- 5. WorkBuddy credential vault + real-time credits ----------
+
+function expectedVaultId(stable) {
+  return createHash('sha256').update(`workbuddy\0${stable}`).digest('hex').slice(0, 24)
+}
+
+async function testWorkbuddyVault() {
+  step('5. WorkBuddy vault: account id, atomic write (expiresAt in seconds), read-back, live credits, save -> vault')
+
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'acm-wb-vault-'))
+  try {
+    const dshHome = path.join(root, 'dsh-home')
+    fs.mkdirSync(dshHome, { recursive: true })
+
+    // -- a) the account id the desktop connector derives too --
+    const accountId = workbuddyVaultAccountId({ uin: '123456', uid: 'uid-test-1', nickname: '测试账号' })
+    assert(accountId === expectedVaultId('123456'), 'uin is the identity seed (it outranks uid/nickname)')
+    assert(workbuddyVaultAccountId({ uin: '', uid: 'uid-1' }) === expectedVaultId('uid-1'), 'an EMPTY uin falls through to uid')
+    assert(workbuddyVaultAccountId({ uin: undefined, uid: 'uid-1' }) === expectedVaultId('uid-1'), 'an undefined uin falls through to uid')
+    assert(workbuddyVaultAccountId({ uid: 'uid-1', nickname: 'nick' }) === expectedVaultId('uid-1'), 'uid outranks nickname')
+    assert(workbuddyVaultAccountId({}) === expectedVaultId('unknown'), 'no identity at all seeds "unknown"')
+    assert(/^[0-9a-f]{24}$/.test(accountId), 'the id is 24 hex chars, i.e. a safe path segment')
+    ok('workbuddyVaultAccountId hashes "workbuddy\\0" + (uin -> uid -> nickname -> unknown), sliced to 24 hex')
+
+    // -- b) atomic write, in the document shape the connector parses --
+    const expiresAtMs = Date.now() + 28 * 86400e3
+    const refreshExpiresAtMs = expiresAtMs + 30 * 86400e3
+    const account = {
+      accessToken: 'at-vault-abcdefghijklmnop',
+      refreshToken: 'rt-vault-abcdefghijklmnop',
+      expiresAtMs,
+      refreshExpiresAtMs,
+      uid: 'uid-test-1',
+      nickname: '测试账号',
+      uin: '123456',
+      enterpriseId: 'ent-9',
+      domain: 'www.workbuddy.ai',
+      region: 'cn',
+    }
+    const written = writeWorkbuddyVaultEntry({ dshHome, region: 'cn', account })
+    assert(written.ok === true && written.accountId === accountId, 'the write reports the derived account id')
+    const cnFile = path.join(dshHome, 'workbuddy-vault', 'cn', `${accountId}.json`)
+    assert(written.file === cnFile, 'the entry lands in <dshHome>/workbuddy-vault/cn/<id>.json')
+    assert(fs.existsSync(cnFile), 'the vault file exists')
+    const document = JSON.parse(fs.readFileSync(cnFile, 'utf8'))
+    assert(document.version === 1, 'the document carries version 1')
+    assert(document.accountId === accountId, 'the document repeats its account id')
+    assert(typeof document.refreshedAtMs === 'number' && document.refreshedAtMs > 0, 'refreshedAtMs is a local write timestamp')
+    assert(document.auth.accessToken === account.accessToken, 'accessToken written')
+    assert(document.auth.refreshToken === account.refreshToken, 'refreshToken written')
+    assert(document.auth.expiresAt === Math.floor(expiresAtMs / 1000), 'expiresAt is written in SECONDS (the desktop parser expects seconds)')
+    assert(document.auth.expiresAt < 1e12, 'expiresAt cannot be mistaken for epoch ms')
+    assert(document.auth.refreshExpiresAt === Math.floor(refreshExpiresAtMs / 1000), 'refreshExpiresAt is in seconds too')
+    assert(document.auth.domain === 'www.workbuddy.ai', 'domain kept in auth (the connector forwards it as X-Domain)')
+    assert(document.account.uid === 'uid-test-1', 'uid written')
+    assert(document.account.nickname === '测试账号', 'nickname written')
+    assert(document.account.uin === '123456', 'uin written')
+    assert(document.account.enterpriseId === 'ent-9', 'enterpriseId written')
+    assert(!fs.readdirSync(path.join(dshHome, 'workbuddy-vault', 'cn')).some((name) => name.endsWith('.tmp')), 'no temp file is left behind')
+
+    const second = writeWorkbuddyVaultEntry({
+      dshHome,
+      region: 'cn',
+      account: { ...account, refreshExpiresAtMs: undefined },
+    })
+    assert(second.file === cnFile, 'a re-login of the same account overwrites its entry instead of duplicating it')
+    const secondDocument = JSON.parse(fs.readFileSync(second.file, 'utf8'))
+    assert(!('refreshExpiresAt' in secondDocument.auth), 'no refreshExpiresAt key when the refresh lifetime is unknown')
+    ok('writeWorkbuddyVaultEntry writes atomically with expiresAt/refreshExpiresAt in seconds and one file per account')
+
+    // -- c) read back, ignoring the vault's bookkeeping / transient siblings --
+    const globalId = workbuddyVaultAccountId({ uid: 'uid-global' })
+    writeWorkbuddyVaultEntry({ dshHome, region: 'global', account: { accessToken: 'at-global-abcdefghijkl', uid: 'uid-global', region: 'global' } })
+    assert(fs.existsSync(path.join(dshHome, 'workbuddy-vault', 'global', `${globalId}.json`)), 'region=global writes into workbuddy-vault/global')
+    fs.writeFileSync(path.join(dshHome, 'workbuddy-vault', 'cn', '.dismissed.json'), JSON.stringify({ dismissed: ['x'] }), 'utf8')
+    fs.writeFileSync(path.join(dshHome, 'workbuddy-vault', 'cn', `${accountId}.json.abc123.tmp`), '{}', 'utf8')
+
+    const readBack = readWorkbuddyVaultAccounts({ dshHome })
+    assert(readBack.ok === true, 'a clean vault reads without errors')
+    assert(readBack.accounts.length === 2, 'both regional entries are read and the decoys are ignored')
+    const cnRow = readBack.accounts.find((row) => row.accountId === accountId)
+    assert(cnRow, 'the cn account is read back')
+    assert(cnRow.region === 'cn' && cnRow.source === 'vault', 'region and source recorded')
+    assert(cnRow.accessToken === account.accessToken, 'the token is available to the server (needed for the meter call)')
+    assert(cnRow.uid === 'uid-test-1' && cnRow.nickname === '测试账号' && cnRow.uin === '123456', 'identity recovered')
+    assert(cnRow.domain === 'www.workbuddy.ai', 'domain recovered')
+    assert(cnRow.expiresAtMs === Math.floor(expiresAtMs / 1000) * 1000, 'the seconds on disk come back as epoch ms')
+    assert(!readBack.accounts.some((row) => row.accountId === 'dismissed'), '.dismissed.json is never a credential')
+    const globalRow = readBack.accounts.find((row) => row.accountId === globalId)
+    assert(globalRow && globalRow.region === 'global', 'the global-region entry is read too')
+    ok('readWorkbuddyVaultAccounts reads cn+global, skips dot files and .tmp siblings, converts seconds back to ms')
+
+    // -- d) the real-time meter call (mock fetch: no network) --
+    const dayMs = 86400e3
+    const nowMs = Date.now()
+    const cycleEndMs = Date.parse(new Date(nowMs + 12 * dayMs).toISOString())
+    const billingDocument = {
+      code: 0,
+      msg: 'ok',
+      data: {
+        Response: {
+          Data: {
+            Accounts: [
+              {
+                PackageName: '月包 1000',
+                CapacityType: 4, // monthly cycle
+                CycleCapacitySize: 1000,
+                CycleCapacitySizePrecise: '1000',
+                CycleCapacityRemain: 251, // rounded field: the precise one must win
+                CycleCapacityRemainPrecise: '250.75',
+                CycleEndTime: new Date(cycleEndMs).toISOString(),
+              },
+              {
+                PackageName: '一次性 500',
+                CapacityType: 1, // one-off package
+                CapacitySizePrecise: '500',
+                CapacityRemain: 340,
+                CapacityRemainPrecise: '340.25',
+                ExpiredTime: nowMs + 10 * dayMs,
+              },
+              {
+                PackageName: '即将到期',
+                CapacityType: 1,
+                CapacitySize: 20,
+                CapacityRemain: 10,
+                ExpiredTime: nowMs + 2 * dayMs,
+              },
+              {
+                PackageName: '已用完',
+                CapacityType: 1,
+                CapacitySize: 40,
+                CapacityRemain: 0,
+                ExpiredTime: nowMs + 9 * dayMs,
+              },
+              {
+                PackageName: '已过期',
+                CapacityType: 1,
+                CapacitySize: 40,
+                CapacityRemain: 40,
+                ExpiredTime: nowMs - dayMs,
+              },
+            ],
+          },
+        },
+      },
+    }
+    const billingCalls = []
+    const fetchImpl = async (url, init = {}) => {
+      billingCalls.push({ url, init })
+      return jsonResponse(billingDocument)
+    }
+
+    const credits = await fetchWorkbuddyAccountCredits(cnRow, { fetchImpl })
+    assert(credits.ok === true, 'the meter answer parses: ' + (credits.error || ''))
+    assert(billingCalls.length === 1, 'exactly one meter request')
+    const call = billingCalls[0]
+    assert(call.url === 'https://www.codebuddy.cn/v2/billing/meter/get-user-resource', 'a cn account hits the CN billing base')
+    assert(call.init.method === 'POST', 'the meter endpoint is a POST')
+    assert(call.init.headers.Authorization === `Bearer ${account.accessToken}`, 'Authorization: Bearer <accessToken>')
+    assert(call.init.headers['Content-Type'] === 'application/json', 'Content-Type: application/json')
+    assert(call.init.headers.Accept === 'application/json', 'Accept: application/json')
+    assert(call.init.headers['X-Domain'] === 'www.workbuddy.ai', 'X-Domain is forwarded when the account carries a domain')
+    const body = JSON.parse(call.init.body)
+    assert(body.PageNumber === 1 && body.PageSize === 100, 'paging matches the desktop client (1 / 100)')
+    assert(body.ProductCode === 'p_tcaca', 'ProductCode is p_tcaca')
+    assert(Array.isArray(body.Status) && body.Status.join(',') === '0,3', 'Status is [0, 3]')
+    assert(
+      /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(body.PackageEndTimeRangeBegin),
+      'the meter window is formatted "YYYY-MM-DD HH:mm:ss": ' + body.PackageEndTimeRangeBegin,
+    )
+    assert(
+      Date.parse(body.PackageEndTimeRangeEnd.replace(' ', 'T')) > Date.parse(body.PackageEndTimeRangeBegin.replace(' ', 'T')),
+      'the window end is after its begin',
+    )
+    assert(credits.total === 601, 'precise decimals kept, exhausted/expired one-off packages dropped: ' + credits.total)
+    assert(credits.packages.length === 3, 'three usable packages survive')
+    const monthly = credits.packages.find((pkg) => pkg.monthly)
+    assert(monthly && monthly.packageName === '月包 1000', 'the monthly package is recognised (CapacityType 4)')
+    assert(monthly.remain === 250.75 && monthly.size === 1000, 'the monthly package keeps its PRECISE remain and size')
+    assert(monthly.refreshAtMs === cycleEndMs + 1000, 'a monthly package reports a refresh time one second after the cycle ends')
+    assert(monthly.expiresAtMs === undefined, 'a monthly package never counts as expiring')
+    const oneOff = credits.packages.find((pkg) => pkg.packageName === '一次性 500')
+    assert(oneOff && oneOff.remain === 340.25 && oneOff.size === 500, 'a one-off package keeps its precise remain and size')
+    assert(oneOff.expiresAtMs === nowMs + 10 * dayMs, 'a one-off package carries its absolute expiry')
+    assert(credits.expiringSoon === 10, 'only the package inside the 3-day window counts towards expiringSoon')
+    assert(credits.nearestExpiryMs === nowMs + 2 * dayMs, 'nearestExpiryMs is the earliest one-off expiry')
+    assert(credits.accountId === accountId && credits.region === 'cn', 'the result names the account and region it queried')
+    ok('fetchWorkbuddyAccountCredits parses data.Response.Data.Accounts: precise decimals, monthly vs one-off, expiringSoon/nearestExpiryMs')
+
+    await fetchWorkbuddyAccountCredits({ accessToken: 'at-global-abcdefghijkl', region: 'global' }, { fetchImpl })
+    assert(
+      billingCalls[1].url === 'https://www.workbuddy.ai/v2/billing/meter/get-user-resource',
+      'a global account hits the international billing base',
+    )
+    assert(billingCalls[1].init.headers['X-Domain'] === undefined, 'no X-Domain header when the account has no domain')
+    await fetchWorkbuddyAccountCredits({ accessToken: 'at-domain-only', domain: 'www.workbuddy.ai' }, { fetchImpl })
+    assert(billingCalls[2].url.startsWith('https://www.workbuddy.ai/'), 'a workbuddy domain without a region is treated as global')
+    ok('the billing base follows the region (cn / global), with the domain as the fallback signal')
+
+    const tokenless = await fetchWorkbuddyAccountCredits({ accountId: 'no-token' }, { fetchImpl })
+    assert(tokenless.ok === false && /accessToken/.test(tokenless.error), 'an account without a token is refused')
+    assert(billingCalls.length === 3, 'no request is sent for a token-less account')
+    const refused = await fetchWorkbuddyAccountCredits({ accessToken: 'at-refused' }, {
+      fetchImpl: async () => jsonResponse({ code: 12151, msg: 'not choose login account', data: {} }),
+    })
+    assert(refused.ok === false && /12151/.test(refused.error), 'a non-zero upstream code is an error, not an empty quota')
+    const broken = await fetchWorkbuddyAccountCredits({ accessToken: 'at-broken' }, {
+      fetchImpl: async () => { throw new Error('ECONNRESET') },
+    })
+    assert(broken.ok === false && /ECONNRESET/.test(broken.error), 'a network failure is reported, never thrown')
+    ok('fetchWorkbuddyAccountCredits never throws: missing token / upstream refusal / network failure are all per-account errors')
+
+    // -- e) neon_dsh_state accountsSaveCredential must ALSO write the connector's vault --
+    const serverRoot = path.join(root, 'server')
+    const routesDir = path.join(serverRoot, 'routes')
+    const dataDir = path.join(serverRoot, 'data')
+    const serverHome = path.join(serverRoot, 'dsh-home')
+    const userHome = path.join(serverRoot, 'user-home')
+    for (const dir of [routesDir, dataDir, serverHome, userHome]) fs.mkdirSync(dir, { recursive: true })
+    for (const file of ['channels.json', 'apikey.yml', 'account.yml']) {
+      fs.copyFileSync(path.join(pluginRoot, 'routes', file), path.join(routesDir, file))
+    }
+    const savedAccount = {
+      route: 'workbuddy',
+      accountId: 'wb_vaultsave',
+      uid: 'uid-save-1',
+      nickname: '落盘账号',
+      uin: '778899',
+      region: 'cn',
+      accessToken: 'at-save-abcdefghijklmnop',
+      refreshToken: 'rt-save-0123456789',
+      expiresAtMs: Date.now() + 3600e3,
+      domain: 'www.codebuddy.cn',
+    }
+    const session = await runServerSession({
+      fixtures: {
+        root: serverRoot,
+        routesDir,
+        dataDir,
+        dshHome: serverHome,
+        home: userHome,
+        appData: path.join(serverRoot, 'AppData'),
+      },
+      requests: [
+        {
+          id: 1,
+          method: 'initialize',
+          params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'wb-vault-test', version: '1.0' } },
+        },
+        {
+          id: 2,
+          method: 'tools/call',
+          params: {
+            name: 'neon_dsh_state',
+            arguments: { action: 'accountsSaveCredential', route: 'workbuddy', credential: JSON.stringify(savedAccount) },
+          },
+        },
+      ],
+    })
+    assert(session.exit && session.exit.code === 0, 'server.mjs exited cleanly: ' + JSON.stringify(session.exit) + '\n' + session.stderr.slice(-2000))
+    resultOf(session, 1)
+    const savedResult = resultOf(session, 2)
+    assert(savedResult.isError === false, 'accountsSaveCredential accepted the account: ' + textOf(savedResult))
+
+    const savedVaultId = workbuddyVaultAccountId(savedAccount)
+    const savedVaultFile = path.join(serverHome, 'workbuddy-vault', 'cn', `${savedVaultId}.json`)
+    assert(fs.existsSync(savedVaultFile), 'the credential save ALSO wrote workbuddy-vault/cn/<id>.json')
+    assert(savedResult.structuredContent.vaultFile === savedVaultFile, 'the tool result names the vault file it wrote')
+    assert(savedResult.structuredContent.vaultAccountId === savedVaultId, 'the tool result names the derived account id')
+    const savedDocument = JSON.parse(fs.readFileSync(savedVaultFile, 'utf8'))
+    assert(savedDocument.version === 1 && savedDocument.accountId === savedVaultId, 'the vault document uses the shared format')
+    assert(savedDocument.auth.expiresAt === Math.floor(savedAccount.expiresAtMs / 1000), 'the vault copy stores expiresAt in seconds')
+    assert(savedDocument.auth.accessToken === savedAccount.accessToken, 'the vault copy carries the token')
+    assert(savedDocument.account.uin === '778899' && savedDocument.account.uid === 'uid-save-1', 'the identity block is written')
+    assert(fs.existsSync(path.join(serverHome, '.workbuddy-pool.cn.json')), 'the pool file is still written (existing behaviour kept)')
+    const connectorView = readWorkbuddyVaultAccounts({ dshHome: serverHome })
+    assert(
+      connectorView.accounts.some((row) => row.accountId === savedVaultId && row.accessToken === savedAccount.accessToken),
+      'the vault read the connector performs now finds the new account',
+    )
+    ok('accountsSaveCredential writes the pool file AND the shared vault entry dsh-connect-workbuddy scans')
+  } finally {
+    cleanup(root)
+  }
+}
+
 // ---------- runner ----------
 
 async function main() {
@@ -803,6 +1093,7 @@ async function main() {
     ['Trae local client sync', testTraeSync],
     ['server.mjs stdio integration', testServerStdio],
     ['panel / server contract', testPanelAndServerContract],
+    ['WorkBuddy vault + live credits', testWorkbuddyVault],
   ]
   for (const [name, fn] of cases) {
     try {
