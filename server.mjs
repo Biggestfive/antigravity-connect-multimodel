@@ -65,7 +65,7 @@ const PROTOCOL_VERSION = '2025-06-18'
 const PANEL_PATH = resolveEnvPath(process.env.NEON_DSH_PANEL_HTML, path.join(__dirname, 'resources', 'panel.html'))
 const UI_RESOURCE_URI = 'ui://antigravity-connect-multimodel/panel.html'
 const RESOURCE_MIME = 'text/html;profile=mcp-app'
-const SERVER_INFO = { name: 'antigravity-connect-multimodel', version: '1.5.0' }
+const SERVER_INFO = { name: 'antigravity-connect-multimodel', version: '1.7.0' }
 const STATE_FILE = path.join(DATA_DIR, 'panel-state.json')
 const CHANNELS_FILE = path.join(ROUTES_DIR, 'channels.json')
 const MAX_HISTORY = 30

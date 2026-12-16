@@ -2,77 +2,115 @@
 
 [中文](./README.md) | **English**
 
-> **Decision-Execution Multi-Model Orchestrator Plugin (Antigravity Plugin + MCP Server + MCP Apps UI)**
+> **Decision-Execution Multi-Model Orchestration Plugin (Antigravity Plugin + MCP Server + MCP Apps UI)**
 >
-> The primary Antigravity model handles architecture planning, task breakdown, code auditing, and verification, while a local MCP Server dispatches coding tasks via DeepSeek Harness (`dsh headless`) and multi-platform connectors (WorkBuddy / QwenWork / Trae / Doubao / DeepSeek Official) — supporting both **single-agent coding** and **cross-channel parallel subagents**.
+> The primary Antigravity chat model handles architecture planning, task breakdown, code auditing, and acceptance; a local MCP Server dispatches DeepSeek Harness (`dsh headless`) and multi-platform connectors (WorkBuddy / QwenWork / Trae / Doubao / DeepSeek Official, etc.) — supporting both **solo coding** and **cross-channel multi-model parallel subagents**.
+>
+> Since v1.7.0 the plugin also runs on machines with **no DSH desktop app and no DSH source checkout**: `@deepseek-ai/dsh` is bundled, and credentials go to `${PLUGIN_DATA}/dsh-home`. When a DSH desktop install is present, its configuration and account pool are reused automatically.
 
 ## Key Features
 
-- **Config-Driven Multi-Channel Routing**: Register routes, priorities, and model catalogs centrally in `routes/channels.json`. Prioritizes free or non-official quotas by default to avoid unintentionally consuming official API balance.
-- **Cross-Channel Parallel Subagents (`deepseek_parallel`)**: Launch up to 8 concurrent subagents across different routes/models to divide modules (backend, frontend, tests, docs), with exclusive writable path constraints (`allowPaths`) and **automatic cross-subagent file conflict detection**.
-- **MCP Apps Visual Sidebar / Full-Page Panel (`multimodel_panel`)**:
-  - **Real-Time Multi-Account Quota Dashboard**: Live quota aggregation for WorkBuddy (desktop or headless CLI), QwenWork (cn/intl), Trae (multi-account), Doubao (zero-inference direct check), and official DeepSeek balance.
-  - **Headless Model Management (`deepseek_manage_models`)**: Search and toggle candidate models from `lastCatalog` directly back into local routes without opening the desktop app.
-  - **One-Click Parameter Overrides**: Toggle context window overrides (temporary overlay) and `reasoningEffort` via pill buttons, persisted per `route::model`.
-  - **Connector Version Check & One-Click Update (`deepseek_connectors`)**: Query the npm registry for newer connector versions and upgrade/sync in one click.
-  - **Dispatch History & Rework Resume**: Persists the latest 30 dispatch records (subagent role, duration, changed files) under `${PLUGIN_DATA}` with one-click `sessionId` autofill for rework.
-- **Compatibility & Engineering Guardrails**: Dynamic future MCP protocol version negotiation, automatic fallback for unexpanded `${PLUGIN_*}` variables, Windows process-tree timeout cleanup (`taskkill /T /F`), accurate Git change detection, and automatic log/backup rotation.
+- **Unified Multi-Channel Routing (config-driven)**: Register channels, priorities, and model catalogs centrally in `routes/channels.json`. Non-official / free quotas are consumed first by default, so official API balance is not spent by accident.
+- **Cross-Channel Parallel Subagents (`deepseek_parallel`)**: Launch up to 8 concurrent subagents across different channels and models in a single call, splitting work by module (backend, frontend, tests, docs), with exclusive writable path constraints (`allowPaths`) and **automatic cross-subagent file conflict detection**.
+- **Standalone, Cross-Platform Operation without DSH**: The worker bridge and route sync are cross-platform Node.js runners (`scripts/dsh-worker.mjs` / `scripts/sync-routes.mjs`), with same-named `.ps1` wrappers kept for compatibility, so Windows / macOS / Linux behave identically. When no DSH desktop install is found, a standalone credential directory is initialized on demand at `${PLUGIN_DATA}/dsh-home`, where PATs, API keys, and their `.env` are written — no more failures from a missing `~/.dsh`. When a desktop install is detected, its config, login state, and account pool are reused seamlessly.
+- **Async Dispatch beyond the 3-Minute Timeout**: `deepseek_code` and `deepseek_parallel` accept `async: true` and return a `jobId` immediately. Track or stop the job with `multimodel_jobs`: `wait` (120s by default, 150s max, repeatable in segments) / `status` / `result` / `cancel`. This sidesteps the host's 180s per-call MCP timeout, so long tasks can use the worker's full 10-minute budget.
+- **Automatic 402 / 429 Failover**: If the worker's first turn ends with `toolCalls === 0` and hits insufficient credits (402), rate limiting (429), or 502/503, it retries the equivalent model on another channel following `fallback` order or `autoFallback: true` (on by default). Failover stops as soon as tool calls or file changes have occurred. Switching only happens between non-official, `autoEligible` channels — official paid channels are never used as an implicit fallback.
+- **Third-Party API Onboarding with Model Scanning**: Supports four protocols — OpenAI Chat (`openai-completions`), OpenAI Responses (`openai-responses`), Anthropic Messages (`anthropic-messages`), and Google Gemini (`google-generative-ai`). After entering a Base URL and key, candidate models are scanned from `/models`; each model can be enabled or disabled individually, with context window and reasoning effort adjustable. The server enforces it strictly: **only models the user has enabled can be dispatched**.
+- **Three-Role Orchestration Presets (plan / execute / review)**: Via the `multimodel_orchestration` tool or the sidebar preset cards, bind default models to the planner, executor, and reviewer stages. Five built-in presets — "Autonomous Architecture (auto)", "Flagship Balanced", "Fast & Credit-Saving", "Full-Stack Frontend", and "Zero-Credit Free" — or let the primary model orchestrate dynamically. Presets only define default bindings: `deepseek_code` / `deepseek_parallel` never apply them implicitly, so the primary model must pass `route` / `model` explicitly.
+- **5-Tab Visual Panel (`multimodel_panel`)**:
+  - **Dispatch**: Channel and model pills, three-role presets, context window and reasoning effort overrides — dispatch from the conversation or run directly inside the panel.
+  - **Live Tasks**: Progress, elapsed time, and status for running tasks, with one-click abort (reclaims the whole process tree).
+  - **Quota & Usage**: Live aggregation for WorkBuddy, QwenWork (cn/intl), Trae, Doubao, and official balance, plus usage delta statistics.
+  - **Models & Accounts**: Per-model toggles and parameter tuning across every channel catalog, third-party API onboarding, and desktop-free sign-in with a QwenWork PAT or DeepSeek API key.
+  - **Connectors**: Compare the local version against the latest npm release, upgrade in one click, and re-sync routes automatically.
+- **Engineering Guardrails**: Dynamic negotiation of future MCP protocol versions, automatic fallback for unexpanded `${PLUGIN_*}` variables, Windows process-tree timeout cleanup (`taskkill /T /F`), accurate Git change detection, and automatic log and backup rotation.
 
 ## Architecture Overview
 
 ```text
-Antigravity (Primary Model: Plan / Audit / Verify)  <--->  MCP Apps Panel (resources/panel.html)
-                          │
-                          │ JSON-RPC (stdio / postMessage)
-                          ▼
-                  MCP Server (server.mjs)
-    ┌─────────────────┼─────────────────┬──────────────────┐
-    │ deepseek_models │ deepseek_quota  │ deepseek_parallel│ deepseek_connectors
-    │ deepseek_code   │ manage_models   │ sync_routes      │ multimodel_panel
-    └─────────────────┴─────────────────┴──────────────────┘
-                          │
-                          ▼
-              Worker Bridge (scripts/dsh-worker.ps1)
-                          │  --profile headless --patch <route>.yml --json
-                          ▼
-             DeepSeek Harness CLI (dsh) + Channel Connectors
-          (WorkBuddy · QwenWork · Trae · Doubao · Official API)
+Antigravity (Primary Model: Plan / Audit / Verify)  <--->  MCP Apps Sidebar Panel (resources/panel.html)
+                     │
+                     │ JSON-RPC (stdio / postMessage)
+                     ▼
+             MCP Server (server.mjs)
+   ├─ Dispatch & orchestration  deepseek_code · deepseek_parallel · multimodel_orchestration
+   ├─ Jobs & quota              multimodel_jobs · deepseek_quota · deepseek_accounts
+   └─ Routing & panel           deepseek_models · deepseek_sync_routes · deepseek_manage_models
+                                · deepseek_connectors · multimodel_panel
+                     │
+                     │  Route overlay: routes/<route>.yml
+                     │  (generated/repaired by scripts/sync-routes.mjs, same-named .ps1 kept)
+                     ▼
+   Cross-Platform Worker Bridge (scripts/dsh-worker.mjs, scripts/dsh-worker.ps1 kept)
+                     │  --profile headless --patch <route>.yml --json
+                     ▼
+     DSH CLI (bundled @deepseek-ai/dsh, or external DSH_ROOT)
+                     │
+       ┌─────────────┴──────────────┐
+       ▼                            ▼
+  Official / Connector          Third-Party API
+  WorkBuddy · QwenWork          OpenAI Chat / Responses
+  Trae · Doubao · DeepSeek      Anthropic Messages · Gemini
 ```
 
-## Quick Start (Windows)
+Route sync is handled by `scripts/sync-routes.mjs`: with a desktop install it copies connector configuration from `cordis.patch.yml` and rewrites paths to absolute `file:///` form; without one it locates connector packages directly in the plugin's bundled `node_modules` and generates or repairs `routes/<route>.yml`, preserving the `- insert:` structure and the file header and footer.
+
+## Quick Start
 
 ### Prerequisites
 
 - Node.js >= 20 (24+ recommended)
 - [Antigravity](https://antigravity.google) installed
-- Local DeepSeek Harness (`dsh` CLI) and desired connector plugins installed
+- No pre-installed DeepSeek Harness required: `npm install` also installs `@deepseek-ai/dsh` and the connectors (listed under `optionalDependencies`)
 
-### One-Line Install
+### Fresh Environment without DSH (Standalone Mode)
 
 ```powershell
 git clone https://github.com/Biggestfive/antigravity-connect-multimodel.git
 cd antigravity-connect-multimodel
+.\scripts\install.ps1
+```
+
+`install.ps1` no longer requires `-DshRoot` / `-DesktopHome`: when omitted, default paths are probed, a missing `~/.dsh` selects standalone mode, and the script copies the plugin, generates `mcp_config.json`, installs dependencies, and syncs `routes/<route>.yml` in standalone mode. The standalone credential directory `${PLUGIN_DATA}/dsh-home` is created on demand the first time credentials are written or a task is dispatched.
+
+After installation, restart Antigravity (or refresh MCP Servers in settings) and open the **MultiModel** panel from the sidebar `+` menu or the plugin bar. Any of the following works out of the box, no desktop app needed:
+
+- **QwenWork PAT**: enter a personal access token under "Models & Accounts" (`qwenwork_pat` in `deepseek_accounts`); the credential is written to the standalone credential directory (or `${PLUGIN_DATA}/dsh-home` without a desktop app).
+- **DeepSeek API Key**: enter a key under "Models & Accounts" (`add_apikey` in `deepseek_accounts`); it is written to `<DSH_HOME>/.env` and appears under the `apikey` channel.
+- **Third-Party OpenAI / Anthropic / Gemini APIs**: add a custom channel, enter the Base URL and key, scan `/models`, enable the models you want, and dispatch.
+
+### Existing DSH Desktop Install (Cooperative Mode)
+
+```powershell
 .\scripts\install.ps1 -DshRoot "<path-to-deepseek-harness>" -DesktopHome "<path-to-dsh-home>"
 ```
 
-After installation, restart Antigravity (or refresh MCP Servers in settings) and open the **MultiModel** panel from the sidebar `+` menu or plugin bar.
+If the desktop app uses the default `~/.dsh`, simply run `.\scripts\install.ps1` and it is detected automatically. Existing login state, account pool, and connectors are reused; afterwards, run `deepseek_sync_routes({ discover: true })` or use "Sync Desktop Config" in the panel to discover and register newly installed `dsh-connect-*` connectors.
 
-## Adding New Channels (Zero Code Changes)
+### Other Platforms
 
-- **DSH Desktop Connector Plugins**: Install and sign in to a connector plugin, then click **Sync Desktop Config** in the sidebar (calls `deepseek_sync_routes({ discover: true })`) to auto-discover, register in `routes/channels.json`, and generate route files.
-- **Custom API Channels**: Add an entry to `routes/channels.json` and place the corresponding `routes/<route>.yml` file.
+The install script is PowerShell-based (one-click on Windows); on macOS / Linux, run `npm install` and register `server.mjs` as a stdio MCP server in Antigravity (`command` / `args` / `env` as in `mcp_config.json`). The worker and route sync are pure Node.js and do not depend on PowerShell.
 
-## Smoke Test
+## Extending Channels (Zero Code Changes)
+
+- **New DSH desktop connector plugins**: install and sign in, then click "Sync Desktop Config" in the sidebar (calls `deepseek_sync_routes({ discover: true })`) to auto-discover, register into `routes/channels.json`, and generate route files.
+- **Third-party API channels**: in the panel's "Models & Accounts", enter the Base URL, key, and protocol; after scanning and selecting models, the backend writes `channels.json`, generates `routes/<route>.yml`, and stores the key. Deleting a channel removes both its `channels.json` entry and its route file.
+- **Manual registration**: add an entry to `routes/channels.json` and place the corresponding `routes/<route>.yml` — that is all it takes.
+
+## Test Suites
 
 ```powershell
-npm test
-# or run directly:
-node scripts/smoke-test.mjs
+npm test                  # Basic smoke: MCP handshake, tool registration, resource reads, dry-run dispatch
+npm run test:v17          # v1.7.0 regression: async dispatch and job segmented wait/abort, 402/429/503 failover, "- insert:" route sync, argument tolerance, .ps1 UTF-8 BOM
+npm run test:standalone   # Standalone operation without DSH: standalone sync, dsh-home credentials, add_apikey, worker dry-run
+npm run test:custom-api   # Four third-party protocols scanning, per-model enable guard, channel deletion cleanup
 ```
+
+Tests use local mocks and temporary directories by default and consume no real model quota; the connector check queries the npm registry for the latest version.
 
 ## Contributing
 
-Contributions are welcome! Please read [CONTRIBUTING.md](./CONTRIBUTING.md) before opening a Pull Request.
+Issues and Pull Requests are welcome! See [CONTRIBUTING.md](./CONTRIBUTING.md) for details.
 
 ## License
 
