@@ -62,6 +62,9 @@ export function createConnectorUpdater(deps = {}) {
     resolveConnectorPkgDir,
     withTimeout,
   } = deps
+  // Injectable for offline unit tests; production falls back to the real child_process.spawn.
+  // `spawn` is accepted as an alias so older call sites keep working.
+  const spawnImpl = deps.spawnImpl || deps.spawn || spawn
 
   // ---------- connector version check & update ----------
 
@@ -157,6 +160,73 @@ export function createConnectorUpdater(deps = {}) {
     return __dirname
   }
 
+  // One child-process runner shared by package installs and the sync-routes script, so both paths
+  // have identical timeout / output-capture / error semantics. `spawnFn` can be injected via deps
+  // to simulate an npm ERESOLVE peer conflict without launching a real package manager.
+  function runProcess(command, args, { cwd, shell = false, env = process.env, timeoutMs = 30000, commandLine } = {}) {
+    return new Promise((resolve) => {
+      let child = null
+      try {
+        child = spawnImpl(command, args, {
+          cwd,
+          windowsHide: true,
+          shell,
+          stdio: ['ignore', 'pipe', 'pipe'],
+          env,
+        })
+      } catch (e) {
+        resolve({ ok: false, error: String(e), command: commandLine, cwd })
+        return
+      }
+      let out = ''
+      let err = ''
+      const settle = (extra) => resolve({
+        ok: false,
+        command: commandLine,
+        cwd,
+        stdout: out,
+        stderr: err,
+        stdoutTail: out.slice(-1000),
+        stderrTail: err.slice(-1000),
+        ...extra,
+      })
+      const timer = setTimeout(() => {
+        killProcessTree(child)
+        settle({ ok: false, error: `timed out (${Math.round(timeoutMs / 1000)}s)`, exitCode: null, timedOut: true })
+      }, timeoutMs)
+      child.stdout.on('data', (d) => { out += d.toString('utf8') })
+      child.stderr.on('data', (d) => { err += d.toString('utf8') })
+      child.on('error', (e) => {
+        clearTimeout(timer)
+        settle({ error: String(e) })
+      })
+      child.on('close', (code) => {
+        clearTimeout(timer)
+        resolve({
+          ok: code === 0,
+          exitCode: code,
+          command: commandLine,
+          cwd,
+          stdout: out,
+          stderr: err,
+          stdoutTail: out.slice(-1000),
+          stderrTail: err.slice(-1000),
+        })
+      })
+    })
+  }
+
+  // Shared package-manager runner used for both the initial install and the --force retry, so
+  // spawn is wired up in exactly one place.
+  function runPkgCommand({ pkgMgr, pkgArgs, workDir, timeoutMs }) {
+    return runProcess(pkgMgr, pkgArgs, {
+      cwd: workDir,
+      shell: process.platform === 'win32',
+      timeoutMs,
+      commandLine: `${pkgMgr} ${pkgArgs.join(' ')}`,
+    })
+  }
+
   async function updateConnectors({ packages } = {}) {
     const status = await checkConnectors()
     let targets = Array.isArray(packages) && packages.length
@@ -188,45 +258,38 @@ export function createConnectorUpdater(deps = {}) {
       // 有精确最新版本时直接钉版本号，绕开 pnpm minimumReleaseAge 对 @latest 的静默拦截
       const specs = items.map((item) => item.latestVersion ? `${item.packageName}@${item.latestVersion}` : `${item.packageName}@latest`)
       const pkgMgr = usePnpm ? 'pnpm' : 'npm'
-      const pkgArgs = usePnpm
+      const baseArgs = usePnpm
         ? ['add', '--reporter=append-only', ...specs]
         : ['install', '--no-audit', '--no-fund', ...specs]
-      const cmdLine = `${pkgMgr} ${pkgArgs.join(' ')}`
       const timeoutMs = usePnpm ? 180000 : 120000
-      const res = await new Promise((resolve) => {
-        // Run npm/pnpm directly inside the target dir — no powershell.exe wrapper — so this works
-        // on Windows/macOS/Linux. `shell` is only needed on Windows to resolve the npm.cmd shim.
-        let child = null
-        try {
-          child = spawn(pkgMgr, pkgArgs, {
-            cwd: workDir,
-            windowsHide: true,
-            shell: process.platform === 'win32',
-            stdio: ['ignore', 'pipe', 'pipe'],
-            env: { ...process.env },
-          })
-        } catch (e) {
-          resolve({ ok: false, error: String(e), command: cmdLine, workDir })
-          return
-        }
-        let out = ''
-        let err = ''
-        const timer = setTimeout(() => { killProcessTree(child); resolve({ ok: false, error: `update timed out (${Math.round(timeoutMs / 1000)}s)` }) }, timeoutMs)
-        child.stdout.on('data', (d) => { out += d.toString('utf8') })
-        child.stderr.on('data', (d) => { err += d.toString('utf8') })
-        child.on('error', (e) => { clearTimeout(timer); resolve({ ok: false, error: String(e) }) })
-        child.on('close', (code) => {
-          clearTimeout(timer)
-          resolve({ ok: code === 0, exitCode: code, command: cmdLine, workDir, stdoutTail: out.slice(-1000), stderrTail: err.slice(-1000) })
-        })
-      })
+      // Run npm/pnpm directly inside the target dir — no powershell.exe wrapper — so this works
+      // on Windows/macOS/Linux. `shell` is only needed on Windows to resolve the npm.cmd shim.
+      const runInstall = (pkgArgs) => runPkgCommand({ pkgMgr, pkgArgs, workDir, timeoutMs })
+      const cmdLineFor = (args) => `${pkgMgr} ${args.join(' ')}`
+
+      let res = await runInstall(baseArgs)
+      const initialExitCode = res.exitCode
+      // An upstream connector may pull in a peer that conflicts with the bundled dsh packages;
+      // npm then aborts with ERESOLVE. Retry once with --force so peer dependencies are still
+      // installed. Never use --legacy-peer-deps: that would silently skip the peers required by
+      // @deepseek-ai/dsh-app-boot. pnpm has no ERESOLVE, so only the npm path gets this fallback.
+      const peerConflict = !usePnpm && !res.ok
+        && /ERESOLVE|could not resolve dependency|conflicting peer dependency/i.test(`${res.stderrTail || ''}\n${res.stdoutTail || ''}`)
+      if (peerConflict) {
+        const forcedArgs = [...baseArgs, '--force']
+        res = await runInstall(forcedArgs)
+        res.usedForceFallback = true
+        res.initialExitCode = initialExitCode
+        res.originalCommand = cmdLineFor(baseArgs)
+        res.fallbackReason = 'initial npm install hit an ERESOLVE peer dependency conflict'
+      }
       logs.push(res)
       if (!res.ok) {
         const detail = res.stderrTail || res.error || 'exit ' + res.exitCode
         const lockedHint = /EBUSY|EPERM|ELIFECYCLE|locked|os error 32|另一个程序正在使用此文件|being used by another process/i.test(`${res.stderrTail || ''}\n${res.stdoutTail || ''}`)
           ? '（可能被正在运行的 DSH 桌面端占用文件，请先关闭 DSH 桌面端后重试）'
           : ''
-        return { ok: false, error: `更新失败 (${cmdLine}): ${detail}${lockedHint}`, logs }
+        return { ok: false, error: `更新失败 (${res.command || cmdLineFor(baseArgs)}): ${detail}${lockedHint}`, logs }
       }
     }
 
@@ -245,10 +308,9 @@ export function createConnectorUpdater(deps = {}) {
   // ---------- sync routes ----------
 
   function runSyncRoutes({ dryRun, discover = true } = {}) {
-    return new Promise((resolve) => {
+    return (async () => {
       if (!fs.existsSync(SYNC_SCRIPT)) {
-        resolve({ ok: false, error: `sync script not found: ${SYNC_SCRIPT}` })
-        return
+        return { ok: false, error: `sync script not found: ${SYNC_SCRIPT}` }
       }
       // SYNC_MODE === 'node' uses the bundled cross-platform sync-routes.mjs runner on process.execPath;
       // an explicit NEON_DSH_SYNC_SCRIPT=*.ps1 keeps the PowerShell path.
@@ -263,9 +325,10 @@ export function createConnectorUpdater(deps = {}) {
         if (discover) args.push('-Discover')
         if (dryRun) args.push('-DryRun')
       }
-      const child = spawn(usesNode ? process.execPath : POWER_SHELL, args, {
-        windowsHide: true,
-        stdio: ['ignore', 'pipe', 'pipe'],
+      const res = await runProcess(usesNode ? process.execPath : POWER_SHELL, args, {
+        shell: false,
+        timeoutMs: 30000,
+        commandLine: `${usesNode ? process.execPath : POWER_SHELL} ${args.join(' ')}`,
         env: {
           ...process.env,
           NEON_DSH_DESKTOP_HOME: DESKTOP_HOME,
@@ -275,32 +338,19 @@ export function createConnectorUpdater(deps = {}) {
           NEON_DSH_SYNC_DRY_RUN: dryRun ? '1' : '0',
         },
       })
-      let stdout = ''
-      let stderr = ''
-      const timer = setTimeout(() => { killProcessTree(child) }, 30000)
-      child.stdout.on('data', (d) => { stdout += d.toString('utf8') })
-      child.stderr.on('data', (d) => { stderr += d.toString('utf8') })
-      child.on('error', (err) => {
-        clearTimeout(timer)
-        resolve({ ok: false, error: String(err) })
-      })
-      child.on('close', (code) => {
-        clearTimeout(timer)
-        const trimmed = stdout.trim()
-        let parsed = null
-        if (trimmed) {
-          try { parsed = JSON.parse(trimmed) } catch {
-            const idx = trimmed.indexOf('{')
-            if (idx >= 0) { try { parsed = JSON.parse(trimmed.slice(idx)) } catch {} }
-          }
+      const trimmed = res.stdout.trim()
+      let parsed = null
+      if (trimmed) {
+        try { parsed = JSON.parse(trimmed) } catch {
+          const idx = trimmed.indexOf('{')
+          if (idx >= 0) { try { parsed = JSON.parse(trimmed.slice(idx)) } catch {} }
         }
-        if (parsed && typeof parsed === 'object') {
-          resolve({ ...parsed, exitCode: code, updatedRoutes: listRoutes() })
-        } else {
-          resolve({ ok: false, exitCode: code, error: stderr.trim() || trimmed || 'sync-routes failed' })
-        }
-      })
-    })
+      }
+      if (parsed && typeof parsed === 'object') {
+        return { ...parsed, exitCode: res.exitCode, updatedRoutes: listRoutes() }
+      }
+      return { ok: false, exitCode: res.exitCode, error: res.stderr.trim() || trimmed || res.error || 'sync-routes failed' }
+    })()
   }
 
   return {

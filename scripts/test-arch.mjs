@@ -11,6 +11,7 @@ import fs from 'node:fs'
 import readline from 'node:readline'
 import { fileURLToPath } from 'node:url'
 import { createRouteHealthTracker } from '../src/routes/health-cooldown.mjs'
+import { createConnectorUpdater } from '../src/routes/connector-updater.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const pluginRoot = path.resolve(__dirname, '..')
@@ -327,6 +328,81 @@ function testInstallers() {
   console.log('[OK] 4. Cross-platform install.mjs dryRun & install.ps1 BOM/AST verified')
 }
 
+// Offline unit tests for src/routes/connector-updater.mjs: a mock `spawnImpl` simulates the
+// package manager so no real npm/pnpm process (and no network registry) is ever touched.
+function testConnectorUpdater() {
+  const makeMockSpawn = (outcomes) => {
+    const calls = []
+    let i = 0
+    const spawnImpl = (cmd, args, opts) => {
+      calls.push({ cmd, args, cwd: opts.cwd })
+      // Only npm/pnpm invocations consume scripted outcomes; the sync-routes child is never
+      // spawned because SYNC_SCRIPT points at a non-existent path (early-return fixture).
+      const o = cmd === 'npm' || cmd === 'pnpm' ? (outcomes[i++] || { code: 0, stderr: '' }) : { code: 0 }
+      const listeners = {}
+      // Emit close on a later tick so data handlers fire first, like a real child process.
+      setTimeout(() => listeners.close && listeners.close(o.code), 0)
+      return {
+        stdout: { on: (ev, fn) => { if (ev === 'data') fn(Buffer.from(o.stdout || '')) } },
+        stderr: { on: (ev, fn) => { if (ev === 'data') fn(Buffer.from(o.stderr || '')) } },
+        on: (ev, fn) => { listeners[ev] = fn },
+      }
+    }
+    return { spawnImpl, calls }
+  }
+
+  const makeUpdater = (spawnImpl) => createConnectorUpdater({
+    DESKTOP_HOME: '/tmp/dsh',
+    DESKTOP_PROFILE_DIR: '/tmp/dsh/profile',
+    EFFECTIVE_DSH_HOME: '/tmp/dsh',
+    POWER_SHELL: 'powershell.exe',
+    ROUTES_DIR: '/tmp/dsh/routes',
+    SYNC_SCRIPT: '/tmp/dsh/sync.mjs', // does not exist -> runSyncRoutes returns early, no spawn
+    SYNC_MODE: 'node',
+    __dirname: '/plugin',
+    describeRuntime: () => ({}),
+    killProcessTree: () => {},
+    listRoutes: () => [],
+    loadChannelRegistry: () => ({
+      list: [{ kind: 'connector', route: 'wb', pluginPackage: 'pkg-conn', displayName: 'Conn' }],
+    }),
+    resolveConnectorPkgDir: () => '/plugin/node_modules/pkg-conn',
+    // Return a fake registry response directly so checkConnectors never calls global fetch.
+    withTimeout: async () => ({ version: '9.9.9' }),
+    spawnImpl,
+  })
+
+  return (async () => {
+    // 1) ERESOLVE on the first install -> one --force retry -> overall ok:true with markers.
+    {
+      const { spawnImpl, calls } = makeMockSpawn([
+        { code: 1, stderr: 'npm ERR! ERESOLVE could not resolve dependency peer conflict' },
+        { code: 0, stderr: '' },
+      ])
+      const r = await makeUpdater(spawnImpl).updateConnectors({ packages: ['wb'] })
+      assert(r.ok === true, 'ERESOLVE retry path returns ok:true')
+      assert(calls.length === 2, 'npm invoked exactly twice (initial + retry)')
+      assert(calls[0].cmd === 'npm' && calls[1].cmd === 'npm', 'both invocations use npm')
+      assert(calls[1].args.includes('--force'), 'retry uses --force')
+      assert(!calls[1].args.includes('--legacy-peer-deps'), '--legacy-peer-deps is never used')
+      assert(r.logs[0].usedForceFallback === true, 'final log entry has usedForceFallback')
+      assert(r.logs[0].initialExitCode === 1, 'final log entry records initialExitCode')
+    }
+
+    // 2) A non-peer failure (EBUSY) must NOT trigger the --force fallback; locked hint preserved.
+    {
+      const { spawnImpl, calls } = makeMockSpawn([{ code: 1, stderr: 'EBUSY resource locked' }])
+      const r = await makeUpdater(spawnImpl).updateConnectors({ packages: ['wb'] })
+      assert(r.ok === false, 'EBUSY path reports failure')
+      assert(calls.length === 1, 'no retry for non-peer failures')
+      assert(!r.logs[0].usedForceFallback, 'no force fallback marker on EBUSY')
+      assert(String(r.error).includes('DSH'), 'locked-file hint is preserved')
+    }
+
+    console.log('[OK] 5. Connector updater ERESOLVE -> --force retry & EBUSY no-retry verified')
+  })()
+}
+
 // `--cooldown-unit-only` runs just the dependency-free cooldown unit tests. It is the
 // sandbox-friendly path: no MCP server is spawned, so no piped stdio / named pipes are
 // needed. Plain `node scripts/test-arch.mjs` (npm run test:arch) still runs everything.
@@ -336,12 +412,14 @@ const unitOnly = cliArgs.has('--cooldown-unit-only') || cliArgs.has('--unit-only
 try {
   if (unitOnly) {
     testCooldownUnit()
-    console.log('\nCOOLDOWN UNIT TESTS PASSED!')
+    await testConnectorUpdater()
+    console.log('\nUNIT TESTS PASSED!')
   } else {
     setupFixtures()
     await testPersistenceAndCooldown()
     testCooldownUnit()
     testInstallers()
+    await testConnectorUpdater()
     console.log('\nALL ARCH TESTS PASSED!')
   }
 } catch (err) {
