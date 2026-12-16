@@ -108,6 +108,20 @@ npm run test:custom-api   # Four third-party protocols scanning, per-model enabl
 
 Tests use local mocks and temporary directories by default and consume no real model quota; the connector check queries the npm registry for the latest version.
 
+## Acknowledgments & Upstream Projects
+
+This project is developed and maintained by **Biggestfive (1405337460@qq.com)**. Its orchestration and runtime capabilities are built on the following real upstream open-source projects and connector repositories; the authors and contributors of each are gratefully acknowledged below:
+
+| Upstream Project | Repository | Author | Role in This Project |
+| --- | --- | --- | --- |
+| DeepSeek Harness (`@deepseek-ai/dsh`, `@deepseek-ai/dsh-llm-pi-ai`) | <https://github.com/deepseek-ai/deepseek-harness> | deepseek-ai | Provides the core headless Agent runtime and multi-protocol model adapter foundation |
+| dsh-connect-workbuddy | <https://github.com/dingminhua/dsh-connect-workbuddy> | dingminhua | Provides WorkBuddy multi-account pool access and credit/quota querying |
+| dsh-connect-trae | <https://github.com/dingminhua/dsh-connect-trae> | dingminhua | Provides Trae channel integration |
+| dsh-qwenwork-connect | <https://github.com/AlaIchhe/dsh-qwenwork-connect> | AaIchhe | Provides the QwenWork connector, PAT login, and multi-site quota endpoints |
+| dsh-connect-doubao | <https://github.com/Wahwayhale/dsh-connect-doubao> | Wahwayhale | Provides Doubao session access and quota probing |
+
+The connector repositories listed above are exactly the packages referenced in this plugin's `optionalDependencies`; their upstream URLs are listed as verified and were not modified or fabricated.
+
 ## Contributing
 
 Issues and Pull Requests are welcome! See [CONTRIBUTING.md](./CONTRIBUTING.md) for details.

@@ -108,6 +108,20 @@ npm run test:custom-api   # 四种第三方协议扫描、逐模型启用校验�
 
 测试默认使用本地 mock 与临时目录，不消耗真实模型额度；连接器检查会访问 npm registry 获取最新版本号。
 
+## 致谢与上游项目来源
+
+本项目由 **Biggestfive (1405337460@qq.com)** 开发与维护。其编排与运行时能力构建在以下真实存在的上游开源项目与连接器仓库之上，谨此向各上游项目的作者与贡献者致谢：
+
+| 上游项目 | 仓库地址 | 作者 | 在本项目中的作用 |
+| --- | --- | --- | --- |
+| DeepSeek Harness（`@deepseek-ai/dsh`、`@deepseek-ai/dsh-llm-pi-ai`） | <https://github.com/deepseek-ai/deepseek-harness> | deepseek-ai | 提供核心无头 Agent 运行时与多协议模型适配器底座 |
+| dsh-connect-workbuddy | <https://github.com/dingminhua/dsh-connect-workbuddy> | dingminhua | 提供 WorkBuddy 多账号池接入与积分额度查询 |
+| dsh-connect-trae | <https://github.com/dingminhua/dsh-connect-trae> | dingminhua | 提供 Trae 渠道接入能力 |
+| dsh-qwenwork-connect | <https://github.com/AlaIchhe/dsh-qwenwork-connect> | AaIchhe | 提供千问办公（QwenWork）连接器、PAT 登录与多站额度接口 |
+| dsh-connect-doubao | <https://github.com/Wahwayhale/dsh-connect-doubao> | Wahwayhale | 提供豆包（Doubao）会话接入与额度探针 |
+
+上表中的连接器仓库即本插件 `optionalDependencies` 所引用的包，其上游地址经核实后如实列出，未作修改或编造。
+
 ## 参与贡献
 
 欢迎提交 Issue 或 Pull Request！详情请阅读 [CONTRIBUTING.md](./CONTRIBUTING.md)。

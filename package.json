@@ -5,6 +5,7 @@
   "type": "module",
   "description": "Antigravity multi-model orchestrator plugin with MCP server & MCP Apps UI panel",
   "license": "MIT",
+  "author": "Biggestfive <1405337460@qq.com>",
   "repository": {
     "type": "git",
     "url": "https://github.com/Biggestfive/antigravity-connect-multimodel.git"

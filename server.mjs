@@ -1042,7 +1042,8 @@ function withDeadline(promise, ms) {
 }
 
 async function quotaWorkbuddy() {
-  const file = path.join(DESKTOP_HOME, '.workbuddy-pool.cn.json')
+  // Effective-home resolution so app-only imported credentials are readable in standalone mode.
+  const file = connectorCredentialFile('workbuddy')
   if (!fs.existsSync(file)) return { ok: false, error: '未找到 WorkBuddy 池文件' }
   const j = JSON.parse(fs.readFileSync(file, 'utf8'))
   const credits = j.credits || {}
@@ -1110,7 +1111,8 @@ async function quotaWorkbuddy() {
 }
 
 async function quotaTrae() {
-  const file = path.join(DESKTOP_HOME, '.trae-auth.cn.json')
+  // Effective-home resolution so app-only imported credentials are readable in standalone mode.
+  const file = connectorCredentialFile('trae')
   if (!fs.existsSync(file)) return { ok: false, error: '未找到 Trae 凭据' }
   const j = JSON.parse(fs.readFileSync(file, 'utf8'))
   const creds = (Array.isArray(j.credentials) ? j.credentials : []).filter((c) => c && c.accessToken)
@@ -1474,7 +1476,7 @@ function detectApiKey() {
 
 function saveApiKey(apiKey) {
   const raw = String(apiKey || '').trim()
-  if (!raw) throw new Error('apiKey is required for action=add_apikey')
+  if (!raw) throw new Error('apiKey is required (deepseek_accounts add_apikey / neon_dsh_state accountsAddApiKey)')
   if (/\s/.test(raw)) throw new Error('apiKey must not contain whitespace or line breaks')
   if (raw.length < 8) throw new Error('apiKey looks too short')
   // Standalone (no DSH desktop): write into the plugin-owned fallback home instead.
@@ -1534,7 +1536,7 @@ async function qwenworkLogin({ siteId, pat } = {}) {
   const site = String(siteId || 'cn').trim().toLowerCase()
   if (site !== 'cn' && site !== 'intl') throw new Error(`siteId must be 'cn' or 'intl' (got '${siteId || ''}')`)
   const rawPat = String(pat || '').trim()
-  if (!rawPat) throw new Error('pat is required for action=qwenwork_pat')
+  if (!rawPat) throw new Error('pat is required (deepseek_accounts qwenwork_pat / neon_dsh_state accountsQwenworkPat)')
   const cli = path.join(resolveConnectorPkgDir('dsh-qwenwork-connect'), 'dist', 'cli', 'login.mjs')
   const command = `node "${cli}" login --site ${site} --pat <PAT> --json`
   if (!fs.existsSync(cli)) {
@@ -1593,17 +1595,25 @@ async function launchLogin({ route } = {}) {
     }
   }
   if (key === 'workbuddy') {
-    const file = path.join(DESKTOP_HOME, '.workbuddy-pool.cn.json')
+    // Read the credential path under the effective DSH home (standalone fallback included).
+    const file = connectorCredentialFile('workbuddy')
     const bin = getWorkbuddyBin()
     const probe = fs.existsSync(bin)
       ? await runNodeJsonCli(bin, ['status', '--json'], 10000)
       : { ok: false, error: '未安装 dsh-connect-workbuddy' }
+    const steps = [
+      '在 DSH 桌面端打开插件 dsh-connect-workbuddy 的登录入口并完成浏览器 OAuth 授权。',
+      `授权成功后凭据写入 ${file}，多账号共享同一池文件并自动轮换。`,
+      '没有桌面端时可用 neon_dsh_state { action: "accountsSaveCredential", route: "workbuddy", credential: "<池 JSON 或 accessToken>" } 手工导入凭据。',
+      '若已登录但额度不刷新，可执行 deepseek_quota { force: true } 重新拉取。',
+    ]
     return {
       ok: true,
       route: key,
       method: 'desktop-oauth',
       credentialFile: file,
       credentialExists: fs.existsSync(file),
+      manualImport: { tool: 'neon_dsh_state', action: 'accountsSaveCredential', route: key },
       cliPath: bin,
       cliProbe: {
         ok: !!probe.ok,
@@ -1611,15 +1621,13 @@ async function launchLogin({ route } = {}) {
         accountName: (probe.json && (probe.json.accountName || probe.json.nickname)) || null,
         error: probe.ok ? null : (probe.error || (probe.json && probe.json.error) || null),
       },
-      steps: [
-        '在 DSH 桌面端打开插件 dsh-connect-workbuddy 的登录入口并完成浏览器 OAuth 授权。',
-        `授权成功后凭据写入 ${file}，多账号共享同一池文件并自动轮换。`,
-        '若已登录但额度不刷新，可执行 deepseek_quota { force: true } 重新拉取。',
-      ],
+      steps,
+      hint: steps.join(' '),
     }
   }
   if (key === 'trae') {
-    const file = path.join(DESKTOP_HOME, '.trae-auth.cn.json')
+    // Read the credential path under the effective DSH home (standalone fallback included).
+    const file = connectorCredentialFile('trae')
     let accounts = []
     try {
       if (fs.existsSync(file)) {
@@ -1631,6 +1639,12 @@ async function launchLogin({ route } = {}) {
         }))
       }
     } catch {}
+    const steps = [
+      '在 DSH 桌面端打开插件 dsh-connect-trae 的登录入口，用浏览器完成 trae.cn 账号授权。',
+      `授权结果写入 ${file} 的 credentials 数组，可追加多个账号令牌。`,
+      '没有桌面端时可用 neon_dsh_state { action: "accountsSaveCredential", route: "trae", credential: "<.trae-auth.cn.json 或 JWT>" } 手工导入凭据。',
+      'Trae 上游偶发 429 软限流，额度刷新失败时稍后重试即可。',
+    ]
     return {
       ok: true,
       route: key,
@@ -1639,11 +1653,9 @@ async function launchLogin({ route } = {}) {
       credentialExists: fs.existsSync(file),
       loggedIn: accounts.some((a) => a.hasToken),
       accounts,
-      steps: [
-        '在 DSH 桌面端打开插件 dsh-connect-trae 的登录入口，用浏览器完成 trae.cn 账号授权。',
-        `授权结果写入 ${file} 的 credentials 数组，可追加多个账号令牌。`,
-        'Trae 上游偶发 429 软限流，额度刷新失败时稍后重试即可。',
-      ],
+      manualImport: { tool: 'neon_dsh_state', action: 'accountsSaveCredential', route: key },
+      steps,
+      hint: steps.join(' '),
     }
   }
   const libDir = getDoubaoLibDir()
@@ -1656,6 +1668,11 @@ async function launchLogin({ route } = {}) {
   } catch (err) {
     session = { loggedIn: false, error: String(err && err.message || err) }
   }
+  const steps = [
+    '打开 DSH 桌面端，用内置浏览器登录 doubao.com（登录态由本机 DPAPI 保存，不需要手工填 cookie）。',
+    '登录后在面板用 deepseek_quota { force: true } 验证豆包剩余额度是否可读。',
+    '未安装连接器时先执行 deepseek_connectors { action: "update", packages: ["dsh-connect-doubao"] }。',
+  ]
   return {
     ok: true,
     route: key,
@@ -1663,11 +1680,205 @@ async function launchLogin({ route } = {}) {
     connectorLibDir: libDir,
     connectorInstalled: fs.existsSync(libDir),
     browserSession: session,
-    steps: [
-      '打开 DSH 桌面端，用内置浏览器登录 doubao.com（登录态由本机 DPAPI 保存，不需要手工填 cookie）。',
-      '登录后在面板用 deepseek_quota { force: true } 验证豆包剩余额度是否可读。',
-      '未安装连接器时先执行 deepseek_connectors { action: "update", packages: ["dsh-connect-doubao"] }。',
-    ],
+    steps,
+    hint: steps.join(' '),
+  }
+}
+
+// ---------- app-only connector credential import ----------
+// Connector logins (WorkBuddy pool / Trae auth) are normally performed by the DSH desktop
+// OAuth flow. This fallback lets the app-only panel import an already-issued credential
+// without the desktop: the file is written atomically into the effective DSH home
+// (standalone fallback included), an existing copy is backed up first, and no token is
+// ever echoed back — only counts / paths are returned.
+const CONNECTOR_CREDENTIAL_FILES = { workbuddy: '.workbuddy-pool.cn.json', trae: '.trae-auth.cn.json' }
+
+// Resolve the credential file for a route: an existing copy in the desktop home wins,
+// then the plugin-owned standalone home, else the default path under the effective home.
+function connectorCredentialFile(route) {
+  const name = CONNECTOR_CREDENTIAL_FILES[String(route || '').trim().toLowerCase()]
+  if (!name) return null
+  for (const home of [DESKTOP_HOME, STANDALONE_DSH_HOME]) {
+    const candidate = path.join(home, name)
+    try { if (fs.existsSync(candidate)) return candidate } catch {}
+  }
+  return path.join(effectiveDshHome(), name)
+}
+
+function readConnectorCredentialJson(file) {
+  try {
+    if (!fs.existsSync(file)) return null
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''))
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null
+  } catch { return null }
+}
+
+// Atomic write (tmp + rename) with a timestamped backup of the previous file.
+function writeConnectorCredentialJson(file, data) {
+  fs.mkdirSync(path.dirname(file), { recursive: true })
+  let backupFile = null
+  if (fs.existsSync(file)) {
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-')
+    backupFile = `${file}.bak-${stamp}`
+    try { fs.copyFileSync(file, backupFile) } catch { backupFile = null }
+  }
+  const tmp = `${file}.tmp-${process.pid}-${Date.now()}`
+  fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 })
+  try { fs.chmodSync(tmp, 0o600) } catch {}
+  fs.renameSync(tmp, file)
+  return backupFile
+}
+
+function looksLikeWorkbuddyPool(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
+  if (Array.isArray(value.accounts)) return true
+  return ['accounts', 'credits', 'rotation'].some((k) => k in value)
+}
+
+function workbuddyAccountCount(pool) {
+  if (!pool || typeof pool !== 'object') return 0
+  if (Array.isArray(pool.accounts)) return pool.accounts.filter((a) => a && typeof a === 'object').length
+  if (pool.accounts && typeof pool.accounts === 'object') return Object.keys(pool.accounts).length
+  if (pool.credits && typeof pool.credits === 'object') return Object.keys(pool.credits).length
+  return 0
+}
+
+// Merge one { accessToken, accountId?, accountName? } entry into an existing pool without
+// dropping unknown keys the WorkBuddy connector may rely on (credits, rotation, …).
+function mergeWorkbuddyAccount(existing, entry) {
+  const pool = existing && typeof existing === 'object' && !Array.isArray(existing) ? { ...existing } : { version: 1 }
+  const stamp = new Date().toISOString()
+  if (pool.accounts && typeof pool.accounts === 'object' && !Array.isArray(pool.accounts)) {
+    const map = { ...pool.accounts }
+    const matches = (v) => v && typeof v === 'object' && String(v.accessToken || '') === entry.accessToken
+    const id = entry.accountId
+      || Object.keys(map).find((k) => matches(map[k]))
+      || `manual-${Date.now().toString(36)}`
+    map[id] = { ...(map[id] && typeof map[id] === 'object' ? map[id] : {}), ...entry, accountId: id }
+    pool.accounts = map
+    pool.updatedAt = stamp
+    return { pool, accountCount: Object.keys(map).length, accountId: id }
+  }
+  const list = Array.isArray(pool.accounts) ? pool.accounts.slice() : []
+  const idx = entry.accountId
+    ? list.findIndex((a) => a && a.accountId && String(a.accountId) === entry.accountId)
+    : list.findIndex((a) => a && String(a.accessToken || '') === entry.accessToken)
+  if (idx >= 0) list[idx] = { ...list[idx], ...entry }
+  else list.push({ ...entry })
+  pool.accounts = list
+  pool.updatedAt = stamp
+  return { pool, accountCount: list.length, accountId: entry.accountId || null }
+}
+
+function traeCredentialList(value) {
+  if (!value || typeof value !== 'object') return []
+  if (Array.isArray(value.credentials)) return value.credentials.filter((c) => c && typeof c === 'object')
+  if (value.credentials && typeof value.credentials === 'object') return [value.credentials]
+  return []
+}
+
+function normalizeTraeEntry(value, index) {
+  const src = value && typeof value === 'object' ? { ...value } : {}
+  const accessToken = String(src.accessToken || src.token || '').trim()
+  if (!accessToken) throw new Error(`trae credentials[${index}] 缺少 accessToken`)
+  if (!src.accountName && (src.userId || src.nickname)) src.accountName = String(src.userId || src.nickname)
+  return { ...src, accessToken }
+}
+
+// Merge entries into the file's `credentials` array, de-duplicating by accessToken.
+function mergeTraeCredential(existing, entries) {
+  const base = existing && typeof existing === 'object' && !Array.isArray(existing) ? { ...existing } : {}
+  const list = traeCredentialList(base).map((c) => ({ ...c }))
+  for (const entry of entries) {
+    const token = entry.accessToken
+    const idx = list.findIndex((c) => String((c && c.accessToken) || '').trim() === token)
+    if (idx >= 0) list[idx] = { ...list[idx], ...entry }
+    else list.push({ ...entry })
+  }
+  base.credentials = list
+  base.updatedAt = new Date().toISOString()
+  return { file: base, accountCount: list.length }
+}
+
+// App-only fallback for connector login: import a WorkBuddy pool / Trae auth credential
+// that was issued elsewhere (another machine, the desktop GUI, or a manual token grab).
+function saveConnectorCredential({ route, credential } = {}) {
+  const key = String(route || '').trim().toLowerCase()
+  const fileName = CONNECTOR_CREDENTIAL_FILES[key]
+  if (!fileName) throw new Error(`route must be 'workbuddy' or 'trae' (got '${route || ''}')`)
+  const raw = typeof credential === 'string'
+    ? credential.trim()
+    : (credential && typeof credential === 'object' ? JSON.stringify(credential) : '')
+  if (!raw) throw new Error(`credential is required for accountsSaveCredential (route=${key})`)
+
+  const target = connectorCredentialFile(key) || path.join(ensureEffectiveDshHome(), fileName)
+  const existing = readConnectorCredentialJson(target)
+  let payload = null
+  let accountCount = 0
+
+  if (key === 'workbuddy') {
+    let parsed = null
+    if (raw.startsWith('{')) {
+      try { parsed = JSON.parse(raw) } catch (err) {
+        throw new Error(`workbuddy credential 不是合法 JSON：${String(err && err.message || err)}`)
+      }
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('workbuddy credential 必须是 JSON 对象：完整池 JSON 或 { accessToken, accountId?, accountName? }')
+    }
+    if (looksLikeWorkbuddyPool(parsed)) {
+      // Full pool JSON — written verbatim (the previous file is backed up first).
+      payload = { ...parsed }
+      accountCount = workbuddyAccountCount(payload)
+      if (!accountCount) throw new Error('workbuddy 池 JSON 中没有可识别的账号（accounts / credits）')
+    } else {
+      const token = String(parsed.accessToken || parsed.token || '').trim()
+      if (!token) throw new Error('workbuddy credential 缺少 accessToken')
+      const entry = { accessToken: token }
+      if (parsed.accountId || parsed.id) entry.accountId = String(parsed.accountId || parsed.id)
+      if (parsed.accountName || parsed.nickname) entry.accountName = String(parsed.accountName || parsed.nickname)
+      if (parsed.host) entry.host = String(parsed.host)
+      if (parsed.accessTokenExpires) entry.accessTokenExpires = parsed.accessTokenExpires
+      const merged = mergeWorkbuddyAccount(existing, entry)
+      payload = merged.pool
+      accountCount = merged.accountCount
+    }
+  } else {
+    let parsed = null
+    if (raw.startsWith('{') || raw.startsWith('[')) {
+      try { parsed = JSON.parse(raw) } catch (err) {
+        throw new Error(`trae credential 不是合法 JSON：${String(err && err.message || err)}`)
+      }
+    }
+    let entries
+    if (Array.isArray(parsed)) {
+      entries = parsed
+    } else if (parsed && typeof parsed === 'object') {
+      const list = traeCredentialList(parsed)
+      entries = list.length ? list : [parsed]
+    } else if (parsed !== null) {
+      throw new Error('trae credential JSON 必须是对象（.trae-auth.cn.json 或 { accessToken, accountName?, host? }）或数组')
+    } else {
+      if (/\s/.test(raw)) {
+        throw new Error('trae credential 需要合法 JSON（.trae-auth.cn.json 或 { accessToken, accountName?, host? }）或单个 JWT token 字符串')
+      }
+      entries = [{ accessToken: raw }]
+    }
+    const normalized = entries.map((entry, i) => normalizeTraeEntry(entry, i))
+    const merged = mergeTraeCredential(existing, normalized)
+    payload = merged.file
+    accountCount = merged.accountCount
+  }
+
+  const backupFile = writeConnectorCredentialJson(target, payload)
+  QUOTA_CACHE = { at: 0, data: null }
+  return {
+    ok: true,
+    route: key,
+    credentialFile: target,
+    accountCount,
+    backupFile,
+    updatedAt: payload.updatedAt || null,
   }
 }
 
@@ -1675,7 +1886,7 @@ async function collectAccounts() {
   const out = { ok: true, fetchedAt: new Date().toISOString(), accounts: {} }
 
   const workbuddyPromise = (async () => {
-    const file = path.join(DESKTOP_HOME, '.workbuddy-pool.cn.json')
+    const file = connectorCredentialFile('workbuddy')
     const info = {
       route: 'workbuddy', displayName: 'WorkBuddy', credentialFile: file,
       exists: fs.existsSync(file), loggedIn: false, totalCredits: null, quotaSource: null, accounts: [],
@@ -1743,7 +1954,7 @@ async function collectAccounts() {
   })()
 
   const traePromise = (async () => {
-    const file = path.join(DESKTOP_HOME, '.trae-auth.cn.json')
+    const file = connectorCredentialFile('trae')
     const info = {
       route: 'trae', displayName: 'Trae', credentialFile: file,
       exists: fs.existsSync(file), loggedIn: false, accounts: [],
@@ -4100,7 +4311,7 @@ const TOOLS = [
   {
     name: 'neon_dsh_state',
     description:
-      'App-only tool to read/write panel preferences and dispatch history. Also acts as the app-visible fallback for model-catalog management (manageModelsList / manageModelsSet) when the host has not enabled the regular deepseek_manage_models tool, and for connector checks/updates and route sync (connectorsCheck / connectorsUpdate / syncRoutes) when the host has not enabled deepseek_connectors / deepseek_sync_routes. Third-party OpenAI/Anthropic/Gemini-compatible endpoints are managed here too: customProviderList / customProviderScan (auto-discover models from /models) / customProviderSave (persist channel + enabled models + context/effort, regenerate routes/<route>.yml) / customProviderDelete. The planner/executor/reviewer orchestration record is read/written here as well (getOrchestration / saveOrchestration) so the app-only panel can manage presets. API keys are stored in <DSH_HOME>/.env and only ever returned masked.',
+      'App-only tool to read/write panel preferences and dispatch history. Also acts as the app-visible fallback for model-catalog management (manageModelsList / manageModelsSet) when the host has not enabled the regular deepseek_manage_models tool, and for connector checks/updates and route sync (connectorsCheck / connectorsUpdate / syncRoutes) when the host has not enabled deepseek_connectors / deepseek_sync_routes. Third-party OpenAI/Anthropic/Gemini-compatible endpoints are managed here too: customProviderList / customProviderScan (auto-discover models from /models) / customProviderSave (persist channel + enabled models + context/effort, regenerate routes/<route>.yml) / customProviderDelete. The planner/executor/reviewer orchestration record is read/written here as well (getOrchestration / saveOrchestration) so the app-only panel can manage presets. Account/credential login has an app-only fallback here too: accountsList / accountsAddApiKey / accountsQwenworkPat / accountsLaunchLogin / accountsSaveCredential (manual import of a WorkBuddy pool or Trae auth credential). API keys are stored in <DSH_HOME>/.env and only ever returned masked.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -4111,6 +4322,7 @@ const TOOLS = [
             'connectorsCheck', 'connectorsUpdate', 'syncRoutes',
             'customProviderList', 'customProviderScan', 'customProviderSave', 'customProviderDelete',
             'getOrchestration', 'saveOrchestration',
+            'accountsList', 'accountsAddApiKey', 'accountsQwenworkPat', 'accountsLaunchLogin', 'accountsSaveCredential',
           ],
         },
         prefs: { type: 'object' },
@@ -4126,7 +4338,7 @@ const TOOLS = [
         },
         route: {
           type: 'string',
-          description: 'Target route id (used by manageModelsList / manageModelsSet and by the customProvider* actions: lowercase [a-z0-9][a-z0-9_-]*, never a built-in route name).',
+          description: 'Target route id (used by manageModelsList / manageModelsSet, by accountsLaunchLogin / accountsSaveCredential, and by the customProvider* actions: lowercase [a-z0-9][a-z0-9_-]*, never a built-in route name).',
         },
         enabledModelIds: {
           type: 'array',
@@ -4143,7 +4355,7 @@ const TOOLS = [
         baseURL: { type: 'string', description: 'customProviderSave / customProviderScan: endpoint base URL (e.g. https://host/v1).' },
         apiKey: {
           type: 'string',
-          description: 'customProviderSave: third-party API key. Stored only in <DSH_HOME>/.env under apiKeyEnv; never echoed back (only apiKeyMasked).',
+          description: 'customProviderSave: third-party API key. Stored only in <DSH_HOME>/.env under apiKeyEnv; never echoed back (only apiKeyMasked). accountsAddApiKey: the DeepSeek API key to persist in <DSH_HOME>/.env, also only returned masked.',
         },
         models: {
           type: 'array',
@@ -4173,6 +4385,12 @@ const TOOLS = [
         },
         discover: { type: 'boolean', description: 'Used by syncRoutes: discover new connector routes while syncing (default true).' },
         dryRun: { type: 'boolean', description: 'Used by syncRoutes: report what would change without writing (default false).' },
+        siteId: { type: 'string', enum: ['cn', 'intl'], description: 'Used by accountsQwenworkPat: which QwenWork site to log in (default cn).' },
+        pat: { type: 'string', description: 'accountsQwenworkPat: QwenWork Personal Access Token. Written by the connector CLI into <DSH_HOME>/.credentials.yaml; never echoed back.' },
+        credential: {
+          type: 'string',
+          description: 'Optional JSON or token string for accountsSaveCredential.',
+        },
       },
       required: ['action'],
       additionalProperties: false,
@@ -4406,6 +4624,60 @@ async function callTool(name, args) {
           ? args.orchestration
           : {}
         const res = { action, ...updateOrchestrationState(raw) }
+        return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }], structuredContent: res, isError: false }
+      } catch (err) {
+        return { content: [{ type: 'text', text: String(err && err.message || err) }], isError: true }
+      }
+    }
+    // Account / connector credential app-only fallbacks: the host may not expose
+    // deepseek_accounts to the panel, so login + manual credential import land here.
+    if (action === 'accountsList') {
+      try {
+        const res = await collectAccounts()
+        return {
+          content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
+          structuredContent: res,
+          isError: !res.ok,
+        }
+      } catch (err) {
+        return { content: [{ type: 'text', text: String(err && err.message || err) }], isError: true }
+      }
+    }
+    if (action === 'accountsAddApiKey') {
+      try {
+        const res = { action, ...saveApiKey(args.apiKey) }
+        return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }], structuredContent: res, isError: false }
+      } catch (err) {
+        return { content: [{ type: 'text', text: String(err && err.message || err) }], isError: true }
+      }
+    }
+    if (action === 'accountsQwenworkPat') {
+      try {
+        const res = { action, ...(await qwenworkLogin({ siteId: args.siteId, pat: args.pat })) }
+        return {
+          content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
+          structuredContent: res,
+          isError: !res.ok,
+        }
+      } catch (err) {
+        return { content: [{ type: 'text', text: String(err && err.message || err) }], isError: true }
+      }
+    }
+    if (action === 'accountsLaunchLogin') {
+      try {
+        const res = { action, ...(await launchLogin({ route: args.route })) }
+        return {
+          content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
+          structuredContent: res,
+          isError: !res.ok,
+        }
+      } catch (err) {
+        return { content: [{ type: 'text', text: String(err && err.message || err) }], isError: true }
+      }
+    }
+    if (action === 'accountsSaveCredential') {
+      try {
+        const res = { action, ...saveConnectorCredential({ route: args.route, credential: args.credential }) }
         return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }], structuredContent: res, isError: false }
       } catch (err) {
         return { content: [{ type: 'text', text: String(err && err.message || err) }], isError: true }

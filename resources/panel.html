@@ -636,8 +636,14 @@ html[data-theme="dark"] .dot--live { animation-name: dot-pulse-dark; }
 .input-row { display: flex; align-items: center; gap: var(--sp-3); }
 .input-row .input { flex: 1; min-width: 0; }
 .acct-form, .acct-guide { display: flex; flex-direction: column; gap: var(--sp-5); }
-.acct-status { display: flex; align-items: center; gap: var(--sp-3); font-size: var(--text-sm); color: var(--fg); }
+.acct-status { display: flex; align-items: flex-start; gap: var(--sp-3); min-width: 0; font-size: var(--text-sm); color: var(--fg); overflow-wrap: anywhere; }
 .acct-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-3); }
+.acct-credential[open] > .acct-form { margin-top: var(--sp-5); }
+.login-guide { min-width: 0; }
+.login-guide-body { display: flex; flex-direction: column; gap: var(--sp-4); min-width: 0; flex: 1; }
+.login-guide-steps { margin: 0; padding-left: 20px; display: flex; flex-direction: column; gap: var(--sp-3); }
+.login-guide-steps > li { min-width: 0; padding-left: 2px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.login-guide .code { min-width: 0; max-width: 100%; white-space: pre-wrap; overflow-wrap: anywhere; }
 
 .sticky-search { position: sticky; top: 0; z-index: 10; padding: var(--sp-2) 0; background: var(--surface-1); }
 .model-list { display: flex; flex-direction: column; gap: var(--sp-4);
@@ -925,6 +931,9 @@ html[data-theme="dark"] {
   .model-row .mname { display: none; }
 }
 @media (max-width: 460px) {
+  .acct-form .input-row { flex-wrap: wrap; }
+  .acct-form .input-row .input { flex: 1 1 100%; }
+  .acct-form .input-row .btn { flex: 1 1 auto; }
   .orch-hd { align-items: flex-start; }
   .orch-hd .orch-sub { display: none; }
   /* 模式徽标下沉到第二行，让「展开/配置」按钮回到首行右上角 */
@@ -1404,6 +1413,7 @@ html[data-theme="dark"] {
     usageRange: 'today',
     quota: null,
     accounts: null,
+    accountsError: '',
     activeJobs: [],
     recentJobs: [],
     connectors: null,
@@ -2304,11 +2314,60 @@ html[data-theme="dark"] {
     });
   }
 
+  // deepseek_accounts 在部分宿主未放行；自动回退到 App-only 的 neon_dsh_state。
+  async function callAccountsTool(payload) {
+    var p = payload || {};
+    var fallbackActions = {
+      list: 'accountsList',
+      add_apikey: 'accountsAddApiKey',
+      qwenwork_pat: 'accountsQwenworkPat',
+      launch_login: 'accountsLaunchLogin',
+      save_credential: 'accountsSaveCredential',
+    };
+    var fallbackAction = fallbackActions[p.action];
+    if (!fallbackAction) throw new Error('不支持的账号操作：' + p.action);
+    var timeoutMs = p.action === 'qwenwork_pat' || p.action === 'save_credential' ? 25000 : 15000;
+    var primaryErr = null;
+    try {
+      var sc = await callServerTool('deepseek_accounts', p, timeoutMs);
+      var res = normalizeManageResult(sc);
+      if (res.ok) return res;
+      primaryErr = new Error(res.error || '账号操作失败');
+    } catch (err) {
+      primaryErr = new Error((err && err.message) || String(err));
+    }
+    try {
+      var args2 = { action: fallbackAction };
+      if (p.action === 'add_apikey') args2.apiKey = p.apiKey;
+      if (p.action === 'qwenwork_pat') {
+        args2.siteId = p.siteId;
+        args2.pat = p.pat;
+      }
+      if (p.action === 'launch_login') args2.route = p.route;
+      if (p.action === 'save_credential') {
+        args2.route = p.route;
+        args2.credential = p.credential;
+      }
+      var sc2 = await callServerTool('neon_dsh_state', args2, timeoutMs);
+      var res2 = normalizeManageResult(sc2);
+      if (res2.ok) return res2;
+      throw new Error(res2.error || '账号操作失败');
+    } catch (err2) {
+      var msg1 = primaryErr.message;
+      var msg2 = (err2 && err2.message) || String(err2);
+      throw new Error(msg2 && msg2 !== msg1 ? (msg2 + '（deepseek_accounts: ' + msg1 + '）') : (msg1 || msg2));
+    }
+  }
+
   async function loadAccounts() {
     try {
-      var sc = await callServerTool('deepseek_accounts', { action: 'list' }, 15000);
-      if (sc && sc.ok) state.accounts = sc.accounts || {};
-    } catch (e) {}
+      var sc = await callAccountsTool({ action: 'list' });
+      state.accounts = sc.accounts || {};
+      state.accountsError = '';
+    } catch (e) {
+      state.accountsError = (e && e.message) || String(e);
+      showToast('账号状态读取失败：' + state.accountsError, 'err');
+    }
   }
 
   function renderAccountSection() {
@@ -2320,6 +2379,9 @@ html[data-theme="dark"] {
     var title = (info && info.displayName) || (cr && cr.displayName) || route || '账号';
     var bd = '<div class="card-hd"><h2 class="card-title">账号 · ' + esc(title) + '</h2><span class="sp"></span>' +
       '<button class="btn btn--ghost btn--xs" type="button" id="acctRefreshBtn">刷新</button></div><div class="card-bd">';
+    if (state.accountsError) {
+      bd += '<div class="callout callout--err login-guide"><span>账号状态读取失败：' + esc(state.accountsError) + '。可点「刷新」重试。</span></div>';
+    }
 
     if (isCustom) {
       var cpInfo = state.customProviders[route] || null;
@@ -2344,8 +2406,10 @@ html[data-theme="dark"] {
           '<button class="btn btn--sm" type="button" id="cpEditBtn">编辑 / 重扫模型</button>' +
           '<button class="btn btn--danger btn--sm" type="button" id="cpDeleteBtn">删除通道</button>' +
         '</div>';
-    } else if (!info) {
+    } else if (!info && !state.accountsError) {
       bd += '<div class="acct-status"><span class="dot"></span><span>正在读取账号状态…</span></div>';
+    } else if (!info) {
+      bd += '<div class="acct-status"><span class="dot dot--warn"></span><span>暂无账号状态</span></div>';
     } else if (route === 'qwenwork') {
       var sites = Array.isArray(info.sites) ? info.sites : [];
       bd += '<div class="acct-status"><span class="dot ' + (info.loggedIn ? 'dot--ok' : 'dot--warn') + '"></span><span>' +
@@ -2383,7 +2447,31 @@ html[data-theme="dark"] {
       }
       if (info.hint) bd += '<p class="hint">' + esc(info.hint) + '</p>';
       if (route === 'workbuddy' || route === 'trae' || route === 'doubao') {
-        bd += '<div class="acct-actions"><button class="btn btn--sm" type="button" id="launchLoginBtn">添加 / 刷新账号登录指引</button></div><div id="loginGuideBox"></div>';
+        var canImportCredential = route === 'workbuddy' || route === 'trae';
+        bd += '<div class="acct-actions"><button class="btn btn--sm" type="button" id="launchLoginBtn">浏览器 / 桌面端登录指引</button>';
+        if (canImportCredential) {
+          bd += '<button class="btn btn--sm" type="button" id="importCredentialBtn" aria-controls="connectorCredentialForm" aria-expanded="false">导入凭证 / Token</button>';
+        }
+        bd += '</div>';
+        if (canImportCredential) {
+          var credentialHint = route === 'workbuddy'
+            ? '粘贴 WorkBuddy 账号池凭据 JSON（.workbuddy-pool.cn.json 文件内容）。'
+            : '粘贴 Trae JWT Token，或完整 credentials JSON（.trae-auth.cn.json 文件内容）。';
+          bd += '<details class="disclosure acct-credential" id="connectorCredentialForm" hidden>' +
+            '<summary>直接添加登录凭证</summary>' +
+            '<div class="acct-form">' +
+              '<div class="field"><label class="field-label" for="connectorCredentialInput">' + (route === 'workbuddy' ? '账号池凭据 JSON' : 'JWT Token / credentials JSON') + '</label>' +
+                '<textarea class="textarea input--mono" id="connectorCredentialInput" rows="6" autocomplete="off" spellcheck="false" placeholder="' + esc(credentialHint) + '"></textarea>' +
+                '<p class="hint">' + esc(credentialHint) + ' 凭据仅发送到本地工具并写入连接器凭据文件，不会回显。</p>' +
+              '</div>' +
+              '<div class="acct-actions">' +
+                '<button class="btn btn--primary btn--sm" type="button" id="saveCredentialBtn">保存凭证</button>' +
+                '<button class="btn btn--ghost btn--sm" type="button" id="cancelCredentialBtn">取消</button>' +
+              '</div>' +
+            '</div>' +
+          '</details>';
+        }
+        bd += '<div id="loginGuideBox"></div>';
       }
     }
     bd += '</div>';
@@ -2412,6 +2500,29 @@ html[data-theme="dark"] {
     if (patBtn) patBtn.addEventListener('click', submitQwenworkPat);
     var keyBtn = $('saveApiKeyBtn');
     if (keyBtn) keyBtn.addEventListener('click', submitApiKey);
+    var importCredentialBtn = $('importCredentialBtn');
+    var credentialForm = $('connectorCredentialForm');
+    if (importCredentialBtn && credentialForm) {
+      importCredentialBtn.addEventListener('click', function () {
+        var opening = credentialForm.hidden;
+        credentialForm.hidden = !opening;
+        credentialForm.open = opening;
+        importCredentialBtn.setAttribute('aria-expanded', opening ? 'true' : 'false');
+        if (opening && $('connectorCredentialInput')) $('connectorCredentialInput').focus();
+      });
+    }
+    var cancelCredentialBtn = $('cancelCredentialBtn');
+    if (cancelCredentialBtn && credentialForm) {
+      cancelCredentialBtn.addEventListener('click', function () {
+        credentialForm.open = false;
+        credentialForm.hidden = true;
+        if (importCredentialBtn) importCredentialBtn.setAttribute('aria-expanded', 'false');
+        if ($('connectorCredentialInput')) $('connectorCredentialInput').value = '';
+        if (importCredentialBtn) importCredentialBtn.focus();
+      });
+    }
+    var saveCredentialBtn = $('saveCredentialBtn');
+    if (saveCredentialBtn) saveCredentialBtn.addEventListener('click', function () { submitConnectorCredential(route); });
     var loginBtn = $('launchLoginBtn');
     if (loginBtn) loginBtn.addEventListener('click', function () { showLoginGuide(route); });
   }
@@ -2422,7 +2533,7 @@ html[data-theme="dark"] {
     if (!pat) { showToast('请输入 PAT 令牌', 'err'); return; }
     $('qwPatBtn').disabled = true;
     try {
-      var sc = await callServerTool('deepseek_accounts', { action: 'qwenwork_pat', siteId: siteId, pat: pat }, 25000);
+      var sc = await callAccountsTool({ action: 'qwenwork_pat', siteId: siteId, pat: pat });
       if (sc && sc.ok) {
         $('qwPatInput').value = '';
         showToast('千问办公 PAT 登录成功', 'ok');
@@ -2444,7 +2555,7 @@ html[data-theme="dark"] {
     if (!key) { showToast('请输入 API Key', 'err'); return; }
     $('saveApiKeyBtn').disabled = true;
     try {
-      var sc = await callServerTool('deepseek_accounts', { action: 'add_apikey', apiKey: key }, 15000);
+      var sc = await callAccountsTool({ action: 'add_apikey', apiKey: key });
       if (sc && sc.ok) {
         $('apiKeyInput').value = '';
         showToast('API Key 已保存（' + (sc.masked || '') + '）', 'ok');
@@ -2461,21 +2572,82 @@ html[data-theme="dark"] {
     }
   }
 
+  async function submitConnectorCredential(route) {
+    var input = $('connectorCredentialInput');
+    var credential = input ? (input.value || '').trim() : '';
+    if (!credential) { showToast('请粘贴凭证 JSON 或 Token', 'err'); return; }
+    var saveBtn = $('saveCredentialBtn');
+    if (saveBtn) saveBtn.disabled = true;
+    try {
+      var sc = await callAccountsTool({ action: 'save_credential', route: route, credential: credential });
+      if (sc && sc.ok) {
+        if (input && document.body.contains(input)) input.value = '';
+        showToast((route === 'workbuddy' ? 'WorkBuddy' : 'Trae') + ' 凭证已保存', 'ok');
+        await loadAccounts();
+        renderAccountSection();
+        refreshQuota(true);
+      } else {
+        showToast('凭证保存失败：' + ((sc && sc.error) || '未知错误'), 'err');
+      }
+    } catch (err) {
+      showToast('凭证保存失败：' + err.message, 'err');
+    } finally {
+      if (saveBtn && document.body.contains(saveBtn)) saveBtn.disabled = false;
+    }
+  }
+
   async function showLoginGuide(route) {
     var box = $('loginGuideBox');
     if (!box) return;
     box.innerHTML = '<p class="hint">正在获取登录指引…</p>';
     try {
-      var sc = await callServerTool('deepseek_accounts', { action: 'launch_login', route: route }, 15000);
-      if (!sc) { box.innerHTML = ''; return; }
-      var html = '<div class="callout"><div style="min-width:0;flex:1">';
-      if (sc.hint) html += '<p class="hint" style="color:var(--fg)">' + esc(sc.hint) + '</p>';
-      if (Array.isArray(sc.commands) && sc.commands.length) {
-        html += '<pre class="code" style="margin-top:6px">' + esc(sc.commands.join('\n')) + '</pre>';
-      } else if (sc.command) {
-        html += '<pre class="code" style="margin-top:6px">' + esc(sc.command) + '</pre>';
+      var sc = await callAccountsTool({ action: 'launch_login', route: route });
+      if (!sc) throw new Error('宿主未返回登录指引');
+      var commandText = function (value) {
+        if (Array.isArray(value)) return value.map(function (item) {
+          if (item && typeof item === 'object') return item.command || item.text || JSON.stringify(item);
+          return String(item);
+        }).join('\n');
+        if (value && typeof value === 'object') return value.command || value.text || JSON.stringify(value);
+        return value ? String(value) : '';
+      };
+      var html = '<div class="callout login-guide"><div class="login-guide-body">';
+      var hasContent = false;
+      if (sc.hint) {
+        html += '<p class="hint" style="color:var(--fg)">' + esc(sc.hint) + '</p>';
+        hasContent = true;
       }
-      if (sc.credentialFile) html += '<p class="hint" style="margin-top:4px">凭据路径：' + esc(sc.credentialFile) + '</p>';
+      if (Array.isArray(sc.steps) && sc.steps.length) {
+        html += '<ol class="login-guide-steps">' + sc.steps.map(function (step) {
+          var stepHtml;
+          if (step && typeof step === 'object') {
+            var title = step.title || step.text || step.description || '';
+            var detail = step.detail || step.command || '';
+            stepHtml = esc(title) + (detail ? '<br><code>' + esc(detail) + '</code>' : '');
+          } else {
+            stepHtml = esc(step);
+          }
+          return '<li>' + stepHtml + '</li>';
+        }).join('') + '</ol>';
+        hasContent = true;
+      }
+      if (Array.isArray(sc.commands) && sc.commands.length) {
+        html += '<p class="hint">命令：</p><pre class="code">' + esc(commandText(sc.commands)) + '</pre>';
+        hasContent = true;
+      }
+      if (sc.command) {
+        html += '<p class="hint">命令：</p><pre class="code">' + esc(commandText(sc.command)) + '</pre>';
+        hasContent = true;
+      }
+      if (sc.toolCommand) {
+        html += '<p class="hint">工具命令：</p><pre class="code">' + esc(commandText(sc.toolCommand)) + '</pre>';
+        hasContent = true;
+      }
+      if (sc.credentialFile) {
+        html += '<p class="hint">凭据文件：<code>' + esc(sc.credentialFile) + '</code></p>';
+        hasContent = true;
+      }
+      if (!hasContent) html += '<p class="hint">已获取登录指引，但服务端未返回详细内容；可稍后重试或使用上方「导入凭证 / Token」。</p>';
       html += '</div></div>';
       box.innerHTML = html;
     } catch (err) {
