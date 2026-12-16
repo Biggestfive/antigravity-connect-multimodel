@@ -27,7 +27,9 @@
     "test": "node scripts/smoke-test.mjs",
     "test:v17": "node scripts/test-v17.mjs",
     "test:standalone": "node scripts/test-standalone.mjs",
-    "test:custom-api": "node scripts/test-custom-api.mjs"
+    "test:custom-api": "node scripts/test-custom-api.mjs",
+    "test:arch": "node scripts/test-arch.mjs",
+    "install:plugin": "node scripts/install.mjs"
   },
   "dependencies": {
     "@deepseek-ai/dsh": "^0.3.0-rc.2",

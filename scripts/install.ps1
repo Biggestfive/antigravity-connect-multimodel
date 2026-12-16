@@ -19,7 +19,7 @@ $repoRoot = Split-Path -Parent $PSScriptRoot
 
 Write-Host "[1/4] Copying plugin files to $TargetDir ..."
 New-Item -ItemType Directory -Force $TargetDir | Out-Null
-foreach ($item in @('assets', 'resources', 'routes', 'scripts', 'skills', 'plugin.json', 'package.json', 'server.mjs', 'README.md', 'LICENSE')) {
+foreach ($item in @('assets', 'resources', 'routes', 'scripts', 'skills', 'src', 'plugin.json', 'package.json', 'server.mjs', 'README.md', 'README.en.md', 'LICENSE')) {
     $src = Join-Path $repoRoot $item
     if (Test-Path -LiteralPath $src) {
         Copy-Item -LiteralPath $src -Destination $TargetDir -Recurse -Force

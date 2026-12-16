@@ -23,6 +23,17 @@ import readline from 'node:readline'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { createRequire } from 'node:module'
 
+// Extracted subsystems (zero-dependency, individually testable modules under src/).
+import { createJobStore } from './src/jobs/job-store.mjs'
+import { createRouteHealthTracker } from './src/routes/health-cooldown.mjs'
+import {
+  normalizeCustomApi,
+  trimTrailingSlash,
+  inferCustomModelCapabilities,
+  parseScannedModelsPayload,
+  scanCustomProviderModels,
+} from './src/custom-api/scanner.mjs'
+
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 function resolveEnvPath(val, fallback) {
   if (!val || typeof val !== 'string') return fallback
@@ -70,6 +81,7 @@ const STATE_FILE = path.join(DATA_DIR, 'panel-state.json')
 const CHANNELS_FILE = path.join(ROUTES_DIR, 'channels.json')
 const MAX_HISTORY = 30
 const MAX_RECENT_JOBS = 10
+const MAX_JOB_RESULTS = 50
 const JOB_POLL_INTERVAL_MS = 800
 const QUOTA_SAMPLE_TIMEOUT_MS = 4000
 const CONNECTORS_DIR_ENV = resolveEnvPath(process.env.NEON_DSH_CONNECTORS_DIR, '')
@@ -79,19 +91,9 @@ const DESKTOP_PROFILE_DIR = path.join(DESKTOP_HOME, 'profiles', 'desktop')
 // The four wire protocols @deepseek-ai/dsh-llm-pi-ai/provider accepts in a route's `api:` field.
 const CUSTOM_API_KIND = 'custom-api'
 const CUSTOM_API_PRIORITY = 40
+// Canonical protocol ids; the alias table (openai / anthropic / gemini / …) and the
+// normalizeCustomApi() resolver live in src/custom-api/scanner.mjs.
 const CUSTOM_API_PROTOCOLS = ['openai-completions', 'openai-responses', 'anthropic-messages', 'google-generative-ai']
-// Accepted spellings -> canonical protocol (the panel sends whatever the user picked).
-const CUSTOM_API_ALIASES = {
-  openai: 'openai-completions',
-  'openai-chat': 'openai-completions',
-  chat: 'openai-completions',
-  anthropic: 'anthropic-messages',
-  claude: 'anthropic-messages',
-  gemini: 'google-generative-ai',
-  google: 'google-generative-ai',
-  'google-ai': 'google-generative-ai',
-  'google-generative': 'google-generative-ai',
-}
 // Built-in route names a custom provider must never shadow.
 const RESERVED_ROUTE_NAMES = new Set(['workbuddy', 'qwenwork', 'trae', 'doubao', 'apikey', 'account', 'auto'])
 // pi-ai thinking levels, in escalation order (only `off` may leave an empty value).
@@ -211,232 +213,57 @@ function killProcessTree(child) {
   try { child.kill() } catch {}
 }
 
-// ---------- live job tracking (in-memory) ----------
+// ---------- live job tracking (delegated to src/jobs/job-store.mjs) ----------
+// The store owns the active / recent / result / waiter maps plus <DATA_DIR>/jobs persistence,
+// so a restarted server can still answer multimodel_jobs status/result for earlier dispatches.
+const JOB_STORE = createJobStore({
+  dataDir: DATA_DIR,
+  maxRecentJobs: MAX_RECENT_JOBS,
+  maxJobResults: MAX_JOB_RESULTS,
+})
+JOB_STORE.restoreFromDisk()
 
-const ACTIVE_JOBS = new Map()
-const RECENT_JOBS = []
-const JOB_RESULTS = new Map() // jobId -> final report (FIFO, max 50)
-const JOB_WAITERS = new Map() // jobId -> Set<fn>
-const MAX_JOB_RESULTS = 50
+// Read-only views kept for the few call sites that inspect live state directly.
+const ACTIVE_JOBS = JOB_STORE.activeJobs
+const RECENT_JOBS = JOB_STORE.recentJobs
+const JOB_RESULTS = JOB_STORE.jobResults
+const JOB_WAITERS = JOB_STORE.jobWaiters
 
-function newJobId() {
-  return `job-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`
-}
+const {
+  newJobId,
+  summarizeTask,
+  publicJob,
+  storeJobResult,
+  notifyJobWaiters,
+  waitForJob,
+  finishJob,
+  readJobStatusFile,
+  jobsSnapshot,
+  getJobPublicById,
+  persistJob,
+  cancelJob: cancelStoredJob,
+} = JOB_STORE
 
-function summarizeTask(input) {
-  const raw = String((input && (input.task || input.taskFile)) || '').replace(/\s+/g, ' ').trim()
-  return raw.length > 160 ? raw.slice(0, 160) + '…' : raw
-}
-
-function publicJob(job) {
-  if (!job) return null
-  const startedMs = typeof job.startedAtMs === 'number' ? job.startedAtMs : Date.parse(job.startedAt) || Date.now()
-  const endMs = typeof job.finishedAtMs === 'number' ? job.finishedAtMs : Date.now()
-  const kind = job.kind || 'single'
-  const out = {
-    jobId: job.jobId,
-    kind,
-    role: job.role || null,
-    route: job.route || null,
-    model: job.model || null,
-    workDir: job.workDir || null,
-    taskSummary: job.taskSummary || '',
-    startedAt: job.startedAt,
-    finishedAt: job.finishedAt || null,
-    durationMs: Math.max(0, endMs - startedMs),
-    status: job.status || 'running',
-    toolCalls: typeof job.toolCalls === 'number' ? job.toolCalls : 0,
-    lastEvent: job.lastEvent || '',
-    sessionId: job.sessionId || null,
-    hasResult: JOB_RESULTS.has(job.jobId),
-    fallbackUsed: !!job.fallbackUsed,
-  }
-  if (kind === 'parallel') {
-    out.progress = job.progress || null
-    out.subJobIds = Array.isArray(job.subJobIds) ? [...job.subJobIds] : undefined
-  }
-  return out
-}
-
+// Persist on registration so a crash mid-dispatch still leaves a resolvable jobId behind;
+// finishJob() writes the finished snapshot + final report on its own.
 function registerJob(job) {
-  ACTIVE_JOBS.set(job.jobId, job)
-  return job
+  const registered = JOB_STORE.registerJob(job)
+  if (registered && registered.jobId) {
+    try { JOB_STORE.persistJob(registered) } catch {}
+  }
+  return registered
 }
 
-function storeJobResult(jobId, report) {
-  const key = String(jobId || '').trim()
-  if (!key) return
-  if (JOB_RESULTS.has(key)) {
-    JOB_RESULTS.set(key, report)
-    return
-  }
-  JOB_RESULTS.set(key, report)
-  while (JOB_RESULTS.size > MAX_JOB_RESULTS) {
-    const oldest = JOB_RESULTS.keys().next().value
-    if (oldest === undefined) break
-    JOB_RESULTS.delete(oldest)
-  }
+// Cancellation delegates to the store; the server killer stays the default so a cancelled job
+// still takes the whole worker process tree down.
+function cancelJob(jobId, killer) {
+  return cancelStoredJob(jobId, typeof killer === 'function' ? killer : killProcessTree)
 }
 
-function notifyJobWaiters(jobId, payload) {
-  const key = String(jobId || '').trim()
-  if (!key) return
-  const set = JOB_WAITERS.get(key)
-  if (!set || !set.size) return
-  JOB_WAITERS.delete(key)
-  const body = payload && typeof payload === 'object'
-    ? payload
-    : { done: true, jobId: key, report: JOB_RESULTS.has(key) ? JOB_RESULTS.get(key) : null }
-  for (const fn of [...set]) {
-    try { fn(body) } catch {}
-  }
-}
-
-function waitForJob(jobId, waitMs) {
-  const key = String(jobId || '').trim()
-  const ms = Math.max(0, Number(waitMs) || 0)
-  return new Promise((resolve) => {
-    if (!key || !ACTIVE_JOBS.has(key)) {
-      resolve({ done: true, jobId: key, report: JOB_RESULTS.has(key) ? JOB_RESULTS.get(key) : null })
-      return
-    }
-    let settled = false
-    let timer = null
-    const set = JOB_WAITERS.get(key) || new Set()
-    JOB_WAITERS.set(key, set)
-    const settle = (payload) => {
-      if (settled) return
-      settled = true
-      if (timer) clearTimeout(timer)
-      set.delete(settle)
-      if (set.size === 0 && JOB_WAITERS.get(key) === set) JOB_WAITERS.delete(key)
-      resolve(payload && typeof payload === 'object' ? payload : { done: true, jobId: key })
-    }
-    set.add(settle)
-    timer = setTimeout(() => settle({ done: false, timedOut: true, jobId: key }), ms)
-  })
-}
-
-function finishJob(jobId, status, report) {
-  const job = ACTIVE_JOBS.get(jobId)
-  if (!job) {
-    const hasReport = report !== undefined && report !== null
-    if (hasReport) storeJobResult(jobId, report)
-    notifyJobWaiters(jobId, {
-      done: true,
-      jobId,
-      report: hasReport ? report : (JOB_RESULTS.has(jobId) ? JOB_RESULTS.get(jobId) : null),
-    })
-    return null
-  }
-  ACTIVE_JOBS.delete(jobId)
-  if (job.status !== 'cancelled') job.status = status || 'done'
-  job.finishedAtMs = Date.now()
-  job.finishedAt = new Date(job.finishedAtMs).toISOString()
-  if (job.status === 'running') job.status = status || 'done'
-  if (report !== undefined && report !== null) storeJobResult(jobId, report)
-  const snapshot = publicJob(job)
-  RECENT_JOBS.unshift(snapshot)
-  if (RECENT_JOBS.length > MAX_RECENT_JOBS) RECENT_JOBS.length = MAX_RECENT_JOBS
-  if (job.statusFile) { try { fs.unlinkSync(job.statusFile) } catch {} }
-  notifyJobWaiters(jobId, {
-    done: true,
-    jobId,
-    report: report !== undefined && report !== null ? report : (JOB_RESULTS.has(jobId) ? JOB_RESULTS.get(jobId) : null),
-    job: snapshot,
-  })
-  return snapshot
-}
-
-function readJobStatusFile(job) {
-  if (!job || !job.statusFile) return false
-  let parsed = null
-  try {
-    const raw = fs.readFileSync(job.statusFile, 'utf8').replace(/^\uFEFF/, '')
-    parsed = JSON.parse(raw)
-  } catch { return false }
-  if (!parsed || typeof parsed !== 'object') return false
-  if (typeof parsed.toolCalls === 'number') job.toolCalls = parsed.toolCalls
-  if (typeof parsed.lastEvent === 'string' && parsed.lastEvent) job.lastEvent = parsed.lastEvent
-  if (typeof parsed.sessionId === 'string' && parsed.sessionId) job.sessionId = parsed.sessionId
-  return true
-}
-
-function jobsSnapshot() {
-  return {
-    active: [...ACTIVE_JOBS.values()].map(publicJob),
-    recentDone: RECENT_JOBS.map((j) => ({ ...j })),
-  }
-}
-
-function getJobPublicById(jobId) {
-  const key = String(jobId || '').trim()
-  if (!key) return null
-  const active = ACTIVE_JOBS.get(key)
-  if (active) return { job: publicJob(active), done: false }
-  const recent = RECENT_JOBS.find((j) => j && j.jobId === key)
-  if (recent) {
-    return { job: { ...recent, hasResult: JOB_RESULTS.has(key) || !!recent.hasResult }, done: true }
-  }
-  if (JOB_RESULTS.has(key)) {
-    const report = JOB_RESULTS.get(key)
-    return {
-      job: {
-        jobId: key,
-        kind: 'single',
-        role: null,
-        route: (report && report.route) || null,
-        model: (report && report.model) || null,
-        workDir: null,
-        taskSummary: '',
-        startedAt: null,
-        finishedAt: null,
-        durationMs: typeof (report && report.durationMs) === 'number' ? report.durationMs : null,
-        status: (report && report.ok === false) ? 'failed' : 'done',
-        toolCalls: (report && report.toolCalls) || 0,
-        lastEvent: '',
-        sessionId: (report && report.sessionId) || null,
-        hasResult: true,
-        fallbackUsed: !!(report && report.fallbackUsed),
-      },
-      done: true,
-    }
-  }
-  return null
-}
-
-function cancelJob(jobId) {
-  const key = String(jobId || '').trim()
-  if (!key) return { ok: false, error: 'jobId is required for action=cancel' }
-  const job = ACTIVE_JOBS.get(key)
-  if (!job) {
-    const done = RECENT_JOBS.find((j) => j.jobId === key)
-    if (done) return { ok: false, error: `job already finished (status: ${done.status})`, job: { ...done } }
-    return { ok: false, error: `job not found: ${key}` }
-  }
-  if (job.status !== 'running') {
-    return { ok: false, error: `job is not running (status: ${job.status})`, job: publicJob(job) }
-  }
-  if (job.kind === 'parallel') {
-    job.cancelled = true
-    job.status = 'cancelled'
-    job.lastEvent = '已请求中止并行批次'
-    if (Array.isArray(job.subJobIds)) {
-      for (const subId of job.subJobIds) {
-        const sub = ACTIVE_JOBS.get(subId)
-        if (sub && sub.status === 'running') {
-          try { cancelJob(subId) } catch {}
-        }
-      }
-    }
-    return { ok: true, jobId: key, status: 'cancelled', job: publicJob(job) }
-  }
-  job.cancelled = true
-  job.status = 'cancelled'
-  job.lastEvent = '已请求中止任务'
-  killProcessTree(job.child)
-  return { ok: true, jobId: key, status: 'cancelled', job: publicJob(job) }
-}
+// ---------- per-route health / cooldown breaker (src/routes/health-cooldown.mjs) ----------
+// A channel that failed with a retryable upstream error (402 / 429 / 503) is parked for a short
+// cooldown and skipped by automatic failover until it expires; a success clears it again.
+const ROUTE_HEALTH = createRouteHealthTracker()
 
 function ensureDataDir() {
   try { fs.mkdirSync(DATA_DIR, { recursive: true }) } catch {}
@@ -2628,17 +2455,8 @@ function setRouteEnabledModels(route, enabledModelIds, modelSettings) {
 // the user enabled + per-model context/effort overrides, and routes/<route>.yml is always
 // regenerated from that record (never hand-edited). The API key never enters either file —
 // only the env-var name does, and the value lives in <DSH_HOME>/.env.
-
-function normalizeCustomApi(api) {
-  const raw = String(api || '').trim().toLowerCase()
-  if (!raw) return CUSTOM_API_PROTOCOLS[0]
-  const canonical = CUSTOM_API_ALIASES[raw] || raw
-  return CUSTOM_API_PROTOCOLS.includes(canonical) ? canonical : CUSTOM_API_PROTOCOLS[0]
-}
-
-function trimTrailingSlash(url) {
-  return String(url || '').trim().replace(/\/+$/, '')
-}
+// Protocol normalization / URL trimming come from src/custom-api/scanner.mjs (imported above);
+// only the http(s) validation of a *saved* baseURL stays local to this file.
 
 function isValidHttpUrl(value) {
   try {
@@ -2655,31 +2473,6 @@ function yamlScalar(value) {
   return /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(text) ? text : JSON.stringify(text)
 }
 
-// Context window a model family normally ships, used only when the remote listing is silent.
-function guessCustomContextWindow(id) {
-  const text = String(id || '')
-  if (/claude/i.test(text)) return 200000
-  if (/gemini/i.test(text)) return 1000000
-  if (/gpt-5|o1|o3|o4/i.test(text)) return 400000
-  if (/gpt-4/i.test(text)) return 128000
-  if (/deepseek/i.test(text)) return 128000
-  if (/qwen/i.test(text)) return 131072
-  if (/kimi|moonshot/i.test(text)) return 262144
-  if (/glm/i.test(text)) return 128000
-  if (/minimax/i.test(text)) return 204800
-  if (/step/i.test(text)) return 128000
-  if (/llama|mistral|mixtral|command/i.test(text)) return 131072
-  return 200000
-}
-
-// Reasoning-capable families get thinking levels even when the gateway does not advertise them.
-function guessCustomSupportedEfforts(id) {
-  const text = String(id || '')
-  if (!/reason|thinking|o1|o3|o4|gpt-5|claude|gemini-2\.5|gemini-3|deepseek|qwen|glm|kimi|minimax|step/i.test(text)) return []
-  if (/o1|o3|o4|gpt-5/i.test(text)) return ['low', 'medium', 'high', 'xhigh']
-  return ['low', 'medium', 'high']
-}
-
 function normalizeCustomThinkingEffort(value) {
   const raw = String(value === undefined || value === null ? '' : value).trim().toLowerCase()
   if (!raw) return ''
@@ -2688,35 +2481,22 @@ function normalizeCustomThinkingEffort(value) {
 
 // One stored/scanned model record. Every field the UI needs is materialised here so both
 // listRoutes() and the model manager read the same shape without re-scanning the upstream.
+// Capability inference (context window / thinking levels / max tokens) lives in
+// src/custom-api/scanner.mjs so the panel scanner and the stored record cannot drift apart.
 function buildCustomModel(item) {
   const source = item && typeof item === 'object' ? item : {}
   const id = String(source.id || '').trim()
   if (!id) return null
-  const rawContext = toFiniteNumber(
-    source.contextWindow !== undefined && source.contextWindow !== null
-      ? source.contextWindow
-      : (source.context_window ?? source.context_length ?? source.max_input_tokens ?? source.inputTokenLimit),
-  )
-  const contextWindow = rawContext !== null && rawContext > 0 ? Math.round(rawContext) : guessCustomContextWindow(id)
-  const rawEfforts = Array.isArray(source.supportedEfforts)
-    ? source.supportedEfforts
-    : (Array.isArray(source.supported_efforts) ? source.supported_efforts : null)
-  const efforts = rawEfforts
-    ? [...new Set(rawEfforts.map((x) => String(x || '').trim().toLowerCase()).filter((x) => THINKING_EFFORT_ORDER.includes(x)))]
-    : guessCustomSupportedEfforts(id)
-  const rawMax = toFiniteNumber(
-    source.maxTokens ?? source.max_tokens ?? source.maxOutputTokens ?? source.max_output_tokens
-      ?? source.outputTokenLimit ?? (source.top_provider && source.top_provider.max_completion_tokens),
-  )
-  const defaultEffort = normalizeCustomThinkingEffort(source.defaultEffort)
+  const inferred = inferCustomModelCapabilities(id, source)
+  const contextWindow = inferred.contextWindow
   return {
     id,
     name: String(source.name || source.displayName || source.display_name || id).trim() || id,
     contextWindow,
     contextOptions: computeContextOptions('custom', contextWindow, null),
-    supportedEfforts: efforts,
-    ...(defaultEffort ? { defaultEffort } : {}),
-    ...(rawMax !== null && rawMax > 0 ? { maxTokens: Math.round(rawMax) } : {}),
+    supportedEfforts: inferred.supportedEfforts,
+    ...(inferred.defaultEffort ? { defaultEffort: inferred.defaultEffort } : {}),
+    ...(inferred.maxTokens ? { maxTokens: inferred.maxTokens } : {}),
   }
 }
 
@@ -2793,85 +2573,10 @@ function listCustomProviders() {
     .map((ch) => customProviderPublicView(ch))
 }
 
-// Candidate listing URLs, most likely first. Mirrors dsh-llm-pi-ai's discovery.listingUrl():
-// OpenAI protocols list at {base}/models, Anthropic at {root}/v1/models, Gemini at
-// {baseURL}/models?pageSize=… where the base already carries the API version.
-function customScanUrls(api, baseURL) {
-  const base = trimTrailingSlash(baseURL)
-  if (!base) return []
-  if (api === 'anthropic-messages') {
-    if (/\/v1$/i.test(base)) return [`${base}/models?limit=1000`]
-    return [`${base}/v1/models?limit=1000`]
-  }
-  if (api === 'google-generative-ai') {
-    const urls = [`${base}/models?pageSize=1000`]
-    if (!/\/v1beta\b/i.test(base)) urls.push(`${base}/v1beta/models?pageSize=1000`)
-    return [...new Set(urls)]
-  }
-  // openai-completions / openai-responses: a base that already carries an API version
-  // segment (…/v1, …/openai/v1) is complete, otherwise try the versioned path too.
-  const pathPart = base.replace(/^https?:\/\/[^/]+/i, '')
-  if (/\/v\d+(\/|$)/i.test(pathPart)) return [`${base}/models`]
-  return [`${base}/models`, `${base}/v1/models`]
-}
-
-function customScanHeaders(api, apiKey) {
-  const key = String(apiKey || '').trim()
-  if (api === 'anthropic-messages') {
-    return { 'x-api-key': key, 'anthropic-version': '2023-06-01', accept: 'application/json' }
-  }
-  if (api === 'google-generative-ai') {
-    return { 'x-goog-api-key': key, accept: 'application/json' }
-  }
-  return { authorization: `Bearer ${key}`, accept: 'application/json' }
-}
-
-async function fetchJsonOnce(url, headers, timeoutMs) {
-  const ctl = new AbortController()
-  const timer = setTimeout(() => ctl.abort(), timeoutMs)
-  try {
-    const res = await fetch(url, { method: 'GET', headers, signal: ctl.signal })
-    const text = await res.text().catch(() => '')
-    let json = null
-    try { json = text ? JSON.parse(text) : null } catch { json = null }
-    return { ok: res.ok, status: res.status, text, json }
-  } finally {
-    clearTimeout(timer)
-  }
-}
-
-function parseScannedModels(api, json) {
-  if (!json || typeof json !== 'object') return []
-  const raw = Array.isArray(json.data) ? json.data
-    : (Array.isArray(json.models) ? json.models
-      : (Array.isArray(json.result) ? json.result : []))
-  const out = []
-  const seen = new Set()
-  for (const item of raw) {
-    if (!item || typeof item !== 'object') continue
-    if (api === 'google-generative-ai') {
-      const methods = Array.isArray(item.supportedGenerationMethods) ? item.supportedGenerationMethods : null
-      if (methods && !methods.includes('generateContent')) continue
-      const id = String(item.id || item.name || '').trim().replace(/^models\//i, '')
-      if (!id || seen.has(id)) continue
-      seen.add(id)
-      out.push(buildCustomModel({
-        id,
-        name: item.displayName || item.display_name || id,
-        contextWindow: item.inputTokenLimit,
-        maxTokens: item.outputTokenLimit,
-      }))
-      continue
-    }
-    const id = String(item.id || item.name || item.model || '').trim()
-    if (!id || seen.has(id)) continue
-    seen.add(id)
-    out.push(buildCustomModel({ ...item, id }))
-  }
-  return out.filter(Boolean)
-}
-
-async function scanCustomProviderModels({ route, api, baseURL, apiKey, timeoutMs } = {}) {
+// Endpoint discovery (protocol-specific /models URLs), auth headers and payload parsing all
+// live in src/custom-api/scanner.mjs. This wrapper only resolves the saved channel
+// (route -> api / baseURL / apiKeyEnv) and re-shapes the scan into the plugin's record format.
+async function scanCustomProvider({ route, api, baseURL, apiKey, timeoutMs } = {}) {
   const { byRoute } = loadChannelRegistry()
   const key = route ? String(route).trim().toLowerCase() : ''
   const existing = key ? byRoute.get(key) : null
@@ -2885,42 +2590,26 @@ async function scanCustomProviderModels({ route, api, baseURL, apiKey, timeoutMs
   const storedKey = readCustomApiKey(existing || { apiKeyEnv: customApiKeyEnvName(key) })
   const keyValue = String(apiKey || storedKey.value || '').trim()
   if (!keyValue) throw new Error('扫描需要 API Key：请填写 apiKey，或先保存该通道的密钥')
-  const headers = customScanHeaders(protocol, keyValue)
-  const urls = customScanUrls(protocol, target)
-  const timeout = Math.min(60000, Math.max(5000, toFiniteNumber(timeoutMs) || 20000))
-  const failures = []
-  for (const url of urls) {
-    let res
-    try {
-      res = await fetchJsonOnce(url, headers, timeout)
-    } catch (err) {
-      failures.push(`${url} -> ${String((err && err.message) || err)}`)
-      continue
-    }
-    if (!res.ok) {
-      failures.push(`${url} -> HTTP ${res.status}`)
-      continue
-    }
-    const models = parseScannedModels(protocol, res.json)
-    if (!models.length) {
-      failures.push(`${url} -> 未解析到模型（响应缺少 data / models 数组）`)
-      continue
-    }
-    return {
-      ok: true,
-      route: key || null,
-      api: protocol,
-      baseURL: target,
-      scannedUrl: url,
-      count: models.length,
-      models,
-      apiKeyEnv: storedKey.name || null,
-      apiKeyMasked: maskSecret(keyValue),
-      hasApiKey: true,
-      warnings: failures,
-    }
+  const scanned = await scanCustomProviderModels({
+    api: protocol,
+    baseURL: target,
+    apiKey: keyValue,
+    computeContextOptions,
+    timeoutMs,
+  })
+  return {
+    ok: true,
+    route: key || null,
+    api: scanned.api,
+    baseURL: target,
+    scannedUrl: scanned.endpoint,
+    count: scanned.count,
+    models: normalizeCustomModelList(scanned.models) || [],
+    apiKeyEnv: storedKey.name || null,
+    apiKeyMasked: maskSecret(keyValue),
+    hasApiKey: true,
+    warnings: [],
   }
-  throw new Error(`模型扫描失败：${failures.join('；') || '上游无响应'}`)
 }
 
 function validateCustomProviderRoute(raw) {
@@ -3522,7 +3211,10 @@ function buildFallbackCandidates(input) {
       contextWindow: typeof inp.contextWindow === 'number' ? inp.contextWindow : null,
     })
   }
-  return candidates
+  // Automatic failover prefers channels that are not cooling down after a 402/429/503.
+  // When every candidate is parked the full list is returned so a dispatch still has a fallback.
+  const ready = candidates.filter((c) => !ROUTE_HEALTH.isCoolingDown(c.route).cooling)
+  return ready.length ? ready : candidates
 }
 
 function failoverEligible(input, report) {
@@ -3577,8 +3269,22 @@ async function runWorkerWithFallback(input, opts = {}) {
     const ok = !!rep && rep.ok !== false
     const cls = ok ? null : classifyFailoverError(rep)
     const errorText = ok ? null : ((rep && (rep.error || (Array.isArray(rep.errors) && rep.errors[0]))) || null)
+    const usedRoute = (rep && rep.route) || (inp && inp.route) || 'auto'
+    // Route health: a success clears the channel's cooldown; a retryable upstream failure with
+    // zero tool calls parks it so automatic failover stops preferring it for a while.
+    if (ok) {
+      ROUTE_HEALTH.markSuccess(usedRoute)
+    } else if (
+      cls
+      && !(inp && inp.dryRun)
+      && rep && rep.ok === false
+      && !rep.cancelled
+      && (rep.toolCalls || 0) === 0
+    ) {
+      ROUTE_HEALTH.markFailure(usedRoute, cls, errorText ? String(errorText) : null)
+    }
     attempts.push({
-      route: (rep && rep.route) || (inp && inp.route) || 'auto',
+      route: usedRoute,
       model: (rep && rep.model) || (inp && inp.model) || null,
       ok,
       reason: ok ? null : (cls || 'error'),
@@ -3640,6 +3346,29 @@ async function runWorkerWithFallback(input, opts = {}) {
   storeJobResult(jobId, finalReport)
   const liveJob = ACTIVE_JOBS.get(jobId)
   if (liveJob) finishJob(jobId, reportFinalStatus(finalReport), finalReport)
+  if (finalReport.ok !== false) ROUTE_HEALTH.markSuccess(finalReport.route || currentInput.route)
+  // finishJob() already persists the finished snapshot; this covers the job that was never
+  // registered (dryRun) or was closed by an earlier attempt, so the final report still lands
+  // on disk for Job 持久化恢复.
+  try {
+    persistJob(liveJob || {
+      jobId,
+      kind: options.kind || 'single',
+      role: baseInput.role || null,
+      route: finalReport.route || null,
+      model: finalReport.model || null,
+      workDir: baseInput.workDir || null,
+      taskSummary: summarizeTask(baseInput),
+      startedAtMs: Date.now(),
+      startedAt: new Date().toISOString(),
+      finishedAtMs: Date.now(),
+      finishedAt: new Date().toISOString(),
+      status: reportFinalStatus(finalReport),
+      toolCalls: typeof finalReport.toolCalls === 'number' ? finalReport.toolCalls : 0,
+      lastEvent: '',
+      sessionId: finalReport.sessionId || null,
+    }, finalReport)
+  } catch {}
   return finalReport
 }
 
@@ -4537,9 +4266,11 @@ async function callTool(name, args) {
   }
   if (name === 'deepseek_quota') {
     const quota = await getQuota(!!args.force)
+    // Backward compatible: every existing quota field is untouched, channel cooldowns ride along.
+    const res = { ...quota, routeCooldowns: ROUTE_HEALTH.snapshot() }
     return {
-      content: [{ type: 'text', text: JSON.stringify(quota, null, 2) }],
-      structuredContent: quota,
+      content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
+      structuredContent: res,
       isError: false,
     }
   }
@@ -4632,7 +4363,7 @@ async function callTool(name, args) {
     }
     if (action === 'customProviderScan') {
       try {
-        const res = { action, ...(await scanCustomProviderModels({
+        const res = { action, ...(await scanCustomProvider({
           route: args.route,
           api: args.api,
           baseURL: args.baseURL,
@@ -4922,7 +4653,7 @@ async function callTool(name, args) {
         }
       }
       if (action === 'list') {
-        const snapshot = jobsSnapshot()
+        const snapshot = { ...jobsSnapshot(), routeCooldowns: ROUTE_HEALTH.snapshot() }
         return { content: [{ type: 'text', text: JSON.stringify(snapshot, null, 2) }], structuredContent: snapshot, isError: false }
       }
       if (action === 'status' || action === 'result' || action === 'wait') {
