@@ -16,6 +16,7 @@
 - **异步派单，突破 3 分钟超时**：`deepseek_code` 与 `deepseek_parallel` 支持 `async: true`，立即返回 `jobId`；随后用 `multimodel_jobs` 的 `wait`（默认 120s、最长 150s，可多次分段等待）/ `status` / `result` / `cancel` 跟踪或中止，彻底绕开宿主单次 MCP 调用 180s 的超时限制，长任务可稳定跑满 worker 默认的 10 分钟预算。
 - **402 / 429 自动容错切路**：worker 首轮 `toolCalls === 0` 时遇积分不足（402）、限流（429）或 502/503，按 `fallback` 顺序或 `autoFallback: true`（默认开启）自动切换等价模型的其它通道重试；一旦已产生工具调用或文件改动即停止切路。自动切路只在非官方、`autoEligible` 的通道之间进行，绝不会把官方付费通道当作隐式兜底。
 - **第三方 API 接入与自动扫描**：支持 OpenAI Chat（`openai-completions`）、OpenAI Responses（`openai-responses`）、Anthropic Messages（`anthropic-messages`）与 Google Gemini（`google-generative-ai`）四种协议；填入 Base URL 与 Key 后自动扫描 `/models` 候选模型，可逐模型启用/停用并调节上下文窗口与思考强度。服务端强校验：**只有用户已启用的模型才能被派单**。
+- **多通道账号与额度能力**：支持 WorkBuddy 浏览器 OAuth 登录、千问办公 QwenWork Device Flow / PAT 多账号池、Trae 本机客户端同步与去重、豆包桌面会话，并提供每日自动签到与额度不足自动切号。
 - **三角色编排预设（规划 / 执行 / 审核复核）**：通过对话工具 `multimodel_orchestration` 或侧边栏预设卡片，为规划（planner）、编码执行（executor）、审核复核（reviewer）三个阶段绑定默认模型，内置「自主架构（auto）」「旗舰均衡」「极速省积分」「全栈前端」「零积分免费」五套预设，也可完全交给主模型动态编排。预设仅作为默认绑定，`deepseek_code` / `deepseek_parallel` 不会隐式套用，需由主模型显式传入 `route` / `model`。
 - **5-Tab 可视化面板（`multimodel_panel`）**：
   - **派单**：通道与模型胶囊、三角色预设、上下文窗口与思考强度覆盖，支持在对话中派单或在面板内直接执行。
@@ -104,6 +105,9 @@ npm test                  # 基础冒烟：MCP 握手、工具注册、资源读
 npm run test:v17          # v1.7.0 回归：异步派单与 job 分段等待/中止、402/429/503 容错、- insert: 路由同步、参数宽容度、.ps1 UTF-8 BOM
 npm run test:standalone   # 无 DSH 独立运行：standalone 同步、dsh-home 凭据、add_apikey、worker dry-run
 npm run test:custom-api   # 四种第三方协议扫描、逐模型启用校验、通道删除清理
+npm run test:parallel     # 并行子代理路径守卫：跨子代理写路径冲突检测、越界写拦截与临时 worktree 清理
+npm run test:quota        # 额度服务：数值提取、消耗增量计算与额度采样器
+npm run test:accounts     # 账号登录：WorkBuddy OAuth、Trae 本机同步去重、QwenWork Device Flow 多账号池与每日签到
 ```
 
 测试默认使用本地 mock 与临时目录，不消耗真实模型额度；连接器检查会访问 npm registry 获取最新版本号。

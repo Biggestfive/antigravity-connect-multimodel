@@ -1,0 +1,402 @@
+// MCP tool definitions, kept separate from server dispatch logic.
+// Dynamic schema dependencies are injected by server.mjs to avoid circular imports.
+export function createTools({
+  UI_META,
+  ORCHESTRATION_PRESETS,
+  orchestrationRoleSchema,
+  CUSTOM_API_PROTOCOLS,
+  APP_ONLY_META,
+}) {
+  return [
+    {
+      name: 'multimodel_panel',
+      description:
+        'Open the Antigravity Connect MultiModel panel: an interactive UI for picking a route and model (with multi-account quota, context window and thinking effort), managing models, checking connector updates, viewing recent dispatch history, and dispatching coding tasks.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          workDir: { type: 'string', description: 'Optional prefilled project directory.' },
+          task: { type: 'string', description: 'Optional prefilled task brief.' },
+          route: { type: 'string', description: 'Optional prefilled route.' },
+          model: { type: 'string', description: 'Optional prefilled model id.' },
+          thinkingEffort: { type: 'string', description: 'Optional prefilled thinking effort.' },
+          contextWindow: { type: 'integer', description: 'Optional prefilled context window (tokens).' },
+        },
+        additionalProperties: true,
+      },
+      _meta: UI_META,
+    },
+    {
+      name: 'multimodel_orchestration',
+      description:
+        '读取或设定【规划架构 planner / 编码执行 executor / 审核复核 reviewer】三个阶段的默认模型、思考强度与上下文窗口，或切换内置预设（flagship-balanced / fast-frugal / fullstack-ui / zero-cost），或设为 auto 交由大模型自主编排。设定会持久化到插件数据；deepseek_code / deepseek_parallel 不会自动套用，需由主模型按这里的设定显式传 route/model。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          action: {
+            type: 'string',
+            enum: ['get', 'set', 'apply_preset', 'reset_auto'],
+            description: 'get：读取当前编排；set：写入角色绑定或模式；apply_preset：套用 presetId 预设；reset_auto：清空固定绑定交给大模型自主编排。',
+          },
+          mode: {
+            type: 'string',
+            enum: ['auto', 'preset', 'custom'],
+            description: 'auto = 大模型自主编排（清空固定绑定）；preset = 使用 presetId 预设；custom = 使用显式角色绑定。',
+          },
+          presetId: {
+            type: 'string',
+            description: `内置预设 id：${ORCHESTRATION_PRESETS.map((p) => p.id).join(' / ')}。`,
+          },
+          planner: orchestrationRoleSchema('规划架构 planner'),
+          executor: orchestrationRoleSchema('编码执行 executor'),
+          reviewer: orchestrationRoleSchema('审核复核 reviewer'),
+        },
+        required: ['action'],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: 'deepseek_models',
+      description:
+        'List selectable DeepSeek Harness worker routes and their enabled models with metadata: credit multiplier, context window and allowed context budgets, thinking effort options, default effort. Use this before deepseek_code when you need to choose a model.',
+      inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    },
+    {
+      name: 'deepseek_quota',
+      description:
+        'Show remaining quota: WorkBuddy credits (local pool + live endpoint), Trae credits (upstream usage API), DeepSeek official API key balance, and signed-in DeepSeek account balance. Results cached briefly; pass force=true to refresh.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          force: { type: 'boolean', description: 'Bypass the 15s cache and fetch fresh numbers.' },
+        },
+        additionalProperties: false,
+      },
+    },
+    {
+      name: 'deepseek_sync_routes',
+      description:
+        'Sync all connector configs listed in routes/channels.json from DSH desktop cordis.patch.yml into local routes/*.yml. With discover=true (default), also auto-discovers newly installed dsh-connect-* desktop plugins and registers them in channels.json.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          discover: { type: 'boolean', description: 'Auto-discover new dsh-connect-* plugins in desktop cordis.patch.yml (default true).' },
+          dryRun: { type: 'boolean', description: 'Preview sync/discovery without writing files.' },
+        },
+        additionalProperties: false,
+      },
+    },
+    {
+      name: 'deepseek_code',
+      description:
+        'Dispatch a coding task to the DeepSeek Harness worker (dsh-worker.ps1) and return its JSON report (sessionId, final, changed files, durationMs, errors). Prefer non-official routes (e.g. workbuddy/trae or other registered connector channels); avoid apikey/account official balance unless explicitly requested by the user.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          task: { type: 'string', description: 'Full task brief in markdown (or use taskFile).' },
+          taskFile: { type: 'string', description: 'Path to a task file; overrides `task`.' },
+          workDir: { type: 'string', description: 'Absolute path of the project directory to work in.' },
+          sessionId: { type: 'string', description: 'Existing session id for follow-up / rework.' },
+          route: {
+            type: 'string',
+            description: 'Channel route id from routes/channels.json (or "auto", default). Call deepseek_models to see available routes.',
+          },
+          model: { type: 'string', description: 'Model id to use, e.g. hy4flash-free (WorkBuddy, free).' },
+          thinkingEffort: { type: 'string', description: 'Thinking effort for the selected model (e.g. low/medium/high/xhigh/max).' },
+          contextWindow: { type: 'integer', description: 'Context window override in tokens for workbuddy/trae models.' },
+          dryRun: { type: 'boolean', description: 'Only validate inputs/config, do not call a model.' },
+          noContract: { type: 'boolean', description: 'Do not prepend the worker contract.' },
+          timeoutMs: { type: 'integer', description: 'Worker timeout in ms (default 600000, max 7200000).' },
+          async: { type: 'boolean', description: 'Start asynchronously and return a jobId immediately; fetch the result later with multimodel_jobs (action=wait/result/status).' },
+          fallback: {
+            type: 'array',
+            description: 'Ordered fallback channels used for auto-failover on 402/429/5xx errors before any tool call.',
+            items: {
+              type: 'object',
+              properties: {
+                route: { type: 'string', description: 'Fallback channel route id.' },
+                model: { type: 'string', description: 'Fallback model id.' },
+                thinkingEffort: { type: 'string', description: 'Thinking effort for the fallback model.' },
+                contextWindow: { type: 'integer', description: 'Context window override for the fallback channel.' },
+              },
+              required: ['route'],
+              additionalProperties: true,
+            },
+          },
+          autoFallback: { type: 'boolean', description: 'Automatically switch to another non-official channel with an equivalent model on 402/429/5xx before any tool call (default true).' },
+        },
+        required: ['workDir'],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: 'deepseek_parallel',
+      description:
+        'Dispatch multiple coding/research tasks concurrently across different routes and models (prefer workbuddy and trae; avoid apikey/account official balance unless explicitly requested). Returns an aggregated report with per-subagent results and cross-subagent file conflict detection.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          defaultWorkDir: { type: 'string', description: 'Default absolute project directory applied to tasks that omit workDir.' },
+          maxConcurrency: { type: 'integer', description: 'Max concurrent subagents (1-8, default 4).' },
+          async: { type: 'boolean', description: 'Start the parallel batch asynchronously and return a batch jobId immediately; fetch the result with multimodel_jobs (action=wait/result/status).' },
+          isolate: {
+            type: 'string',
+            enum: ['shared', 'worktree'],
+            description: 'Workspace isolation mode for parallel subagents: shared (default, smart allowPaths attribution) or worktree (isolated git worktree per subagent).',
+          },
+          tasks: {
+            type: 'array',
+            minItems: 1,
+            maxItems: 8,
+            description: 'List of subagent tasks to execute in parallel.',
+            items: {
+              type: 'object',
+              properties: {
+                id: { type: 'string', description: 'Short identifier, e.g. backend, frontend, tests.' },
+                role: { type: 'string', description: 'Role label shown in reports/history, e.g. 后端专家 / 前端专家.' },
+                workDir: { type: 'string', description: 'Project directory (falls back to defaultWorkDir).' },
+                task: { type: 'string', description: 'Task brief for this subagent.' },
+                taskFile: { type: 'string', description: 'Path to task file; overrides task.' },
+                allowPaths: {
+                  type: 'array',
+                  items: { type: 'string' },
+                  description: 'Exclusive writable file/dir paths for this subagent to prevent parallel edit conflicts.',
+                },
+                route: { type: 'string', description: 'Channel route id from routes/channels.json (or "auto").' },
+                model: { type: 'string', description: 'Model id for this subagent.' },
+                thinkingEffort: { type: 'string' },
+                contextWindow: { type: 'integer' },
+                sessionId: { type: 'string' },
+                dryRun: { type: 'boolean' },
+                noContract: { type: 'boolean' },
+                timeoutMs: { type: 'integer' },
+                fallback: {
+                  type: 'array',
+                  description: 'Ordered fallback channels for this subagent on 402/429/5xx errors before any tool call.',
+                  items: {
+                    type: 'object',
+                    properties: {
+                      route: { type: 'string' },
+                      model: { type: 'string' },
+                      thinkingEffort: { type: 'string' },
+                      contextWindow: { type: 'integer' },
+                    },
+                    required: ['route'],
+                    additionalProperties: true,
+                  },
+                },
+                autoFallback: { type: 'boolean', description: 'Automatically switch to another non-official channel with an equivalent model on 402/429/5xx (default true).' },
+              },
+              additionalProperties: false,
+            },
+          },
+        },
+        required: ['tasks'],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: 'deepseek_manage_models',
+      description:
+        'Inspect the full candidate model catalog for any connector route in routes/channels.json, or change which models are selectable without opening the DSH desktop GUI. Routes backed by routes/<route>.yml (WorkBuddy, Trae) update enabledModelIds (plus per-model contextBudgets / thinkingEfforts); routes backed by channels.json defaultModels (QwenWork, Doubao, …) update disabledModels and per-model modelSettings in routes/channels.json (atomic write, backup kept).',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          action: { type: 'string', enum: ['list', 'set'], description: 'list: show all catalog models & enabled flags; set: update enabledModelIds.' },
+          route: { type: 'string', description: 'Target connector route id (from routes/channels.json).' },
+          enabledModelIds: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'Required when action=set. Full list of model IDs to keep enabled for this route.',
+          },
+          modelSettings: { type: 'object', description: 'Optional per-model { contextWindow, thinkingEffort } overrides.' },
+        },
+        required: ['action', 'route'],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: 'deepseek_accounts',
+      description:
+        'Show account status for every channel (WorkBuddy pool accounts, QwenWork cn/intl signed-in accounts, Trae credential accounts, Doubao browser session, official DeepSeek API key), or configure logins: add_apikey writes DEEPSEEK_API_KEY to the .env file, qwenwork_pat signs in to QwenWork with a Personal Access Token via the connector CLI, launch_login returns the login method/command/credential path for a route. Native sign-in without the DSH desktop: oauth_start / oauth_poll run the WorkBuddy browser OAuth (start opens the sign-in page and returns loginId, poll persists the account once the user confirms), sync_desktop decrypts and imports the local Trae client login state, open_browser opens a connector login page in the default browser. Daily check-in: checkin_status reports today`s WorkBuddy / Trae / Doubao progress (Beijing day), checkin_run claims the daily rewards for the requested channels — both are idempotent per day, so an already claimed day is reported instead of claimed twice.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          action: { type: 'string', enum: ['list', 'add_apikey', 'qwenwork_pat', 'qwenwork_switch', 'launch_login', 'oauth_start', 'oauth_poll', 'sync_desktop', 'open_browser', 'checkin_status', 'checkin_run'], description: 'list: account status for all channels (QwenWork lists every pooled account); add_apikey: store official API key; qwenwork_pat: PAT login; qwenwork_switch: make one pooled QwenWork account (siteId + accountId) the active one; launch_login: login instructions/status for one route; oauth_start: start a browser sign-in (WorkBuddy browser OAuth, or the QwenWork native device flow when route=qwenwork); oauth_poll: poll it; sync_desktop: import the local Trae client login; open_browser: open a login page; checkin_status: today`s WorkBuddy/Trae/Doubao check-in progress; checkin_run: claim today`s daily rewards now.' },
+          apiKey: { type: 'string', description: 'DeepSeek API key (action=add_apikey). Never echoed back in full.' },
+          siteId: { type: 'string', enum: ['cn', 'intl'], description: 'QwenWork site for action=qwenwork_pat / open_browser / oauth_start with route=qwenwork (default cn).' },
+          pat: { type: 'string', description: 'QwenWork Personal Access Token (action=qwenwork_pat). Never echoed back in full.' },
+          accountId: { type: 'string', description: 'action=qwenwork_switch: which pooled QwenWork account of `siteId` to activate (the id deepseek_accounts list reports).' },
+          route: { type: 'string', enum: ['qwenwork', 'doubao', 'workbuddy', 'trae'], description: 'Target route for action=launch_login / oauth_start (workbuddy or qwenwork) / oauth_poll (workbuddy or qwenwork) / sync_desktop (trae) / open_browser.' },
+          region: { type: 'string', enum: ['cn', 'global', 'intl'], description: 'Sign-in region for action=oauth_start / oauth_poll: WorkBuddy cn / global, or the QwenWork site (cn / intl; global means intl). Default cn.' },
+          loginId: { type: 'string', description: 'action=oauth_poll: the loginId returned by action=oauth_start.' },
+          openBrowser: { type: 'boolean', description: 'action=oauth_start: open the sign-in page in the default browser (default true).' },
+          url: { type: 'string', description: 'action=open_browser: explicit http(s) URL; omit to open the default login page of `route`.' },
+          routes: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'action=checkin_run: channels to check in (workbuddy / trae / doubao). Omit to run every installed channel.',
+          },
+          force: { type: 'boolean', description: 'action=checkin_run: re-check accounts already done today (default false).' },
+        },
+        required: ['action'],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: 'multimodel_jobs',
+      description:
+        'Live monitor and result fetcher for DeepSeek Harness worker jobs started by deepseek_code / deepseek_parallel: list returns running jobs plus the last 10 finished jobs; status shows one job; result returns the final report if finished; wait waits up to waitMs (default 120000, max 150000) for completion and is safe under the 180s MCP timeout; cancel kills the worker process tree and marks the job cancelled (recursively for parallel batches).',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          action: { type: 'string', enum: ['list', 'status', 'result', 'wait', 'cancel'], description: 'list: active + recently finished jobs; status: current state of one job; result: fetch final report (or running status); wait: block up to waitMs for completion; cancel: abort one running job by jobId.' },
+          jobId: { type: 'string', description: 'Job id returned by deepseek_code / deepseek_parallel / multimodel_jobs list (required for status/result/wait/cancel).' },
+          waitMs: { type: 'integer', description: 'Max wait time in ms for action=wait (default 120000, clamped 1000..150000).' },
+        },
+        required: ['action'],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: 'deepseek_connectors',
+      description:
+        'Check installed versions of connector plugins (WorkBuddy, QwenWork, Trae, Doubao, etc.) against npm latest, or update outdated connectors to latest and re-sync routes.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          action: { type: 'string', enum: ['check', 'update'], description: 'check: compare local vs npm latest; update: install latest versions and re-sync routes.' },
+          packages: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'Optional package or route names to update (when action=update). Omit to update all outdated connectors.',
+          },
+        },
+        required: ['action'],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: 'neon_dsh_state',
+      description:
+        'App-only tool to read/write panel preferences and dispatch history. Also acts as the app-visible fallback for model-catalog management (manageModelsList / manageModelsSet) when the host has not enabled the regular deepseek_manage_models tool, and for connector checks/updates and route sync (connectorsCheck / connectorsUpdate / syncRoutes) when the host has not enabled deepseek_connectors / deepseek_sync_routes. Third-party OpenAI/Anthropic/Gemini-compatible endpoints are managed here too: customProviderList / customProviderScan (auto-discover models from /models) / customProviderSave (persist channel + enabled models + context/effort, regenerate routes/<route>.yml) / customProviderDelete. The planner/executor/reviewer orchestration record is read/written here as well (getOrchestration / saveOrchestration) so the app-only panel can manage presets. Account/credential login has an app-only fallback here too: accountsList / accountsAddApiKey / accountsQwenworkPat / accountsLaunchLogin / accountsSaveCredential (manual import of a WorkBuddy pool or Trae auth credential), plus native sign-in that needs no DSH desktop: accountsOAuthStart / accountsOAuthPoll (browser sign-in: WorkBuddy OAuth, or the QwenWork native PKCE device flow when route=qwenwork — start returns a sign-in URL and opens the browser, poll completes it and persists the account/credential), accountsSyncDesktop (decrypt and import the local Trae client`s login state), accountsOpenBrowser (open a connector login page in the default browser). Daily check-in lives here as well: checkinStatus reads today`s WorkBuddy / Trae / Doubao progress from disk (no network) and checkinRun claims the daily rewards for `routes` (default: every installed channel; `force` re-checks accounts already recorded done). API keys are stored in <DSH_HOME>/.env and only ever returned masked.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          action: {
+            type: 'string',
+            enum: [
+              'get', 'savePrefs', 'clearHistory', 'manageModelsList', 'manageModelsSet',
+              'connectorsCheck', 'connectorsUpdate', 'syncRoutes',
+              'customProviderList', 'customProviderScan', 'customProviderSave', 'customProviderDelete',
+              'getOrchestration', 'saveOrchestration',
+              'accountsList', 'accountsAddApiKey', 'accountsQwenworkPat', 'accountsLaunchLogin', 'accountsSaveCredential',
+              'qwenworkSwitchAccount',
+              'accountsOAuthStart', 'accountsOAuthPoll', 'accountsSyncDesktop', 'accountsOpenBrowser',
+              'checkinStatus', 'checkinRun',
+            ],
+          },
+          prefs: { type: 'object' },
+          orchestration: {
+            type: 'object',
+            description: 'Used by saveOrchestration: { mode?, presetId?, roles?: { planner?, executor?, reviewer? } } — 侧边栏面板读写规划/执行/审核三角色编排。',
+            properties: {
+              mode: { type: 'string', enum: ['auto', 'preset', 'custom'] },
+              presetId: { type: 'string' },
+              roles: { type: 'object' },
+            },
+            additionalProperties: true,
+          },
+          route: {
+            type: 'string',
+            description: 'Target route id (used by manageModelsList / manageModelsSet, by accountsLaunchLogin / accountsSaveCredential, and by the customProvider* actions: lowercase [a-z0-9][a-z0-9_-]*, never a built-in route name).',
+          },
+          enabledModelIds: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'Required when action=manageModelsSet. Full list of model IDs to keep enabled for this route.',
+          },
+          modelSettings: { type: 'object', description: 'Optional per-model { contextWindow, thinkingEffort } overrides.' },
+          displayName: { type: 'string', description: 'customProviderSave: channel display name (defaults to the route id).' },
+          api: {
+            type: 'string',
+            enum: [...CUSTOM_API_PROTOCOLS, 'openai', 'anthropic', 'gemini'],
+            description: 'customProviderSave / customProviderScan: wire protocol of the third-party endpoint.',
+          },
+          baseURL: { type: 'string', description: 'customProviderSave / customProviderScan: endpoint base URL (e.g. https://host/v1).' },
+          apiKey: {
+            type: 'string',
+            description: 'customProviderSave: third-party API key. Stored only in <DSH_HOME>/.env under apiKeyEnv; never echoed back (only apiKeyMasked). accountsAddApiKey: the DeepSeek API key to persist in <DSH_HOME>/.env, also only returned masked.',
+          },
+          models: {
+            type: 'array',
+            description: 'customProviderSave: full model list for the channel (usually the customProviderScan result). Entries may carry enabled:false to leave a model disabled.',
+            items: {
+              type: 'object',
+              properties: {
+                id: { type: 'string' },
+                name: { type: 'string' },
+                contextWindow: { type: 'integer' },
+                maxTokens: { type: 'integer' },
+                supportedEfforts: { type: 'array', items: { type: 'string' } },
+                enabled: { type: 'boolean' },
+              },
+              required: ['id'],
+              additionalProperties: true,
+            },
+          },
+          customConfig: {
+            type: 'object',
+            description: 'customProviderSave: extra channel config — { modelSettings, disabledModels, models }.',
+          },
+          packages: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'Optional package or route names to update (used by connectorsUpdate). Omit to update all outdated connectors.',
+          },
+          discover: { type: 'boolean', description: 'Used by syncRoutes: discover new connector routes while syncing (default true).' },
+          dryRun: { type: 'boolean', description: 'Used by syncRoutes: report what would change without writing (default false).' },
+          siteId: { type: 'string', enum: ['cn', 'intl'], description: 'Used by accountsQwenworkPat (which QwenWork site to log in), accountsOAuthStart with route=qwenwork (which site the device flow authorises), and accountsOpenBrowser (which site login page to open: cn -> www.qwenwork.cn, intl -> www.qwenwork.ai). Default cn.' },
+          pat: { type: 'string', description: 'accountsQwenworkPat: QwenWork Personal Access Token. Written by the connector CLI into <DSH_HOME>/.credentials.yaml; never echoed back.' },
+          accountId: {
+            type: 'string',
+            description: 'qwenworkSwitchAccount: which pooled QwenWork account of `siteId` to make active (the accountId deepseek_accounts / accountsList reports). The credential record, the pool rotation and the quota cache are all updated.',
+          },
+          credential: {
+            type: 'string',
+            description: 'Optional JSON or token string for accountsSaveCredential.',
+          },
+          region: {
+            type: 'string',
+            enum: ['cn', 'global', 'intl'],
+            description: 'accountsOAuthStart / accountsOAuthPoll: which WorkBuddy region the browser sign-in is issued for (default cn) — or, with route=qwenwork, which QwenWork site (cn / intl; global also means intl). A WorkBuddy token issued at one region/domain is refused by the other.',
+          },
+          loginId: {
+            type: 'string',
+            description: 'accountsOAuthPoll: the loginId returned by accountsOAuthStart.',
+          },
+          openBrowser: {
+            type: 'boolean',
+            description: 'accountsOAuthStart (and deepseek_accounts oauth_start): open the sign-in page in the default browser (default true). Pass false to hand the URL to the user instead.',
+          },
+          url: {
+            type: 'string',
+            description: 'accountsOpenBrowser: explicit http(s) URL to open. Omit to open the default login page of `route` (doubao / qwenwork / workbuddy / trae).',
+          },
+          routes: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'checkinRun: channels to check in (workbuddy / trae / doubao). Omit to run every channel that is installed.',
+          },
+          force: {
+            type: 'boolean',
+            description: 'checkinRun: re-check accounts already recorded done today (default false — an already claimed day is not claimed again).',
+          },
+        },
+        required: ['action'],
+        additionalProperties: false,
+      },
+      _meta: APP_ONLY_META,
+    },
+  ]
+}

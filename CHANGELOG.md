@@ -1,0 +1,50 @@
+# 更新日志 / Changelog
+
+本文件记录 **Antigravity Connect MultiModel** 的重要变更。
+版本遵循 [语义化版本](https://semver.org/lang/zh-CN/)，章节格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
+
+## [1.8.0] - 2026-12-16
+
+本版本的主线是三件事：**账号侧的多账号池化与自动化**（登录、池化、切号、签到全链路免桌面端）、**并发子代理的物理隔离与额度/路由健康度模块化**，以及**面板与信息架构的收敛**（5 Tab → 3 视图）；同时补上了跨平台 GitHub Actions CI 与三套离线回归测试。
+
+### 新增 Added
+
+- **全通道多账号池化与自动轮换（402 / 401 自动切号）**
+  - **WorkBuddy**：浏览器登录成功后，凭据写入与桌面连接器**共享的凭据库** `<DSH_HOME>/workbuddy-vault/<region>/<accountId>.json`（`region` 为 `cn` / `global`；目录 `0700`、临时文件 + rename 原子写入；`accountId` 为身份稳定哈希截取的 24 位十六进制，与上游 `writeVaultEntry` 的算法对齐，否则连接器会跳过该文件）。因此连接器扫描 vault 即得账号池、`dsh` 派单从池中选号，额度视图聚合池内**所有账号**的实时积分而非只看当前登录账号。池文件的 `rotation.{accountId,atMs}` 记录生效账号，派单遇 402 / 401 时由 `rotatePoolAccount` 跳过当前账号、已过期与无积分账号切到下一个可用账号；池中无可用账号时明确拒绝轮换而不是伪造切换。
+  - **千问办公 QwenWork**：新增多账号池文件 `<DSH_HOME>/.qwenwork-pool.json`（owner-only，结构 `{ version, updatedAt, rotation: { cn, intl }, accounts: [] }`），**cn / intl 两站各自独立轮换**；再次登录同一账号就地更新，登录新账号前自动**归档**即将被覆盖的同站凭据。新增原生 **PKCE Device Flow** 浏览器登录（`qwenworkDeviceStart` / `qwenworkDevicePoll`：48 字节随机 verifier、`challenge = base64url(sha256(verifier))`，start 返回登录 URL 并拉起浏览器，poll 校验 nonce / PKCE 后落盘凭据），与原有 PAT 登录并存；派单遇积分耗尽或凭据过期由 `rotateQwenworkPoolAccount` 自动激活健康账号并持久化 `rotation[siteId]`，面板可用 `qwenwork_switch` 手动指定生效账号。
+  - **Trae**：`sync_desktop` 解密并导入本机 Trae 客户端的登录态；凭据身份收敛为 **`userId`（按 `edition` 限定）** 而非 access token，同一账号刷新 token 不再被记成两个账号（历史重复文件在原子重写前先备份）。
+- **每日自动签到与面板一键补签（WorkBuddy / Trae / 豆包）**：按北京日期幂等记录当日进度，状态文件分别为 `<DSH_HOME>/.workbuddy-auto-checkin.cn.json` / `.trae-auto-checkin.cn.json` / `.doubao-auto-checkin.json`；服务端启动后延迟扫描 + 心跳扫描自动补签未完成的账号，可通过 `prefs.autoCheckinEnabled` 关闭。工具侧提供 `deepseek_accounts` 的 `checkin_status` / `checkin_run` 与 `neon_dsh_state` 的 `checkinStatus` / `checkinRun`（豆包沿用 `dsh-connect-doubao` 的签到模块，需本机 Cookie 会话）；面板「设置」视图提供各通道签到徽章、自动开关与**一键全部签到**，`force` 可重签当日已完成的账号，状态读取为纯本地无网络动作。
+- **`deepseek_parallel` 工作区物理隔离与越界审计（`src/parallel/scope-guard.mjs`）**：新增 `isolate: "worktree"`，为每个子代理 `git worktree add --detach` 出独立工作树（临时目录 `<tmp>/acm-wt-<id>-<rand>/tree`，旁置 `base.json` 记录 `repoDir` / `worktreeDir` / `baseCommit`），子代理在树内改动，结束后仅把落在自身 `allowPaths` 内的文件回写主仓库，再 `worktree remove --force` + `worktree prune` 清理；清理有硬护栏（拒绝把仓库根或其祖先目录当工作树删除、拒绝 `worktreeDir === repoDir`）。默认 `isolate: "shared"` 沿用智能归属判定：每个改动文件归属到声明了它的子代理，只有在多个子代理 `allowPaths` 重叠或无人声明时才上报真实冲突，无人声明却被改动的文件进入越界（`violations`）审计。
+- **模块化额度服务 `src/quota/quota-service.mjs`**：额度采样与消耗聚合抽离为无外部依赖的纯函数模块（采样超时默认 5s；豆包多窗口余额按 `total - used` / `usedPercent` 折算；池扩容——充值、新增账号、自动切号——不被误记为负消耗）。`deepseek_quota` 快照向后兼容：既有字段全部保留，通道冷却信息随快照附带。
+- **智能冷却前置跳过 `src/routes/health-cooldown.mjs`**：按失败原因分级熔断并在派单选路时**前置跳过**仍处冷却的候选，不再把 10 秒以上墙钟浪费在已知不可用的通道上——`credit_402` **5 分钟**（额度只能靠刷新或换号恢复）、`rate_429` / `rate_limit_429` **90 秒**、其余瞬时错误（连接重置 / 5xx / 未知）**45 秒**。支持两种粒度：带模型的失败同时 park 通道与该模型（账号级 402/429 会毒化该账号的全部模型），仅知道单模型不稳时可用 `{ scope: "model" }` 只 park 该模型、放行兄弟模型；调用成功或额度刷新即解除冷却。`selectHealthyCandidate` 重排 fallback 候选并返回被跳过项及其 `retryAfterMs` 供日志审计，`multimodel_jobs` 暴露 `routeCooldowns`。
+- **GitHub Actions 跨平台 CI `.github/workflows/ci.yml`**：`ubuntu-latest` + `windows-latest` 双矩阵（Node 22、`fail-fast: false`、单 job 30 分钟超时）。步骤为先 `node --check server.mjs` 与 `src/**/*.mjs` 全量语法校验，再离线运行 `test:parallel`、`test:quota`、`test:accounts`、`test:arch`、`test:custom-api`、`test:standalone`；依赖安装用 `npm ci --omit=optional --ignore-scripts`（无 lock 时退回 `npm install --no-save`），仅 Windows 追加 `test:v17`（依赖 `powershell.exe` 校验 `.ps1` AST 与 UTF-8 BOM 约定）。权限仅 `contents: read`，`concurrency` 自动取消被新提交取代的运行。所有套件均跑在临时 fixture / 假连接器包 / stub dsh CLI 上，不消耗真实模型额度。
+- **新增离线回归测试脚本**：`npm run test:parallel`（`scripts/test-parallel-guard.mjs`：归属判定、冲突与越界审计、worktree 建树/回写/清理）、`npm run test:quota`（`scripts/test-quota-service.mjs`：额度采样与消耗增量）、`npm run test:accounts`（`scripts/test-accounts-auth.mjs`：WorkBuddy vault 与 OAuth、QwenWork Device Flow 与池化轮换、Trae `userId` 去重与客户端同步、三通道签到幂等，全部走 mock fetch 与临时 DSH home）。
+
+### 变更 Changed
+
+- **极简 3 视图工作台**：侧边栏由 5 个 Tab 收敛为 **工作台 / 用量 / 设置**——「工作台」合并原「派单」与「实时任务」（编排预设、运行中任务与近期记录），「用量」合并原「额度与消耗」并新增顶部总积分入口与通道余额分布可视化看板，「设置」合并原「模型与账号」与「连接器」并新增每日签到区。同时按宿主线性图标风格重做图标、收紧留白与对比度，移除 AI 生成痕迹式的视觉噪声，统一积分/额度合计口径与 Claude 主题配色。
+- **MCP Schema 模块抽离 `src/mcp/tools-schema.mjs`**：全部 MCP 工具的 `name` / `description` / `inputSchema` 定义从 `server.mjs` 抽离为独立模块，由 `createTools({ UI_META, ORCHESTRATION_PRESETS, orchestrationRoleSchema, CUSTOM_API_PROTOCOLS, APP_ONLY_META })` 注入动态依赖以避免循环引用，`server.mjs` 只保留调度与实现逻辑。
+- **架构模块化**：job store 抽离为 `src/jobs/job-store.mjs` 并支持进程重启后恢复在跑任务；第三方 API 扫描器抽离为 `src/custom-api/scanner.mjs`；新增纯 Node.js 实现的跨平台一键安装脚本 `scripts/install.mjs`（Windows / macOS / Linux 等价复刻 `install.ps1` 的复制、生成 `mcp_config.json`、`npm install`、路由同步四步，并额外支持 `--dry-run` 与 `--json`，`install.ps1` 保留）。
+
+### 修复 Fixed
+
+- **Trae 账号重复计数**：身份从 token 收敛到 `userId` / `accountId`，token 刷新与重复导入不再产生多份同账号记录，额度汇总随之准确。
+- **Worker 输出解析**：`scripts/dsh-worker.mjs` 改为输出紧凑单行 JSON 并对 stdout 做防御式解析，避免宿主日志混入导致的 job 结果解析失败。
+- **Doubao 派单**：路由 YAML 中的标量模型 id 加引号，修复 `doubao` 等含特殊字符模型名无法派单的问题。
+- **免桌面端登录链路**：补齐 `neon_dsh_state` 的登录/凭据回退动作与连接器指引步骤；Windows 外部浏览器拉起按 `Start-Process` → `rundll32` → `ui/open-link` 逐级回退；面板占位弹窗同步、复制回退修复；`callAccountsTool` 正确透传 `dsAction`，`accountsOpenBrowser` 返回 `browserOpened`；千问办公登录页改用 `qwenwork.cn` / `qwenwork.ai`。
+
+## [1.7.0] - 2026-12-16
+
+- 异步派单突破宿主 180s 超时：`deepseek_code` / `deepseek_parallel` 支持 `async: true` 返回 `jobId`，`multimodel_jobs` 以 `wait`（默认 120s、最长 150s、可分段）/ `status` / `result` / `cancel` 跟踪与中止。
+- 402 / 429 / 503 自动容错切路：首轮 `toolCalls === 0` 时按 `fallback` 或 `autoFallback` 切等价模型的其它通道，已产生工具调用或文件改动即停止切路，官方付费通道不作为隐式兜底。
+- 无 DSH 桌面端独立运行：随包内置 `@deepseek-ai/dsh`，凭据落 `${PLUGIN_DATA}/dsh-home`；Worker 桥与路由同步改为跨平台 Node.js 运行器 `scripts/dsh-worker.mjs` / `scripts/sync-routes.mjs`（保留同名 `.ps1`）。
+- 第三方 API 接入：OpenAI Chat / OpenAI Responses / Anthropic Messages / Google Gemini 四种协议，自动扫描 `/models`、逐模型启用并调节上下文与思考强度，服务端强校验「仅已启用模型可派单」。
+- 三角色编排预设（planner / executor / reviewer）与对话配置工具 `multimodel_orchestration`；`- insert:` 路由同步修正、并发参数宽容度、`.ps1` UTF-8 BOM 守卫。
+
+## [1.6.0] - 2026-12-15
+
+- 面板 5-Tab 改版；全通道模型目录与账号管理（逐模型开关、上下文窗口与思考强度）、实时任务监控（含一键中止回收进程树）、额度消耗增量统计。
+
+## [1.5.0] - 2026-12-15
+
+- 首个开源版本：Antigravity 插件 + MCP Server + MCP Apps 面板，多通道单兵与跨通道并发子代理派单。

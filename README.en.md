@@ -16,6 +16,7 @@
 - **Async Dispatch beyond the 3-Minute Timeout**: `deepseek_code` and `deepseek_parallel` accept `async: true` and return a `jobId` immediately. Track or stop the job with `multimodel_jobs`: `wait` (120s by default, 150s max, repeatable in segments) / `status` / `result` / `cancel`. This sidesteps the host's 180s per-call MCP timeout, so long tasks can use the worker's full 10-minute budget.
 - **Automatic 402 / 429 Failover**: If the worker's first turn ends with `toolCalls === 0` and hits insufficient credits (402), rate limiting (429), or 502/503, it retries the equivalent model on another channel following `fallback` order or `autoFallback: true` (on by default). Failover stops as soon as tool calls or file changes have occurred. Switching only happens between non-official, `autoEligible` channels — official paid channels are never used as an implicit fallback.
 - **Third-Party API Onboarding with Model Scanning**: Supports four protocols — OpenAI Chat (`openai-completions`), OpenAI Responses (`openai-responses`), Anthropic Messages (`anthropic-messages`), and Google Gemini (`google-generative-ai`). After entering a Base URL and key, candidate models are scanned from `/models`; each model can be enabled or disabled individually, with context window and reasoning effort adjustable. The server enforces it strictly: **only models the user has enabled can be dispatched**.
+- **Multi-Channel Accounts & Quota Capabilities**: Supports WorkBuddy browser OAuth sign-in, QwenWork Device Flow / PAT multi-account pool, Trae local client sync with de-duplication, and Doubao desktop sessions, plus daily automatic check-in and automatic account switching when quota runs low.
 - **Three-Role Orchestration Presets (plan / execute / review)**: Via the `multimodel_orchestration` tool or the sidebar preset cards, bind default models to the planner, executor, and reviewer stages. Five built-in presets — "Autonomous Architecture (auto)", "Flagship Balanced", "Fast & Credit-Saving", "Full-Stack Frontend", and "Zero-Credit Free" — or let the primary model orchestrate dynamically. Presets only define default bindings: `deepseek_code` / `deepseek_parallel` never apply them implicitly, so the primary model must pass `route` / `model` explicitly.
 - **5-Tab Visual Panel (`multimodel_panel`)**:
   - **Dispatch**: Channel and model pills, three-role presets, context window and reasoning effort overrides — dispatch from the conversation or run directly inside the panel.
@@ -104,6 +105,9 @@ npm test                  # Basic smoke: MCP handshake, tool registration, resou
 npm run test:v17          # v1.7.0 regression: async dispatch and job segmented wait/abort, 402/429/503 failover, "- insert:" route sync, argument tolerance, .ps1 UTF-8 BOM
 npm run test:standalone   # Standalone operation without DSH: standalone sync, dsh-home credentials, add_apikey, worker dry-run
 npm run test:custom-api   # Four third-party protocols scanning, per-model enable guard, channel deletion cleanup
+npm run test:parallel     # Parallel subagent path guard: cross-subagent write conflict detection, out-of-scope write blocking, temp worktree cleanup
+npm run test:quota        # Quota service: number extraction, usage delta calculation, quota sampler
+npm run test:accounts     # Account sign-in: WorkBuddy OAuth, Trae local sync de-duplication, QwenWork Device Flow multi-account pool, daily check-in
 ```
 
 Tests use local mocks and temporary directories by default and consume no real model quota; the connector check queries the npm registry for the latest version.

@@ -1,7 +1,7 @@
 {
   "name": "antigravity-connect-multimodel",
   "displayName": "Antigravity Connect MultiModel",
-  "version": "1.7.0",
+  "version": "1.8.0",
   "description": "多模型决策-执行编排插件：Antigravity 主模型负责规划与验收，调度 WorkBuddy / QwenWork / Trae / Doubao / DeepSeek 等多通道模型单兵或并发子代理编码。内置 MCP Apps 可视化面板，支持多账号池实时额度、免桌面端模型管理、上下文与思考强度调整及连接器一键更新。",
   "logo": "assets/logo.svg",
   "author": {
