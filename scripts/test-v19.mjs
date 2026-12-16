@@ -9,7 +9,8 @@
 //      and the stall_timeout classification that makes a stalled run fail over automatically.
 //   2. package.json exposes test:watchdog / test:verifier / test:pipeline / test:panel / test:v19.
 //   3. MCP tools/list over real JSON-RPC: multimodel_pipeline is advertised, and deepseek_code /
-//      deepseek_parallel carry stallTimeoutMs / maxToolCalls / verifyCmd / autoFixRounds.
+//      deepseek_parallel carry stallTimeoutMs / maxToolCalls / verifyCmd / autoFixRounds /
+//      autoResumeOnTimeout.
 //   4. MCP resources/read: the panel resource is assembled by src/ui/panel-loader.mjs and matches
 //      the loader's own output (a complete, self-contained HTML document).
 //   5. multimodel_pipeline end to end: a pure `verify` pipeline runs synchronously, a failing
@@ -365,14 +366,14 @@ async function mcpChecks() {
     const codeTool = byName.get('deepseek_code')
     check(!!codeTool, 'tools/list 仍包含 deepseek_code')
     const codeProps = codeTool?.inputSchema?.properties || {}
-    for (const key of ['stallTimeoutMs', 'maxToolCalls', 'verifyCmd', 'autoFixRounds']) {
+    for (const key of ['stallTimeoutMs', 'maxToolCalls', 'verifyCmd', 'autoFixRounds', 'autoResumeOnTimeout']) {
       check(!!codeProps[key], 'deepseek_code schema 包含 ' + key)
     }
     check(codeProps.stallTimeoutMs?.type === 'integer' && codeProps.maxToolCalls?.type === 'integer', 'stallTimeoutMs / maxToolCalls 为 integer')
     const parallelTool = byName.get('deepseek_parallel')
     const parallelProps = parallelTool?.inputSchema?.properties || {}
     const parallelTaskProps = parallelProps.tasks?.items?.properties || {}
-    for (const key of ['stallTimeoutMs', 'maxToolCalls', 'verifyCmd', 'autoFixRounds']) {
+    for (const key of ['stallTimeoutMs', 'maxToolCalls', 'verifyCmd', 'autoFixRounds', 'autoResumeOnTimeout']) {
       check(!!parallelTaskProps[key], 'deepseek_parallel task schema 包含 ' + key)
     }
 

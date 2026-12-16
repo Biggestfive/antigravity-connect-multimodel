@@ -99,6 +99,15 @@ const KEY_IDS = [
   'mainScroll',
 ]
 
+// Ids of the v1.9 guard / verification UI (default-collapsed 高级护栏 box in the dispatch card).
+const GUARD_IDS = [
+  'dispatch-guards-box',
+  'verify-cmd-input',
+  'auto-fix-rounds-select',
+  'max-tool-calls-input',
+  'stall-timeout-sec-input',
+]
+
 console.log('panel-loader self-check')
 console.log('  root: ' + ROOT)
 
@@ -152,6 +161,35 @@ check('extracted app-script parses with new Function()', () => {
   assert(/\}\)\(\);/.test(code), 'app-script body does not close the IIFE')
   // Throws SyntaxError on any unbalanced bracket / stray token.
   new Function(code)
+})
+
+check('assembled HTML carries the v1.9 guard DOM ids', () => {
+  const missing = GUARD_IDS.filter((id) => !html.includes('id="' + id + '"'))
+  assert(missing.length === 0, 'missing guard ids: ' + missing.join(', '))
+  assert(/<details[^>]*id="dispatch-guards-box"/.test(html), 'dispatch-guards-box must be a <details> element')
+  assert(!/<details[^>]*id="dispatch-guards-box"[^>]*\sopen/.test(html), 'dispatch-guards-box must default to collapsed')
+  // The 4 guard controls must be reachable from the box (all of them live inside it).
+  const boxStart = html.indexOf('id="dispatch-guards-box"')
+  const boxEnd = html.indexOf('</details>', boxStart)
+  assert(boxStart >= 0 && boxEnd > boxStart, 'dispatch-guards-box is not closed')
+  const box = html.slice(boxStart, boxEnd)
+  const outside = GUARD_IDS.filter((id) => id !== 'dispatch-guards-box' && !box.includes('id="' + id + '"'))
+  assert(outside.length === 0, 'guard inputs outside the box: ' + outside.join(', '))
+})
+
+check('dispatch module wires the v1.9 guards and badges', () => {
+  const file = listing.modules.find((m) => m.name.startsWith('02-'))
+  assert(file, 'missing js module starting with 02-')
+  const code = fs.readFileSync(path.join(JS_DIR, file.name), 'utf8')
+  // Request-body fields: only forwarded when the user filled a valid value.
+  for (const token of ['readDispatchGuards', 'verifyCmd', 'autoFixRounds', 'maxToolCalls', 'stallTimeoutMs']) {
+    assert(code.includes(token), file.name + ' does not wire ' + token)
+  }
+  // Live badges: pipeline stage progress, watchdog states and host verification.
+  for (const token of ['stageIndex', 'stageTotal', 'killReason', 'stallDetected', 'budgetExceeded', 'partialWorkRecovered', 'graceUsedMs', 'verification', 'fixRounds']) {
+    assert(code.includes(token), file.name + ' does not render ' + token)
+  }
+  assert(code.includes('Object.assign(args, readDispatchGuards())'), 'guards are not merged into the deepseek_code args')
 })
 
 check('every split file stays under ' + MAX_MODULE_LINES + ' lines', () => {

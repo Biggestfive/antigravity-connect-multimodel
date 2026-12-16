@@ -38,6 +38,7 @@
     "test:pipeline": "node scripts/test-pipeline.mjs",
     "test:panel": "node scripts/test-panel-loader.mjs",
     "test:v19": "node scripts/test-v19.mjs",
+    "test:timeout-resume": "node scripts/test-timeout-resume.mjs",
     "install:plugin": "node scripts/install.mjs"
   },
   "dependencies": {

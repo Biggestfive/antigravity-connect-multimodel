@@ -136,9 +136,45 @@
               </div>
             </div>
           </details>
+          <!-- 高级护栏：宿主自检与预算（默认折叠，全部留空 = 沿用服务端默认，请求体保持干净） -->
+          <details class="disclosure composer-options" id="dispatch-guards-box">
+            <summary>高级护栏：宿主自检与预算</summary>
+            <div class="guard-grid">
+              <div class="field field--wide">
+                <label class="field-label" for="verify-cmd-input">宿主自检命令</label>
+                <textarea class="textarea textarea--guard input--mono" id="verify-cmd-input" rows="2" placeholder="npm run test:arch" autocomplete="off" spellcheck="false"></textarea>
+                <p class="hint">在宿主进程执行（绕开 worker 沙箱）；多条用 <code>;</code> 或换行分隔。留空 = 不做宿主自检。</p>
+              </div>
+              <div class="field">
+                <label class="field-label" for="auto-fix-rounds-select">失败自动修复轮数</label>
+                <div class="select select--sm">
+                  <select id="auto-fix-rounds-select" aria-label="失败自动修复轮数">
+                    <option value="">不设置（默认 0）</option>
+                    <option value="0">0 轮</option>
+                    <option value="1">1 轮</option>
+                    <option value="2">2 轮</option>
+                    <option value="3">3 轮</option>
+                  </select>
+                  <svg class="select-caret" viewBox="0 0 12 12" aria-hidden="true"><path d="M3 4.5 6 7.5 9 4.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                </div>
+                <p class="hint">自检失败后带同一 sessionId 自动返工。</p>
+              </div>
+              <div class="field">
+                <label class="field-label" for="max-tool-calls-input">最大工具调用预算</label>
+                <input class="input input--sm input--num" id="max-tool-calls-input" type="number" min="0" step="1" placeholder="不限">
+                <p class="hint">达到即按 budget_exceeded 中止；留空 = 不限。</p>
+              </div>
+              <div class="field">
+                <label class="field-label" for="stall-timeout-sec-input">静默空转熔断（秒）</label>
+                <input class="input input--sm input--num" id="stall-timeout-sec-input" type="number" min="0" step="1" placeholder="60">
+                <p class="hint">留空 = 默认 60s；填 0 禁用静默熔断。</p>
+              </div>
+            </div>
+          </details>
           <div class="composer-feedback">
             <p class="hint" id="surfaceHint"></p>
             <div class="status-line" id="status" role="status" aria-live="polite"></div>
+            <div class="badge-row" id="runBadges"></div>
             <pre class="code" id="output" hidden></pre>
             <details class="disclosure">
               <summary>派单提示词预览</summary>

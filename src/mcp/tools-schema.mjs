@@ -31,6 +31,12 @@ export function createTools({
       minimum: 0,
       description: '单任务工具调用次数预算：达到后判定 budget_exceeded 并中止，防止 agent 死循环（默认 0 不限）。',
     },
+    autoResumeOnTimeout: {
+      type: 'integer',
+      minimum: 0,
+      maximum: 2,
+      description: '硬超时自动接力轮数（0..2，默认 0 关闭）：worker 因硬超时被中止但已写出实质改动时，自动带同一 sessionId 续跑剩余收尾工作，最多 2 轮；静默空转、工具预算超限与取消不会触发。',
+    },
   }
   const verifyPropertySchemas = {
     verifyCmd: {

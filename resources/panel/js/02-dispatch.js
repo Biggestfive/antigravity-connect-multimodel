@@ -291,7 +291,10 @@ PanelModules.define('dispatch', ['state-bridge'], function (ctx) {
         timeoutMs: timeoutMs,
       };
       if (typeof state.selectedCtx === 'number' && state.selectedCtx > 0) args.contextWindow = state.selectedCtx;
+      Object.assign(args, readDispatchGuards()); // 高级护栏：只透传填了有效值的字段，其余保持请求体干净
+      if (invalidGuardIds().length) showToast('高级护栏有无效取值，已忽略该项', 'warn');
       var report = await callServerTool('deepseek_code', args, timeoutMs + 60000);
+      if ($('runBadges')) $('runBadges').innerHTML = badgesHtml({ report: report });
       $('output').hidden = false;
       var txt = JSON.stringify(report, null, 2);
       $('output').textContent = txt.length > 20000 ? txt.slice(0, 20000) + '\n…（已截断）' : txt;
@@ -311,6 +314,81 @@ PanelModules.define('dispatch', ['state-bridge'], function (ctx) {
       $('runBtn').disabled = false;
       $('sendBtn').disabled = !state.hostCapabilities.message;
     }
+  }
+
+  // ---------- v1.9 徽章：流水线阶段 / watchdog 护栏 / 宿主自检 ----------
+  function badgeHtml(text, cls, title) {
+    return '<span class="tag' + (cls ? ' ' + cls : '') + '"' + (title ? ' title="' + esc(title) + '"' : '') + '>' + esc(text) + '</span>';
+  }
+  // 流水线阶段徽章 + 进度条：仅当 job 真的是 pipeline 且带 stageIndex / stageTotal 时出现。
+  function stageHtml(j) {
+    var total = j ? Number(j.stageTotal) : 0;
+    if (!j || j.kind !== 'pipeline' || !(total > 0)) return '';
+    var cur = Math.max(1, Math.min(total, Number(j.stageIndex) || 1));
+    var name = String(j.currentStageName || j.currentStageId || j.stageName || '').slice(0, 24);
+    var pct = Math.max(0, Math.min(100, cur / total * 100));
+    return badgeHtml('流水线 ' + cur + '/' + total + (name ? ' · ' + name : ''), 'tag--mono') +
+      '<span class="bar bar--stage"><i style="width:' + pct.toFixed(1) + '%"></i></span>';
+  }
+  // watchdog / 预算护栏徽章：静默熔断、预算上限、宽限、捞回改动。
+  function guardHtml(src) {
+    if (!src || typeof src !== 'object') return '';
+    var wd = (src.watchdog && typeof src.watchdog === 'object') ? src.watchdog : {}, out = '';
+    if (src.stallDetected) out += badgeHtml('静默熔断', 'tag--err', 'watchdog：超过 stallTimeoutMs 无任何工具调用与进展，已中止');
+    else if (src.budgetExceeded) out += badgeHtml('预算上限', 'tag--warn', '工具调用次数达到 maxToolCalls 预算，已中止');
+    else if (src.killReason) out += badgeHtml('已中止 · ' + String(src.killReason).slice(0, 24), 'tag--warn', String(src.killReason));
+    if (Number(wd.graceUsedMs) > 0) out += badgeHtml('宽限 +' + Math.round(Number(wd.graceUsedMs) / 1000) + 's', '', '硬超时后因仍在持续输出而自动宽限');
+    if (src.partialWorkRecovered) out += badgeHtml('已捞回改动', 'tag--ok', '被中止前已写出的改动已回收进报告');
+    return out;
+  }
+  // 宿主自检徽章：verification.ok 与自动修复轮数。
+  function verifyHtml(src) {
+    if (!src || typeof src !== 'object') return '';
+    var v = src.verification, out = '';
+    if (v && typeof v === 'object') out += v.ok ? badgeHtml('自检通过', 'tag--ok') : badgeHtml('自检失败', 'tag--err', v.error ? String(v.error) : '');
+    if (Number(src.fixRounds) > 0) out += badgeHtml('自动修复 ' + Number(src.fixRounds) + ' 轮', 'tag--mono');
+    return out;
+  }
+  // job 自身或它携带的 report 都可能带这些字段；report 优先，避免同一徽章出现两次。
+  function badgesHtml(j) {
+    if (!j || typeof j !== 'object') return '';
+    var src = (j.report && typeof j.report === 'object') ? j.report : j;
+    return stageHtml(j) + guardHtml(src) + verifyHtml(src);
+  }
+  function recentJobOf(jobId) {
+    var list = Array.isArray(state.recentJobs) ? state.recentJobs : [];
+    for (var i = 0; i < list.length; i++) if (list[i] && list[i].jobId === jobId) return list[i];
+    return null;
+  }
+
+  // ---------- 高级护栏：仅在用户真的填了有效值时才透传，未填写时请求体保持干净 ----------
+  function splitVerifyCmds(raw) {
+    return String(raw === null || raw === undefined ? '' : raw).split(/[;\r\n]+/).map(function (s) { return s.trim(); }).filter(Boolean);
+  }
+  function readGuardInt(id, min, max) {
+    var el = $(id);
+    if (!el) return null;
+    var raw = String(el.value === null || el.value === undefined ? '' : el.value).trim();
+    if (!raw) { el.setAttribute('aria-invalid', 'false'); return null; }
+    var n = Number(raw);
+    var ok = isFinite(n) && Math.floor(n) === n && n >= min && (max === undefined || n <= max);
+    el.setAttribute('aria-invalid', ok ? 'false' : 'true');
+    return ok ? n : null;
+  }
+  function readDispatchGuards() {
+    var out = {};
+    var cmds = splitVerifyCmds(($('verify-cmd-input') || {}).value);
+    if (cmds.length) out.verifyCmd = cmds;
+    var rounds = readGuardInt('auto-fix-rounds-select', 0, 3);
+    if (rounds !== null) out.autoFixRounds = rounds;
+    var maxCalls = readGuardInt('max-tool-calls-input', 0);
+    if (maxCalls !== null) out.maxToolCalls = maxCalls;
+    var stallSec = readGuardInt('stall-timeout-sec-input', 0);
+    if (stallSec !== null) out.stallTimeoutMs = stallSec * 1000;
+    return out;
+  }
+  function invalidGuardIds() {
+    return ['auto-fix-rounds-select', 'max-tool-calls-input', 'stall-timeout-sec-input'].filter(function (id) { var el = $(id); return !!(el && el.getAttribute('aria-invalid') === 'true'); });
   }
 
   // ---------- Tab 2: Live Jobs & History ----------
@@ -337,6 +415,7 @@ PanelModules.define('dispatch', ['state-bridge'], function (ctx) {
       var elapsed = typeof j.startedAt === 'number' ? (now - j.startedAt) : (j.startedAt ? (now - Date.parse(j.startedAt)) : 0);
       var card = document.createElement('article');
       card.className = 'live-card';
+      var liveBadges = badgesHtml(j);
       card.innerHTML =
         '<div class="bar bar--indeterminate"><i></i></div>' +
         '<div class="live-hd">' +
@@ -350,6 +429,7 @@ PanelModules.define('dispatch', ['state-bridge'], function (ctx) {
           '<span class="stat"><span class="stat-k">工具调用</span><span class="stat-v">' + (j.toolCalls || 0) + '</span></span>' +
           (j.sessionId ? '<span class="stat"><span class="stat-k">会话</span><span class="stat-v mono">' + esc(String(j.sessionId).slice(0, 18)) + '</span></span>' : '') +
         '</div>' +
+        (liveBadges ? '<div class="live-badges">' + liveBadges + '</div>' : '') +
         '<div class="live-log"><span class="ev">' + esc(j.lastEvent || j.taskSummary || '执行中…') + '</span></div>' +
         '<div class="live-ft"><span class="hint" style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + esc(j.workDir || '') + '</span>' +
           '<button class="btn btn--danger btn--xs cancel-job-btn" type="button">中止任务</button>' +
@@ -414,6 +494,7 @@ PanelModules.define('dispatch', ['state-bridge'], function (ctx) {
       if (typeof h.quotaDelta === 'number') {
         deltaHtml = '<span class="tag tag--delta">' + (h.quotaDelta > 0 ? ('-' + fmt(h.quotaDelta)) : (h.quotaDelta === 0 ? '0 消耗' : fmt(h.quotaDelta))) + '</span>';
       }
+      var badgeRow = badgesHtml(h) || badgesHtml(recentJobOf(h.jobId));
       li.innerHTML =
         '<div class="tl-head">' +
           '<span class="tag ' + (h.ok ? 'tag--ok' : 'tag--err') + '">' + (h.ok ? '成功' : '失败') + '</span>' +
@@ -422,6 +503,7 @@ PanelModules.define('dispatch', ['state-bridge'], function (ctx) {
           '<span class="sp"></span>' +
           '<span class="tl-time">' + esc(t) + '</span>' +
         '</div>' +
+        (badgeRow ? '<div class="tl-badges">' + badgeRow + '</div>' : '') +
         '<p class="tl-title">' + esc(h.taskSummary || '（无摘要）') + '</p>' +
         '<div class="tl-meta">' +
           '<span class="meta mono">' + esc((h.route || 'auto') + (h.model ? ' / ' + h.model : '')) + '</span>' +
@@ -796,6 +878,8 @@ PanelModules.define('dispatch', ['state-bridge'], function (ctx) {
     sendMessage: sendMessage,
     runHere: runHere,
     renderActiveJobs: renderActiveJobs,
+    readDispatchGuards: readDispatchGuards,
+    badgesHtml: badgesHtml,
     refreshJobs: refreshJobs,
     scheduleNextJobPoll: scheduleNextJobPoll,
     cancelJob: cancelJob,

@@ -126,11 +126,38 @@ export function createJobStore({
       hasResult: JOB_RESULTS.has(job.jobId) || job.hasResult === true,
       fallbackUsed: !!job.fallbackUsed,
     }
+    // v1.9 badge fields are only surfaced when present, so older jobs / runs that never set them
+    // look exactly as they did before. The panel's badgesHtml() reads these straight from the job.
+    for (const key of [
+      'stageIndex', 'stageTotal', 'currentStageId', 'currentStageName',
+      'killReason', 'killClass', 'stallDetected', 'budgetExceeded',
+      'partialWorkRecovered', 'watchdog', 'verification', 'fixRounds',
+      'resumeRounds',
+    ]) {
+      if (job[key] !== undefined && job[key] !== null) out[key] = job[key]
+    }
     if (kind === 'parallel') {
       out.progress = job.progress || null
       out.subJobIds = Array.isArray(job.subJobIds) ? [...job.subJobIds] : undefined
     }
     return out
+  }
+
+  /**
+   * Copy v1.9 badge fields from a final worker report onto the live job, so both the in-flight
+   * snapshot (multimodel_jobs status) and the finished snapshot (recentDone) can render badges.
+   * Only fields actually present on the report are copied; existing job values stay untouched.
+   */
+  function syncJobBadgesFromReport(job, report) {
+    if (!job || !report || typeof report !== 'object') return job
+    for (const key of [
+      'killReason', 'killClass', 'stallDetected', 'budgetExceeded',
+      'partialWorkRecovered', 'watchdog', 'verification', 'fixRounds',
+      'resumeRounds',
+    ]) {
+      if (report[key] !== undefined && report[key] !== null) job[key] = report[key]
+    }
+    return job
   }
 
   function registerJob(job) {
@@ -262,6 +289,7 @@ export function createJobStore({
       return null
     }
     ACTIVE_JOBS.delete(jobId)
+    if (report !== undefined && report !== null) syncJobBadgesFromReport(job, report)
     if (job.status !== 'cancelled') job.status = status || 'done'
     job.finishedAtMs = Date.now()
     job.finishedAt = new Date(job.finishedAtMs).toISOString()
@@ -476,6 +504,7 @@ export function createJobStore({
     notifyJobWaiters,
     waitForJob,
     finishJob,
+    syncJobBadgesFromReport,
     readJobStatusFile,
     jobsSnapshot,
     getJobPublicById,

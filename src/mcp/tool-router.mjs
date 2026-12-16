@@ -1,0 +1,769 @@
+// MCP tool dispatch tree for the neon-dsh server.
+//
+// `callTool(name, args)` - one branch per tool of src/mcp/tools-schema.mjs - lived inline in
+// server.mjs and is moved here verbatim: every branch, error string, isError flag and
+// structuredContent shape is unchanged, so the panel / CLI / MCP hosts see the same answers.
+//
+// server.mjs instantiates the factory once:
+//
+//   const { callTool } = createToolRouter({ ...serverScope, ...dispatcherSurface })
+//
+// Three tools are NOT routed here - they are reached through `deps.callHostTool(name, args)`, which
+// answers only for them and returns null for every other tool:
+//   multimodel_pipeline     registers a `kind: 'pipeline'` live job and drives
+//                           src/jobs/pipeline-runner.mjs; scripts/test-v19.mjs §1 pins that block in
+//                           server.mjs (it delimits it with the `deepseek_manage_models` branch).
+//   deepseek_manage_models  sits next to it because of that same delimiter.
+//   deepseek_accounts       scripts/test-accounts-auth.mjs §4 counts BOTH `accountsOpenBrowser(...)`
+//                           forwarders (this one and `neon_dsh_state`) in server.mjs.
+
+export function createToolRouter(deps = {}) {
+  const {
+    callHostTool,
+    newJobId,
+    registerJob,
+    finishJob,
+    storeJobResult,
+    cancelJobDeep,
+    summarizeTask,
+    recordDispatchHistory,
+    jobsSnapshot,
+    getJobPublicById,
+    waitForJob,
+    ACTIVE_JOBS,
+    JOB_RESULTS,
+    ROUTE_HEALTH,
+    listRoutes,
+    readPanelState,
+    writePanelState,
+    describeRuntime,
+    getOrchestrationState,
+    updateOrchestrationState,
+    ORCHESTRATION_PRESETS,
+    ORCHESTRATION_ROLE_NAMES,
+    buildUsageStats,
+    getQuota,
+    getRouteCatalog,
+    setRouteEnabledModels,
+    checkConnectors,
+    updateConnectors,
+    runSyncRoutes,
+    listCustomProviders,
+    scanCustomProvider,
+    saveCustomProvider,
+    deleteCustomProvider,
+    collectAccounts,
+    saveApiKey,
+    qwenworkLogin,
+    switchQwenworkAccount,
+    launchLogin,
+    saveConnectorCredential,
+    accountsOAuthStart,
+    accountsOAuthPoll,
+    accountsSyncDesktop,
+    checkinHome,
+    getCheckinStatus,
+    runAllCheckins,
+    toFiniteNumber,
+    normalizeFallbackInput,
+    normalizeParallelTasks,
+    validateWorkerInput,
+    runWorkerWithFallback,
+    runParallelTasks,
+  } = deps
+
+  /**
+   * Dispatch one MCP `tools/call`. Never throws for a tool-level failure: every problem comes back
+   * as `{ content, isError: true }` so the host renders it as a message, not a protocol error.
+   *
+   * @param {string} name tool name from src/mcp/tools-schema.mjs
+   * @param {object} [args] tool arguments (already defaulted to {} by the caller)
+   * @returns {Promise<{content: Array<object>, structuredContent?: object, isError: boolean}>}
+   */
+  async function callTool(name, args = {}) {
+    // Pipeline job lifecycle + route-model manager: owned by server.mjs (see the module header).
+    const hosted = await callHostTool(name, args)
+    if (hosted) return hosted
+    if (name === 'multimodel_panel' || name === 'neon_dsh_panel') {
+      const prefills = {}
+      for (const k of ['workDir', 'task', 'route', 'model', 'thinkingEffort', 'contextWindow']) {
+        if (typeof args[k] === 'string' && args[k]) prefills[k] = args[k]
+        else if (typeof args[k] === 'number') prefills[k] = args[k]
+      }
+      const saved = readPanelState()
+      return {
+        content: [{
+          type: 'text',
+          text: 'Antigravity Connect MultiModel 面板已打开：可查看多账号实时额度、免桌面端管理模型、调整上下文/思考强度、检查连接器更新、查看派单历史并派发编码任务。',
+        }],
+        structuredContent: {
+          routes: listRoutes(),
+          prefill: prefills,
+          prefs: saved.prefs,
+          history: saved.history,
+          jobs: jobsSnapshot(),
+          runtime: describeRuntime(),
+          orchestration: getOrchestrationState(),
+          orchestrationPresets: ORCHESTRATION_PRESETS,
+        },
+        isError: false,
+      }
+    }
+    if (name === 'multimodel_orchestration') {
+      const action = String(args.action || 'get').trim().toLowerCase()
+      try {
+        if (action === 'get') {
+          const res = {
+            ok: true,
+            action,
+            orchestration: getOrchestrationState(),
+            orchestrationPresets: ORCHESTRATION_PRESETS,
+          }
+          return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }], structuredContent: res, isError: false }
+        }
+        let patch = null
+        if (action === 'reset_auto') {
+          // Hand every stage back to the main model; any role bindings sent alongside are ignored.
+          patch = { mode: 'auto' }
+        } else if (action === 'apply_preset') {
+          if (!args.presetId) {
+            return { content: [{ type: 'text', text: 'apply_preset 需要 presetId' }], isError: true }
+          }
+          patch = { presetId: args.presetId }
+          if (args.mode !== undefined && args.mode !== null && args.mode !== '') patch.mode = args.mode
+        } else if (action === 'set') {
+          patch = {}
+          if (args.mode !== undefined && args.mode !== null && args.mode !== '') patch.mode = args.mode
+          if (args.presetId !== undefined && args.presetId !== null && args.presetId !== '') patch.presetId = args.presetId
+          const roles = {}
+          for (const role of ORCHESTRATION_ROLE_NAMES) {
+            if (args[role] !== undefined) roles[role] = args[role]
+          }
+          if (Object.keys(roles).length) patch.roles = roles
+          if (!Object.keys(patch).length) {
+            return {
+              content: [{ type: 'text', text: 'set 需要 mode / presetId / 至少一个 planner|executor|reviewer 角色设定' }],
+              isError: true,
+            }
+          }
+        } else {
+          return {
+            content: [{ type: 'text', text: `未知 action '${args.action}'（可用：get / set / apply_preset / reset_auto）` }],
+            isError: true,
+          }
+        }
+        const res = { action, ...updateOrchestrationState(patch) }
+        return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }], structuredContent: res, isError: false }
+      } catch (err) {
+        return { content: [{ type: 'text', text: String(err && err.message || err) }], isError: true }
+      }
+    }
+    if (name === 'deepseek_models') {
+      const routes = listRoutes()
+      return {
+        content: [{ type: 'text', text: JSON.stringify({ routes }, null, 2) }],
+        structuredContent: { routes },
+        isError: false,
+      }
+    }
+    if (name === 'deepseek_quota') {
+      const quota = await getQuota(!!args.force)
+      // Backward compatible: every existing quota field is untouched, channel cooldowns ride along.
+      const res = { ...quota, routeCooldowns: ROUTE_HEALTH.snapshot() }
+      // Per-channel usage stats ride along so the panel can reconcile the quota it just read against
+      // local dispatch history in one round-trip. A broken/unreadable state file returns null stats
+      // instead of failing the quota probe.
+      try {
+        res.usageStats = buildUsageStats(readPanelState().history)
+      } catch {
+        res.usageStats = null
+      }
+      return {
+        content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
+        structuredContent: res,
+        isError: false,
+      }
+    }
+    if (name === 'deepseek_sync_routes') {
+      const result = await runSyncRoutes({ dryRun: !!args.dryRun, discover: args.discover !== false })
+      return {
+        content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
+        structuredContent: result,
+        isError: !result.ok,
+      }
+    }
+    if (name === 'neon_dsh_state') {
+      const action = args.action || 'get'
+      if (action === 'savePrefs') {
+        const current = readPanelState()
+        const next = writePanelState({ ...current, prefs: { ...current.prefs, ...(args.prefs || {}) } })
+        return { content: [{ type: 'text', text: JSON.stringify(next) }], structuredContent: next, isError: false }
+      }
+      if (action === 'clearHistory') {
+        const current = readPanelState()
+        const next = writePanelState({ ...current, history: [] })
+        return { content: [{ type: 'text', text: JSON.stringify(next) }], structuredContent: next, isError: false }
+      }
+      if (action === 'manageModelsList') {
+        try {
+          const res = getRouteCatalog(args.route)
+          return {
+            content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
+            structuredContent: res,
+            isError: false,
+          }
+        } catch (err) {
+          return { content: [{ type: 'text', text: String(err && err.message || err) }], isError: true }
+        }
+      }
+      if (action === 'manageModelsSet') {
+        try {
+          const res = setRouteEnabledModels(args.route, args.enabledModelIds, args.modelSettings)
+          return {
+            content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
+            structuredContent: res,
+            isError: false,
+          }
+        } catch (err) {
+          return { content: [{ type: 'text', text: String(err && err.message || err) }], isError: true }
+        }
+      }
+      // Connector / route-sync fallbacks: the host may not expose deepseek_connectors
+      // or deepseek_sync_routes to the app, so the panel routes them through here.
+      if (action === 'connectorsCheck') {
+        try {
+          const res = await checkConnectors()
+          return {
+            content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
+            structuredContent: res,
+            isError: !res.ok,
+          }
+        } catch (err) {
+          return { content: [{ type: 'text', text: String(err && err.message || err) }], isError: true }
+        }
+      }
+      if (action === 'connectorsUpdate') {
+        try {
+          const res = await updateConnectors({ packages: args.packages })
+          return {
+            content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
+            structuredContent: res,
+            isError: !res.ok,
+          }
+        } catch (err) {
+          return { content: [{ type: 'text', text: String(err && err.message || err) }], isError: true }
+        }
+      }
+      if (action === 'syncRoutes') {
+        try {
+          const result = await runSyncRoutes({ dryRun: !!args.dryRun, discover: args.discover !== false })
+          return {
+            content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
+            structuredContent: result,
+            isError: !result.ok,
+          }
+        } catch (err) {
+          return { content: [{ type: 'text', text: String(err && err.message || err) }], isError: true }
+        }
+      }
+      if (action === 'customProviderList') {
+        const providers = listCustomProviders()
+        const res = { ok: true, action, count: providers.length, providers, routes: listRoutes() }
+        return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }], structuredContent: res, isError: false }
+      }
+      if (action === 'customProviderScan') {
+        try {
+          const res = { action, ...(await scanCustomProvider({
+            route: args.route,
+            api: args.api,
+            baseURL: args.baseURL,
+            apiKey: args.apiKey,
+          })) }
+          return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }], structuredContent: res, isError: false }
+        } catch (err) {
+          return { content: [{ type: 'text', text: String(err && err.message || err) }], isError: true }
+        }
+      }
+      if (action === 'customProviderSave') {
+        try {
+          const res = { action, ...saveCustomProvider(args) }
+          return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }], structuredContent: res, isError: false }
+        } catch (err) {
+          return { content: [{ type: 'text', text: String(err && err.message || err) }], isError: true }
+        }
+      }
+      if (action === 'customProviderDelete') {
+        try {
+          const res = { action, ...deleteCustomProvider({ route: args.route }) }
+          return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }], structuredContent: res, isError: false }
+        } catch (err) {
+          return { content: [{ type: 'text', text: String(err && err.message || err) }], isError: true }
+        }
+      }
+      // Orchestration record for the planner/executor/reviewer stages (app-only panel path).
+      if (action === 'getOrchestration') {
+        const res = {
+          ok: true,
+          action,
+          orchestration: getOrchestrationState(),
+          orchestrationPresets: ORCHESTRATION_PRESETS,
+        }
+        return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }], structuredContent: res, isError: false }
+      }
+      if (action === 'saveOrchestration') {
+        try {
+          const raw = args.orchestration && typeof args.orchestration === 'object' && !Array.isArray(args.orchestration)
+            ? args.orchestration
+            : {}
+          const res = { action, ...updateOrchestrationState(raw) }
+          return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }], structuredContent: res, isError: false }
+        } catch (err) {
+          return { content: [{ type: 'text', text: String(err && err.message || err) }], isError: true }
+        }
+      }
+      // Account / connector credential app-only fallbacks: the host may not expose
+      // deepseek_accounts to the panel, so login + manual credential import land here.
+      if (action === 'accountsList') {
+        try {
+          const res = await collectAccounts()
+          return {
+            content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
+            structuredContent: res,
+            isError: !res.ok,
+          }
+        } catch (err) {
+          return { content: [{ type: 'text', text: String(err && err.message || err) }], isError: true }
+        }
+      }
+      if (action === 'accountsAddApiKey') {
+        try {
+          const res = { action, ...saveApiKey(args.apiKey) }
+          return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }], structuredContent: res, isError: false }
+        } catch (err) {
+          return { content: [{ type: 'text', text: String(err && err.message || err) }], isError: true }
+        }
+      }
+      if (action === 'accountsQwenworkPat') {
+        try {
+          const res = { action, ...(await qwenworkLogin({ siteId: args.siteId, pat: args.pat })) }
+          return {
+            content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
+            structuredContent: res,
+            isError: !res.ok,
+          }
+        } catch (err) {
+          return { content: [{ type: 'text', text: String(err && err.message || err) }], isError: true }
+        }
+      }
+      // Manual QwenWork account switch: the pool keeps every signed-in account, one of them is the
+      // active slot in `.credentials.yaml`. Switching rewrites that record (kind grant), moves the
+      // pool rotation and clears the quota cache, so the next dispatch uses the chosen account.
+      if (action === 'qwenworkSwitchAccount') {
+        try {
+          const res = await switchQwenworkAccount({ siteId: args.siteId, accountId: args.accountId })
+          return {
+            content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
+            structuredContent: res,
+            isError: !res.ok,
+          }
+        } catch (err) {
+          return { content: [{ type: 'text', text: String(err && err.message || err) }], isError: true }
+        }
+      }
+      if (action === 'accountsLaunchLogin') {
+        try {
+          const res = { action, ...(await launchLogin({ route: args.route })) }
+          return {
+            content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
+            structuredContent: res,
+            isError: !res.ok,
+          }
+        } catch (err) {
+          return { content: [{ type: 'text', text: String(err && err.message || err) }], isError: true }
+        }
+      }
+      if (action === 'accountsSaveCredential') {
+        try {
+          const res = { action, ...saveConnectorCredential({ route: args.route, credential: args.credential }) }
+          return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }], structuredContent: res, isError: false }
+        } catch (err) {
+          return { content: [{ type: 'text', text: String(err && err.message || err) }], isError: true }
+        }
+      }
+      // Native sign-in without the DSH desktop: WorkBuddy browser OAuth (start + poll), Trae
+      // local-client credential sync, and opening a connector login page.
+      if (action === 'accountsOAuthStart') {
+        try {
+          const res = await accountsOAuthStart({
+            route: args.route,
+            region: args.region,
+            siteId: args.siteId,
+            openBrowser: args.openBrowser,
+          })
+          return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }], structuredContent: res, isError: !res.ok }
+        } catch (err) {
+          return { content: [{ type: 'text', text: String(err && err.message || err) }], isError: true }
+        }
+      }
+      if (action === 'accountsOAuthPoll') {
+        try {
+          const res = await accountsOAuthPoll({ route: args.route, loginId: args.loginId, region: args.region })
+          return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }], structuredContent: res, isError: !res.ok }
+        } catch (err) {
+          return { content: [{ type: 'text', text: String(err && err.message || err) }], isError: true }
+        }
+      }
+      if (action === 'accountsSyncDesktop') {
+        try {
+          const res = await accountsSyncDesktop({ route: args.route })
+          return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }], structuredContent: res, isError: !res.ok }
+        } catch (err) {
+          return { content: [{ type: 'text', text: String(err && err.message || err) }], isError: true }
+        }
+      }
+      // `accountsOpenBrowser` is answered by callHostTool() above: both MCP surfaces must expose the
+      // same launch, and scripts/test-accounts-auth.mjs §4 asserts both forwarders live in server.mjs.
+      // Daily check-in: read today's progress (disk only) or claim it now.
+      if (action === 'checkinStatus') {
+        try {
+          const res = { ok: true, action, dshHome: checkinHome(), ...getCheckinStatus({ dshHome: checkinHome() }) }
+          return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }], structuredContent: res, isError: false }
+        } catch (err) {
+          return { content: [{ type: 'text', text: String(err && err.message || err) }], isError: true }
+        }
+      }
+      if (action === 'checkinRun') {
+        try {
+          const res = { action, ...(await runAllCheckins({ routes: args.routes, force: !!args.force })) }
+          return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }], structuredContent: res, isError: !res.ok }
+        } catch (err) {
+          return { content: [{ type: 'text', text: String(err && err.message || err) }], isError: true }
+        }
+      }
+      const saved = readPanelState()
+      const withUsage = {
+        ...saved,
+        usageStats: buildUsageStats(saved.history),
+        orchestration: getOrchestrationState(),
+        orchestrationPresets: ORCHESTRATION_PRESETS,
+      }
+      return {
+        content: [{ type: 'text', text: JSON.stringify(withUsage) }],
+        structuredContent: withUsage,
+        isError: false,
+      }
+    }
+    if (name === 'deepseek_code') {
+      const contextWindow = toFiniteNumber(args.contextWindow)
+      let fallback
+      if (args.fallback !== undefined && args.fallback !== null) {
+        try { fallback = normalizeFallbackInput(args.fallback) } catch (err) {
+          return { content: [{ type: 'text', text: String(err && err.message || err) }], isError: true }
+        }
+      }
+      const input = {
+        task: args.task,
+        taskFile: args.taskFile,
+        workDir: args.workDir,
+        sessionId: args.sessionId,
+        route: args.route,
+        model: args.model,
+        thinkingEffort: args.thinkingEffort,
+        contextWindow: contextWindow !== null ? contextWindow : undefined,
+        dryRun: args.dryRun,
+        noContract: args.noContract,
+        timeoutMs: args.timeoutMs,
+        fallback,
+        autoFallback: args.autoFallback,
+        // Watchdog: kill a 0-toolCall silent stall fast, cap a runaway tool loop, and turn the hard
+        // timeout into a soft-deadline warning + grace instead of a blind guillotine.
+        stallTimeoutMs: args.stallTimeoutMs,
+        softDeadlineMs: args.softDeadlineMs,
+        graceExtensionMs: args.graceExtensionMs,
+        maxToolCalls: args.maxToolCalls,
+        // Host-side verification (+ bounded auto-repair) once the worker reports success.
+        verifyCmd: args.verifyCmd,
+        verifyTimeoutMs: args.verifyTimeoutMs,
+        autoFixRounds: args.autoFixRounds,
+      }
+      const validationError = validateWorkerInput(input)
+      if (validationError) {
+        return { content: [{ type: 'text', text: validationError }], isError: true }
+      }
+      if (args.async === true) {
+        const jobId = newJobId()
+        registerJob({
+          jobId,
+          kind: 'single',
+          role: input.role || null,
+          route: input.route || 'auto',
+          model: input.model || null,
+          workDir: input.workDir || null,
+          taskSummary: summarizeTask(input),
+          startedAtMs: Date.now(),
+          startedAt: new Date().toISOString(),
+          status: 'running',
+          toolCalls: 0,
+          lastEvent: '异步任务已提交',
+          sessionId: null,
+          child: null,
+          statusFile: null,
+        })
+        ;(async () => {
+          try {
+            const report = await runWorkerWithFallback(input, { jobId, kind: 'single' })
+            recordDispatchHistory(input, report)
+            storeJobResult(jobId, report)
+          } catch (err) {
+            const errorReport = {
+              ok: false,
+              error: String(err && err.message || err),
+              jobId,
+              route: input.route || 'auto',
+              model: input.model || null,
+              cancelled: false,
+            }
+            try { recordDispatchHistory(input, errorReport) } catch {}
+            try { storeJobResult(jobId, errorReport) } catch {}
+            if (ACTIVE_JOBS.has(jobId)) {
+              try { finishJob(jobId, 'failed', errorReport) } catch {}
+            }
+          }
+        })()
+        const res = {
+          ok: true,
+          async: true,
+          jobId,
+          status: 'running',
+          route: input.route || 'auto',
+          model: input.model || null,
+          workDir: input.workDir,
+          hint: `任务已在后台异步启动（jobId=${jobId}）。请使用 multimodel_jobs action=wait（分段等待，默认 120s，最大 150s）或 action=result/status 获取最终报告，避免单次调用触及 180s 超时。`,
+        }
+        return {
+          content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
+          structuredContent: res,
+          isError: false,
+        }
+      }
+      const report = await runWorkerWithFallback(input, { kind: 'single' })
+      recordDispatchHistory(input, report)
+      return {
+        content: [{ type: 'text', text: JSON.stringify(report, null, 2) }],
+        structuredContent: report,
+        isError: report && report.ok === false,
+      }
+    }
+    if (name === 'deepseek_parallel') {
+      const normalized = normalizeParallelTasks(args.tasks, args.defaultWorkDir)
+      if (!normalized.ok) {
+        return { content: [{ type: 'text', text: normalized.error || 'tasks must be a non-empty array' }], isError: true }
+      }
+      const tasks = normalized.tasks
+      // Top-level watchdog / verification knobs are defaults for every subagent that does not carry
+      // its own; a per-task value always wins.
+      const inheritedOptionKeys = [
+        'stallTimeoutMs', 'softDeadlineMs', 'graceExtensionMs', 'maxToolCalls',
+        'verifyCmd', 'verifyTimeoutMs', 'autoFixRounds',
+      ]
+      const inherited = {}
+      for (const key of inheritedOptionKeys) {
+        if (args[key] !== undefined && args[key] !== null) inherited[key] = args[key]
+      }
+      if (Object.keys(inherited).length) {
+        for (const task of tasks) {
+          for (const [key, value] of Object.entries(inherited)) {
+            if (task[key] === undefined) task[key] = value
+          }
+        }
+      }
+      // Same "only an enabled model may be dispatched" gate as deepseek_code, per subagent.
+      const taskErrors = []
+      tasks.forEach((task, i) => {
+        const err = validateWorkerInput(task)
+        if (err) taskErrors.push(`tasks[${i}]${task && task.id ? `(${task.id})` : ''}: ${err}`)
+      })
+      if (taskErrors.length) {
+        return { content: [{ type: 'text', text: taskErrors.join('；') }], isError: true }
+      }
+      const maxConcurrency = toFiniteNumber(args.maxConcurrency)
+      if (args.async === true) {
+        const batchJobId = newJobId()
+        const batchJob = registerJob({
+          jobId: batchJobId,
+          kind: 'parallel',
+          role: null,
+          route: 'parallel',
+          model: null,
+          workDir: args.defaultWorkDir || null,
+          taskSummary: `并行批次 (${tasks.length} 个子任务)`,
+          startedAtMs: Date.now(),
+          startedAt: new Date().toISOString(),
+          status: 'running',
+          toolCalls: 0,
+          lastEvent: '并行批次已提交',
+          sessionId: null,
+          child: null,
+          statusFile: null,
+          progress: { total: tasks.length, completed: 0, succeeded: 0, failed: 0 },
+          subJobIds: [],
+        })
+        ;(async () => {
+          try {
+            const summary = await runParallelTasks({
+              tasks,
+              defaultWorkDir: args.defaultWorkDir,
+              maxConcurrency: maxConcurrency !== null ? maxConcurrency : undefined,
+              batchJob,
+              isolate: args.isolate,
+            })
+            finishJob(batchJobId, summary.ok ? 'done' : 'failed', summary)
+          } catch (err) {
+            const errSummary = {
+              ok: false,
+              error: String(err && err.message || err),
+              total: tasks.length,
+              succeeded: 0,
+              failed: tasks.length,
+              results: [],
+            }
+            finishJob(batchJobId, 'failed', errSummary)
+          }
+        })()
+        const res = {
+          ok: true,
+          async: true,
+          jobId: batchJobId,
+          kind: 'parallel',
+          total: tasks.length,
+          status: 'running',
+          hint: `并行批次已在后台异步启动（jobId=${batchJobId}，共 ${tasks.length} 个子任务）。请使用 multimodel_jobs action=wait（分段等待，默认 120s，最大 150s）或 action=result/status 获取聚合结果与各子任务进度。`,
+        }
+        return {
+          content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
+          structuredContent: res,
+          isError: false,
+        }
+      }
+      const summary = await runParallelTasks({
+        tasks,
+        defaultWorkDir: args.defaultWorkDir,
+        maxConcurrency: maxConcurrency !== null ? maxConcurrency : undefined,
+        isolate: args.isolate,
+      })
+      return {
+        content: [{ type: 'text', text: JSON.stringify(summary, null, 2) }],
+        structuredContent: summary,
+        isError: !summary.ok,
+      }
+    }
+    if (name === 'multimodel_jobs') {
+      const action = String(args.action || 'list')
+      try {
+        if (action === 'cancel') {
+          const res = { action, ...cancelJobDeep(args.jobId), ...jobsSnapshot() }
+          return {
+            content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
+            structuredContent: res,
+            isError: !res.ok,
+          }
+        }
+        if (action === 'list') {
+          const snapshot = { ...jobsSnapshot(), routeCooldowns: ROUTE_HEALTH.snapshot() }
+          return { content: [{ type: 'text', text: JSON.stringify(snapshot, null, 2) }], structuredContent: snapshot, isError: false }
+        }
+        if (action === 'status' || action === 'result' || action === 'wait') {
+          const jobId = String(args.jobId || '').trim()
+          if (!jobId) {
+            return { content: [{ type: 'text', text: `jobId is required for action=${action}` }], isError: true }
+          }
+          const state = getJobPublicById(jobId)
+          if (!state) {
+            return { content: [{ type: 'text', text: `job not found: ${jobId}` }], isError: true }
+          }
+          const reportOf = () => (JOB_RESULTS.has(jobId) ? JOB_RESULTS.get(jobId) : null)
+          if (action === 'status') {
+            const report = reportOf()
+            const res = { ok: true, jobId, done: !!state.done, job: state.job }
+            if (state.done && report) res.report = report
+            return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }], structuredContent: res, isError: false }
+          }
+          if (action === 'wait' && !state.done) {
+            const rawWait = toFiniteNumber(args.waitMs)
+            const waitMs = Math.min(150000, Math.max(1000, rawWait !== null ? Math.round(rawWait) : 120000))
+            const waited = await waitForJob(jobId, waitMs)
+            if (waited && waited.done) {
+              const nextState = getJobPublicById(jobId) || state
+              const doneReport = (waited.report !== undefined && waited.report !== null) ? waited.report : reportOf()
+              const status = (nextState.job && nextState.job.status) || 'done'
+              if (!doneReport) {
+                const res = { ok: false, done: true, jobId, status, job: nextState.job || state.job || null, report: null, error: 'result not available for this job' }
+                return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }], structuredContent: res, isError: true }
+              }
+              const res = { ok: doneReport.ok !== false, done: true, jobId, status, job: nextState.job || state.job || null, report: doneReport }
+              return {
+                content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
+                structuredContent: res,
+                isError: doneReport.ok === false,
+              }
+            }
+            const stillState = getJobPublicById(jobId)
+            const res = {
+              ok: true,
+              done: false,
+              timedOutWaiting: true,
+              jobId,
+              status: 'running',
+              job: (stillState && stillState.job) || state.job || null,
+              hint: `任务仍在运行（本次已等待 ${waitMs}ms）。可再次调用 multimodel_jobs action=wait 分段等待，或用 action=status 查看进度，或 action=result 获取当前状态。`,
+            }
+            return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }], structuredContent: res, isError: false }
+          }
+          if (state.done) {
+            const report = reportOf()
+            const status = (state.job && state.job.status) || 'done'
+            if (!report) {
+              const res = { ok: false, done: true, jobId, status, job: state.job || null, report: null, error: 'result not available for this job' }
+              return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }], structuredContent: res, isError: true }
+            }
+            const res = { ok: report.ok !== false, done: true, jobId, status, job: state.job || null, report }
+            return {
+              content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
+              structuredContent: res,
+              isError: report.ok === false,
+            }
+          }
+          const res = {
+            ok: true,
+            done: false,
+            jobId,
+            status: 'running',
+            job: state.job,
+            hint: '任务仍在运行，可使用 action=wait（分段等待）或 action=status 查询进度。',
+          }
+          return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }], structuredContent: res, isError: false }
+        }
+        return { content: [{ type: 'text', text: `unknown action: ${action}` }], isError: true }
+      } catch (err) {
+        return { content: [{ type: 'text', text: String(err && err.message || err) }], isError: true }
+      }
+    }
+    if (name === 'deepseek_connectors') {
+      try {
+        const res = args.action === 'update'
+          ? await updateConnectors({ packages: args.packages })
+          : await checkConnectors()
+        return {
+          content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
+          structuredContent: res,
+          isError: !res.ok,
+        }
+      } catch (err) {
+        return { content: [{ type: 'text', text: String(err && err.message || err) }], isError: true }
+      }
+    }
+    return { content: [{ type: 'text', text: `unknown tool: ${name}` }], isError: true }
+  }
+
+  return { callTool }
+}

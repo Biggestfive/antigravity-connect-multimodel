@@ -425,6 +425,13 @@ body { margin: 0; overflow: hidden; }
 .composer-options { margin: 0 var(--card-pad) var(--sp-4); }
 .opt-grid { display: grid; grid-template-columns: minmax(0, 1fr) 120px; gap: var(--sp-4); padding-top: var(--sp-4); }
 .opt-grid .checks { grid-column: 1 / -1; }
+.guard-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--sp-4); padding-top: var(--sp-4); }
+.guard-grid .field--wide { grid-column: 1 / -1; }
+.guard-grid .hint { font-size: var(--text-2xs); }
+.guard-grid .textarea[aria-invalid="true"] { border-color: var(--err-line); }
+.guard-grid .select:has(select[aria-invalid="true"]) { border-color: var(--err-line); }
+.textarea--guard { min-height: 44px; padding: var(--sp-3) 7px; font-size: var(--text-xs); line-height: var(--lh-base); resize: vertical; }
+.badge-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2) var(--sp-3); min-height: 0; }
 .composer-feedback { padding: 0 var(--card-pad) var(--sp-4); }
 .composer-actions { display: flex; align-items: center; gap: var(--sp-4); padding: var(--sp-4) var(--card-pad); border-top: 1px solid var(--line-subtle); }
 .composer-actions .hint { flex: 1; min-width: 0; }
@@ -445,6 +452,11 @@ body { margin: 0; overflow: hidden; }
 .live-log { font: 400 var(--text-xs)/1.4 var(--font-mono); color: var(--fg-muted); }
 .live-log .ev { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .live-ft { display: flex; align-items: center; gap: var(--sp-4); }
+/* v1.9：流水线阶段进度 / watchdog 护栏 / 宿主自检徽章 */
+.live-badges, .tl-badges { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2) var(--sp-3); }
+.tl-badges { margin-top: var(--sp-3); }
+.bar--stage { flex: 1 1 100%; min-width: 60px; }
+.bar--stage > i { background: var(--accent); }
 
 .timeline { margin: 0; padding: 0; list-style: none; }
 .tl-item { padding: var(--sp-5) 0; border-bottom: 1px solid var(--line-subtle); }
@@ -606,6 +618,7 @@ body { margin: 0; overflow: hidden; }
   :root { --page-pad: 12px; --card-pad: 12px; }
   .composer-settings { grid-template-columns: minmax(0, 1fr); }
   .opt-grid { grid-template-columns: minmax(0, 1fr); }
+  .guard-grid { grid-template-columns: minmax(0, 1fr); }
   .top-credits small { display: none; }
   .dispatch-footer .hint { display: none; }
   .dispatch-footer .btn { width: 100%; }
