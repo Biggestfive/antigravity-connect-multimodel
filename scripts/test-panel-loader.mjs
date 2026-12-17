@@ -305,6 +305,9 @@ check('every split file stays strictly below ' + MAX_MODULE_LINES + ' lines', ()
   const all = [listing.shell, listing.styles, ...listing.modules]
   const atLimit = all.filter((f) => f.lines >= MAX_MODULE_LINES)
   assert(atLimit.length === 0, 'files at/over the red line: ' + atLimit.map((f) => f.name + '=' + f.lines).join(', '))
+  const accounts = listing.modules.find((m) => m.name === '03-accounts.js')
+  assert(accounts, 'missing js module 03-accounts.js')
+  assert(accounts.lines < 900, '03-accounts.js must stay strictly below 900 lines, got ' + accounts.lines)
 })
 
 check('no module contains a raw closing </script> tag', () => {
@@ -354,6 +357,38 @@ check('accounts module wires the live probe and the inline feedback box', () => 
   assert(/sc\.routes/.test(code), file.name + ' does not read the backend `routes` field')
   // The summary must report all three counters, failures included.
   assert(code.includes('feedback.summaryText'), file.name + ' does not delegate the summary to checkin-feedback')
+})
+
+check('accounts module renders the all-account overview and wires account removal', () => {
+  const file = listing.modules.find((m) => m.name === '03-accounts.js')
+  assert(file, 'missing js module 03-accounts.js')
+  const code = fs.readFileSync(path.join(JS_DIR, file.name), 'utf8')
+  // The overview section must exist and be rendered from renderAccountSection().
+  assert(code.includes('id="allAccountsOverview"'), file.name + ' does not render #allAccountsOverview')
+  assert(/renderAllAccountsOverview\(\)/.test(code), file.name + ' does not call renderAllAccountsOverview()')
+  // All six non-custom-api channels must be present in the overview.
+  for (const route of ['workbuddy', 'qwenwork', 'trae', 'doubao', 'apikey', 'account']) {
+    assert(code.includes("'" + route + "'"), file.name + ' overview is missing route ' + route)
+  }
+  // Removal wiring: backend action + app fallback + payload attributes + confirm handler.
+  for (const token of [
+    'remove_account', 'removeAccount', 'handleRemoveAccount',
+    'data-acct-remove-route', 'data-acct-remove-id', 'data-acct-remove-userid',
+    'data-acct-remove-site', 'data-acct-remove-name',
+  ]) {
+    assert(code.includes(token), file.name + ' does not wire ' + token)
+  }
+  assert(/callAccountsTool\('remove_account',\s*'removeAccount',\s*payload\)/.test(code),
+    file.name + ' does not call callAccountsTool(remove_account, removeAccount, payload)')
+  for (const token of ['loadAccounts()', 'loadCheckinStatus()', 'renderAccountSection()', 'refreshQuota(true)']) {
+    assert(code.includes(token), file.name + ' removal refresh does not call ' + token)
+  }
+  // The invalid-account warning badge must be visible in both the overview and the channel list.
+  assert(code.includes('已失效'), file.name + ' does not render the 已失效 badge')
+  const styles = fs.readFileSync(path.join(PANEL_DIR, 'styles.css'), 'utf8')
+  for (const token of ['.acct-overview', '.tag--err', '.btn--danger']) {
+    assert(styles.includes(token), 'styles.css is missing ' + token)
+  }
 })
 
 check('checkin-feedback parses the backend check-in fields', () => {

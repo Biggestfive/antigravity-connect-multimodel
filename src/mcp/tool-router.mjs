@@ -77,6 +77,7 @@ export function createToolRouter(deps = {}) {
     saveApiKey,
     qwenworkLogin,
     switchQwenworkAccount,
+    removeAccount,
     launchLogin,
     saveConnectorCredential,
     accountsOAuthStart,
@@ -359,6 +360,15 @@ export function createToolRouter(deps = {}) {
         // Manual QwenWork account switch (same helper the app-only action uses).
         if (action === 'qwenwork_switch') {
           const res = await switchQwenworkAccount({ siteId: args.siteId, accountId: args.accountId })
+          return {
+            content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
+            structuredContent: res,
+            isError: !res.ok,
+          }
+        }
+        // Remove one account from a WorkBuddy / Trae / QwenWork channel.
+        if (action === 'remove_account') {
+          const res = await removeAccount({ route: args.route, accountId: args.accountId, userId: args.userId, siteId: args.siteId })
           return {
             content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
             structuredContent: res,
@@ -727,6 +737,19 @@ export function createToolRouter(deps = {}) {
       if (action === 'qwenworkSwitchAccount') {
         try {
           const res = await switchQwenworkAccount({ siteId: args.siteId, accountId: args.accountId })
+          return {
+            content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
+            structuredContent: res,
+            isError: !res.ok,
+          }
+        } catch (err) {
+          return { content: [{ type: 'text', text: String(err && err.message || err) }], isError: true }
+        }
+      }
+      // Remove one account from a WorkBuddy / Trae / QwenWork channel (app-only fallback).
+      if (action === 'removeAccount') {
+        try {
+          const res = await removeAccount({ route: args.route, accountId: args.accountId, userId: args.userId, siteId: args.siteId })
           return {
             content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
             structuredContent: res,

@@ -50,6 +50,9 @@ import {
   probeCheckinStatus,
   qwenworkAccountIdOf,
   qwenworkAccountKey,
+  removeQwenworkAccount,
+  removeTraeAccount,
+  removeWorkbuddyAccount,
   qwenworkDevicePoll,
   qwenworkDeviceStart,
   readQwenworkPool,
@@ -1805,6 +1808,56 @@ export function createAccountManager(deps = {}) {
     return out
   }
 
+  /**
+   * Remove ONE account from a multi-account channel.
+   *
+   * Dispatches to the low-level removers in connector-auth (which write the pool / credential
+   * files atomically with hardened permissions and advance a rotation that pointed at the removed
+   * account). A successful removal invalidates the quota cache so the next panel/quota read cannot
+   * keep showing the removed account's cached balance.
+   *
+   * @param {{ route?: string, accountId?: string, userId?: string, siteId?: string }} [options]
+   * @returns {Promise<{ ok: boolean, action: string, route: string|null,
+   *   removed?: boolean, accountId?: string|null, userId?: string|null, siteId?: string|null,
+   *   remainingCount?: number, rotatedTo?: string|null, error?: string }>}
+   */
+  async function removeAccount({ route, accountId, userId, siteId } = {}) {
+    const key = String(route || '').trim().toLowerCase()
+    const supported = ['workbuddy', 'trae', 'qwenwork']
+    if (!supported.includes(key)) {
+      return {
+        ok: false,
+        action: 'removeAccount',
+        route: key || null,
+        error: `route must be one of ${supported.join('/')}（收到 '${route || ''}'）`,
+      }
+    }
+    const id = String(accountId || '').trim()
+    const uid = String(userId || '').trim()
+    const site = String(siteId || '').trim()
+    try {
+      let result
+      if (key === 'workbuddy') {
+        if (!id) return { ok: false, action: 'removeAccount', route: key, error: 'accountId is required（先用 deepseek_accounts action=list 查看 WorkBuddy 账号）' }
+        result = removeWorkbuddyAccount({ dshHome: ensureEffectiveDshHome(), accountId: id })
+      } else if (key === 'trae') {
+        if (!uid && !id) return { ok: false, action: 'removeAccount', route: key, error: 'userId 或 accountId 至少提供一个（先用 deepseek_accounts action=list 查看 Trae 账号）' }
+        result = removeTraeAccount({ dshHome: ensureEffectiveDshHome(), userId: uid, accountId: id })
+      } else {
+        if (!id) return { ok: false, action: 'removeAccount', route: key, error: 'accountId is required（先用 deepseek_accounts action=list 查看千问办公账号）' }
+        result = await removeQwenworkAccount({ dshHome: ensureEffectiveDshHome(), siteId: site, accountId: id })
+      }
+      const out = { action: 'removeAccount', route: key, ...result }
+      if (result.ok) {
+        clearRouteCooldown(key)
+        invalidateQuotaCache()
+      }
+      return out
+    } catch (err) {
+      return { ok: false, action: 'removeAccount', route: key, error: String((err && err.message) || err) }
+    }
+  }
+
   // Everything server.mjs (and the app-only neon_dsh_state actions) reference, plus the helpers
   // the quota providers and the custom-provider store close over.
   return {
@@ -1865,5 +1918,6 @@ export function createAccountManager(deps = {}) {
     autoCheckinTick,
     scheduleAutoCheckin,
     collectAccounts,
+    removeAccount,
   }
 }

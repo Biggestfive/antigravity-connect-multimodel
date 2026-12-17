@@ -36,6 +36,9 @@ import {
   readQwenworkPool,
   readLocalTraeDesktopLogins,
   readWorkbuddyVaultAccounts,
+  removeQwenworkAccount,
+  removeTraeAccount,
+  removeWorkbuddyAccount,
   rotatePoolAccount,
   rotateQwenworkPoolAccount,
   runDoubaoCheckin,
@@ -2601,6 +2604,220 @@ async function testQwenworkPool() {
   }
 }
 
+// ---------- 9. account removal (WorkBuddy / Trae / QwenWork) ----------
+
+async function testAccountRemoval() {
+  step('9. account removal: WorkBuddy vault+rotation, Trae userId, QwenWork credential sync, validation')
+
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'acm-account-remove-'))
+  const yamlMod = await import('yaml')
+  const futureExpiry = Date.now() + 3600e3
+  try {
+    // -- a) WorkBuddy: remove a pooled account, clean its vault entry, advance rotation --
+    const wbHome = path.join(root, 'wb-home')
+    fs.mkdirSync(wbHome, { recursive: true })
+    const idA = workbuddyVaultAccountId({ uin: '111001' })
+    const idB = workbuddyVaultAccountId({ uin: '111002' })
+    const wbFile = path.join(wbHome, '.workbuddy-pool.cn.json')
+    writeJson(wbFile, {
+      version: 1,
+      accounts: [
+        { accountId: idA, accountName: '甲', accessToken: 'at-wb-a-0123456789', expiresAtMs: futureExpiry },
+        { accountId: idB, accountName: '乙', accessToken: 'at-wb-b-0123456789', expiresAtMs: futureExpiry },
+      ],
+      credits: { [idA]: { credits: { total: 10 } }, [idB]: { credits: { total: 20 } } },
+      rotation: { accountId: idA, atMs: Date.now() },
+    })
+    const vaultA = writeWorkbuddyVaultEntry({ dshHome: wbHome, region: 'cn', account: { accessToken: 'at-wb-a-0123456789', uin: '111001', uid: 'uid-a' } }).file
+    const vaultB = writeWorkbuddyVaultEntry({ dshHome: wbHome, region: 'cn', account: { accessToken: 'at-wb-b-0123456789', uin: '111002', uid: 'uid-b' } }).file
+    assert(fs.existsSync(vaultA) && fs.existsSync(vaultB), 'both vault entries exist before removal')
+
+    const wbRemoved = removeWorkbuddyAccount({ dshHome: wbHome, accountId: idA })
+    assert(wbRemoved.ok === true && wbRemoved.removed === true, 'WorkBuddy removal reports ok/removed')
+    assert(wbRemoved.accountId === idA && wbRemoved.remainingCount === 1, 'the removed id and remaining count are reported')
+    assert(wbRemoved.rotatedTo === idB, 'rotation advanced to the other healthy account: ' + wbRemoved.rotatedTo)
+    assert(!fs.existsSync(vaultA), 'the removed account\'s vault file is deleted')
+    assert(fs.existsSync(vaultB), 'the other account\'s vault file survives')
+    const wbAfter = JSON.parse(fs.readFileSync(wbFile, 'utf8').replace(/^\uFEFF/, ''))
+    assert(wbAfter.accounts.length === 1 && wbAfter.accounts[0].accountId === idB, 'the pool keeps only the surviving account')
+    assert(wbAfter.rotation.accountId === idB, 'the rotation is persisted in the pool file')
+    assert(wbAfter.credits[idA] === undefined, 'the stale credit-cache entry is dropped')
+    assert(!fs.readdirSync(path.join(wbHome, 'workbuddy-vault', 'cn')).some((name) => name.endsWith('.tmp')), 'no temp file is left behind')
+    ok('removeWorkbuddyAccount removed the pool row, deleted the vault entry and advanced rotation')
+
+    // Removing the last (now active) account clears the rotation instead of leaving a dangling id.
+    const wbLast = removeWorkbuddyAccount({ dshHome: wbHome, accountId: idB })
+    assert(wbLast.ok === true && wbLast.removed === true && wbLast.remainingCount === 0, 'the last account is removed')
+    assert(wbLast.rotatedTo === null, 'an empty pool has no rotation target')
+    const wbEmpty = JSON.parse(fs.readFileSync(wbFile, 'utf8').replace(/^\uFEFF/, ''))
+    assert(!wbEmpty.rotation, 'the rotation record is cleared when nothing remains')
+    assert(!fs.existsSync(vaultB), 'the last vault entry is deleted too')
+    ok('removing the active WorkBuddy account with no replacement clears the rotation record')
+
+    // Map-layout pools (written by the desktop connector) are handled too.
+    writeJson(wbFile, { version: 1, accounts: { [idA]: { accountId: idA, accessToken: 'at-map-1', expiresAtMs: futureExpiry } } })
+    const wbMap = removeWorkbuddyAccount({ dshHome: wbHome, accountId: idA })
+    assert(wbMap.ok === true && wbMap.removed === true && wbMap.remainingCount === 0, 'a map-layout pool account is removed')
+    ok('removeWorkbuddyAccount handles both array and map account layouts')
+
+    // An OAuth pool uses a `wb_...` id while the vault file stem is the identity hash: removal
+    // must find the vault entry through the identity carried by the pool row.
+    const wbOauthId = 'wb_oauth_hash_1234567890ab'
+    const wbOauthRow = { accountId: wbOauthId, accountName: 'OAuth账号', accessToken: 'at-oauth-0123456789', uid: 'uid-oauth-9', uin: '999001', region: 'cn', expiresAtMs: futureExpiry }
+    writeJson(wbFile, { version: 1, accounts: [wbOauthRow] })
+    const oauthVaultFile = writeWorkbuddyVaultEntry({ dshHome: wbHome, region: 'cn', account: wbOauthRow }).file
+    assert(path.basename(oauthVaultFile) !== `${wbOauthId}.json`, 'the vault stem differs from the pool id for an OAuth account')
+    const wbOauth = removeWorkbuddyAccount({ dshHome: wbHome, accountId: wbOauthId })
+    assert(wbOauth.ok === true && wbOauth.removed === true, 'a wb_-prefixed pool id is removed')
+    assert(!fs.existsSync(oauthVaultFile), 'the identity-hashed vault entry is found and deleted via the row identity')
+    ok('removeWorkbuddyAccount removes the identity-hashed vault file of an OAuth-style wb_ account')
+
+    let wbBad = null
+    try { removeWorkbuddyAccount({ dshHome: wbHome }) } catch (err) { wbBad = err }
+    assert(wbBad && /accountId/.test(wbBad.message), 'WorkBuddy removal requires an accountId')
+    ok('removeWorkbuddyAccount validates its required arguments')
+
+    // -- b) Trae: remove by userId (including legacy duplicate rows) + clean the check-in state --
+    const traeHome = path.join(root, 'trae-home')
+    fs.mkdirSync(traeHome, { recursive: true })
+    const traeFile = path.join(traeHome, '.trae-auth.cn.json')
+    const traeStateFile = path.join(traeHome, '.trae-auto-checkin.cn.json')
+    const userA = '70001'
+    const userB = '70002'
+    const idOf = (userId, token) => 'trae_' + createHash('sha256').update(`cn\0${userId || token}`).digest('hex').slice(0, 24)
+    const rowA1 = { accessToken: 'trae-remove-a1', userId: userA, accountName: '甲', edition: 'cn', host: 'https://api.trae.cn' }
+    const rowA2 = { accessToken: 'trae-remove-a2', userId: userA, accountName: '甲', edition: 'cn', host: 'https://api.trae.cn' }
+    const rowB = { accessToken: 'trae-remove-b', userId: userB, accountName: '乙', edition: 'cn', host: 'https://api.trae.cn' }
+    writeJson(traeFile, { version: 1, credentials: [rowA1, rowA2, rowB] })
+    writeJson(traeStateFile, {
+      day: checkinDayBeijing(),
+      doneAccountIds: [idOf(userA, 'trae-remove-a1'), idOf(userB, 'trae-remove-b')],
+      done: [idOf(userA, 'trae-remove-a1'), idOf(userB, 'trae-remove-b')],
+      scopeSize: 2,
+    })
+
+    const traeRemoved = removeTraeAccount({ dshHome: traeHome, userId: userA })
+    assert(traeRemoved.ok === true && traeRemoved.removed === true, 'Trae removal by userId reports ok/removed')
+    assert(traeRemoved.userId === userA && traeRemoved.remainingCount === 1, 'the userId and remaining count are reported')
+    assert(traeRemoved.removedAccountIds.some((id) => id === idOf(userA, 'trae-remove-a1')), 'the derived account id is reported: ' + JSON.stringify(traeRemoved.removedAccountIds))
+    const traeAfter = JSON.parse(fs.readFileSync(traeFile, 'utf8').replace(/^\uFEFF/, ''))
+    assert(traeAfter.credentials.length === 1 && traeAfter.credentials[0].userId === userB,
+      'both duplicate rows of the removed user are gone: ' + JSON.stringify(traeAfter.credentials))
+    const traeStateAfter = JSON.parse(fs.readFileSync(traeStateFile, 'utf8').replace(/^\uFEFF/, ''))
+    assert(traeStateAfter.doneAccountIds.length === 1 && traeStateAfter.doneAccountIds[0] === idOf(userB, 'trae-remove-b'),
+      'the removed account is dropped from the check-in progress: ' + JSON.stringify(traeStateAfter.doneAccountIds))
+    assert(JSON.stringify(traeStateAfter.done) === JSON.stringify(traeStateAfter.doneAccountIds), 'the upstream `done` array stays in sync')
+    assert(traeStateAfter.scopeSize === 1, 'the check-in scope shrinks by the removed account')
+    ok('removeTraeAccount removed both duplicate rows by userId and cleaned the check-in state')
+
+    const traeById = removeTraeAccount({ dshHome: traeHome, accountId: idOf(userB, 'trae-remove-b') })
+    assert(traeById.ok === true && traeById.removed === true && traeById.remainingCount === 0, 'a Trae account can be removed by accountId too')
+    let traeBad = null
+    try { removeTraeAccount({ dshHome: traeHome }) } catch (err) { traeBad = err }
+    assert(traeBad && /userId|accountId/.test(traeBad.message), 'Trae removal requires userId or accountId')
+    ok('removeTraeAccount validates that a userId or accountId is supplied')
+
+    // -- c) QwenWork: remove the active account, sync .credentials.yaml, then clear the slot --
+    const qwHome = path.join(root, 'qw-home')
+    fs.mkdirSync(qwHome, { recursive: true })
+    const payloadA = qwenworkPoolPayload('qw-a', 'token-qw-a')
+    const payloadB = qwenworkPoolPayload('qw-b', 'token-qw-b')
+    writeQwenworkPool({
+      dshHome: qwHome,
+      pool: {
+        rotation: { cn: 'cn:qw-a' },
+        accounts: [
+          { ...qwenworkPoolAccountRow({ siteId: 'cn', payload: payloadA }), remaining: 0 },
+          { ...qwenworkPoolAccountRow({ siteId: 'cn', payload: payloadB }), remaining: 30 },
+        ],
+      },
+    })
+    const qwCredFile = path.join(qwHome, '.credentials.yaml')
+    fs.writeFileSync(qwCredFile, yamlMod.stringify({
+      refs: { DEEPSEEK_API_KEY: 'sk-keep-me' },
+      records: { 'llm-qwenwork/cn': { kind: 'grant', payload: payloadA }, 'deepseek-account-platform/default': { kind: 'oauth', payload: { token: 'other' } } },
+    }), 'utf8')
+
+    const qwRemoved = await removeQwenworkAccount({ dshHome: qwHome, siteId: 'cn', accountId: 'qw-a' })
+    assert(qwRemoved.ok === true && qwRemoved.removed === true, 'QwenWork removal reports ok/removed: ' + JSON.stringify(qwRemoved))
+    assert(qwRemoved.siteId === 'cn' && qwRemoved.accountId === 'qw-a' && qwRemoved.remainingCount === 1, 'the site/id/remaining count are reported')
+    assert(qwRemoved.rotatedTo === 'qw-b' && qwRemoved.rotatedToBySite.cn === 'qw-b', 'the next healthy account becomes active: ' + JSON.stringify(qwRemoved.rotatedToBySite))
+    assert(qwRemoved.credentialFile === qwCredFile, 'the credentials file path is reported')
+    const qwPoolAfter = readQwenworkPool({ dshHome: qwHome })
+    assert(qwPoolAfter.accounts.map((row) => row.accountId).join(',') === 'qw-b', 'the pool keeps only the surviving account')
+    assert(qwPoolAfter.rotation.cn === 'cn:qw-b', 'the pool rotation moved to the healthy account')
+    const qwCredAfter = yamlMod.parse(fs.readFileSync(qwCredFile, 'utf8'))
+    const qwActive = qwCredAfter.records['llm-qwenwork/cn']
+    assert(qwActive && qwActive.kind === 'grant' && qwActive.payload.token === 'token-qw-b',
+      'the credentials slot now holds the activated account: ' + JSON.stringify(qwActive && qwActive.payload && qwActive.payload.token))
+    assert(Object.keys(qwActive).sort().join(',') === 'kind,payload', 'the rewritten record is still { kind, payload } only')
+    assert(qwActive.payload.schemaVersion === 3 && qwActive.payload.siteId === 'cn', 'the activated payload stays schema 3 / cn')
+    assert(qwCredAfter.refs.DEEPSEEK_API_KEY === 'sk-keep-me' && qwCredAfter.records['deepseek-account-platform/default'].payload.token === 'other',
+      'unrelated credentials records/refs survive the rewrite')
+    ok('removeQwenworkAccount removed the active account and activated the next healthy one in .credentials.yaml')
+
+    const qwLast = await removeQwenworkAccount({ dshHome: qwHome, siteId: 'cn', accountId: 'qw-b' })
+    assert(qwLast.ok === true && qwLast.removed === true && qwLast.remainingCount === 0, 'the last QwenWork account is removed')
+    assert(qwLast.rotatedTo === null && qwLast.rotatedToBySite.cn === null, 'no replacement is reported when the site is empty')
+    const qwEmptyCred = yamlMod.parse(fs.readFileSync(qwCredFile, 'utf8'))
+    assert(!qwEmptyCred.records['llm-qwenwork/cn'], 'the credentials slot is cleared when the site has no account left')
+    assert(readQwenworkPool({ dshHome: qwHome }).rotation.cn === undefined, 'the pool rotation is cleared too')
+    assert(qwEmptyCred.refs.DEEPSEEK_API_KEY === 'sk-keep-me', 'unrelated records survive the slot cleanup')
+    ok('removing the last QwenWork account clears its .credentials.yaml slot and pool rotation')
+
+    let qwBadSite = null
+    try { await removeQwenworkAccount({ dshHome: qwHome, accountId: 'qw-x', siteId: 'mars' }) } catch (err) { qwBadSite = err }
+    assert(qwBadSite && /siteId/.test(qwBadSite.message), 'QwenWork removal validates siteId')
+    let qwBadId = null
+    try { await removeQwenworkAccount({ dshHome: qwHome }) } catch (err) { qwBadId = err }
+    assert(qwBadId && /accountId/.test(qwBadId.message), 'QwenWork removal requires an accountId')
+    ok('removeQwenworkAccount validates its required arguments')
+
+    // -- d) stdio: remove_account / removeAccount are wired with validation --
+    const serverRoot = path.join(root, 'server')
+    const routesDir = path.join(serverRoot, 'routes')
+    const dataDir = path.join(serverRoot, 'data')
+    const serverHome = path.join(serverRoot, 'dsh-home')
+    const userHome = path.join(serverRoot, 'user-home')
+    for (const dir of [routesDir, dataDir, serverHome, userHome]) fs.mkdirSync(dir, { recursive: true })
+    for (const file of ['channels.json', 'apikey.yml', 'account.yml']) {
+      fs.copyFileSync(path.join(pluginRoot, 'routes', file), path.join(routesDir, file))
+    }
+    const session = await runServerSession({
+      fixtures: { root: serverRoot, routesDir, dataDir, dshHome: serverHome, home: userHome, appData: path.join(serverRoot, 'AppData') },
+      requests: [
+        { id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'account-remove-test', version: '1.0' } } },
+        { id: 2, method: 'tools/list', params: {} },
+        { id: 3, method: 'tools/call', params: { name: 'deepseek_accounts', arguments: { action: 'remove_account', route: 'mars', accountId: 'x' } } },
+        { id: 4, method: 'tools/call', params: { name: 'neon_dsh_state', arguments: { action: 'removeAccount', route: 'workbuddy' } } },
+        { id: 5, method: 'tools/call', params: { name: 'neon_dsh_state', arguments: { action: 'removeAccount', route: 'workbuddy', accountId: 'wb-not-there' } } },
+      ],
+    })
+    assert(session.exit && session.exit.code === 0, 'server.mjs exited cleanly: ' + JSON.stringify(session.exit) + '\n' + session.stderr.slice(-2000))
+    resultOf(session, 1)
+    const tools = resultOf(session, 2).tools || []
+    const stateTool = tools.find((t) => t.name === 'neon_dsh_state')
+    const accountsTool = tools.find((t) => t.name === 'deepseek_accounts')
+    assert(accountsTool.inputSchema.properties.action.enum.includes('remove_account'), 'deepseek_accounts advertises remove_account')
+    assert(stateTool.inputSchema.properties.action.enum.includes('removeAccount'), 'neon_dsh_state advertises removeAccount')
+    for (const prop of ['route', 'accountId', 'userId', 'siteId']) {
+      assert(accountsTool.inputSchema.properties[prop] && stateTool.inputSchema.properties[prop], 'both tools declare ' + prop)
+    }
+    ok('both tool schemas advertise remove_account / removeAccount and route/accountId/userId/siteId')
+
+    const badRoute = resultOf(session, 3)
+    assert(badRoute.isError === true && /route/.test(textOf(badRoute)), 'an unsupported route is refused: ' + textOf(badRoute))
+    const missingId = resultOf(session, 4)
+    assert(missingId.isError === true && /accountId/.test(textOf(missingId)), 'a missing accountId is refused: ' + textOf(missingId))
+    const notFound = resultOf(session, 5)
+    assert(notFound.isError === false && notFound.structuredContent.ok === true && notFound.structuredContent.removed === false,
+      'removing a nonexistent account is a clean no-op: ' + JSON.stringify(notFound.structuredContent))
+    ok('removeAccount is wired over stdio with readable validation errors')
+  } finally {
+    cleanup(root)
+  }
+}
+
 // ---------- runner ----------
 
 async function main() {
@@ -2616,6 +2833,7 @@ async function main() {
     ['Doubao check-in result', testDoubaoCheckinResult],
     ['QwenWork device flow', testQwenworkDeviceFlow],
     ['QwenWork account pool', testQwenworkPool],
+    ['account removal (all channels)', testAccountRemoval],
   ]
   for (const [name, fn] of cases) {
     try {

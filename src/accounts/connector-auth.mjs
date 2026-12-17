@@ -3744,3 +3744,385 @@ export async function probeCheckinStatus({ dshHome, routes, fetchImpl, doubaoLib
   const status = getCheckinStatus({ dshHome: home })
   return { ...status, checkedAtMs, probed: true, probeRoutes }
 }
+
+// ---------- account removal (WorkBuddy / Trae / QwenWork) ----------
+//
+// The inverse of the sign-in / pool-insert paths above. Every mutation goes through the same
+// atomic (tmp + rename) JSON writer with `hardenFilePermissions`, so a removal can never leave a
+// half-written credential store behind. Removing the account a rotation currently points at also
+// advances (or clears) that rotation: leaving it pointing at a deleted account would make the next
+// dispatch select a credential that no longer exists.
+
+/** Required, trimmed DSH home for the removal helpers. */
+function removalHome(dshHome) {
+  const home = String(dshHome || '').trim()
+  if (!home) throw new Error('dshHome is required')
+  return home
+}
+
+/** Trimmed identifier; numbers are allowed because some upstream ids arrive numeric. */
+function removalId(value) {
+  if (value === undefined || value === null) return ''
+  return String(value).trim()
+}
+
+/**
+ * Best-effort deletion of the shared WorkBuddy vault entries of one account.
+ *
+ * The pool id and the vault file stem are normally the same (both are 24-hex ids), but a pool
+ * written by the OAuth path uses a `wb_...` id while the vault uses the identity hash. Deleting by
+ * file name AND by the `accountId` inside each document covers both spellings; a missing directory
+ * or a corrupt sibling is simply skipped (this cleanup must never fail the pool removal).
+ */
+function deleteWorkbuddyVaultEntries(home, accountId, identities = []) {
+  const deleted = []
+  const wanted = new Set(identities.filter((value) => typeof value === 'string' && value !== ''))
+  for (const region of WORKBUDDY_VAULT_REGIONS) {
+    const dir = path.join(home, WORKBUDDY_VAULT_DIRNAME, region)
+    let names
+    try { names = fs.readdirSync(dir) } catch { continue }
+    for (const name of names) {
+      const file = path.join(dir, name)
+      if (name === `${accountId}.json`) {
+        try { fs.unlinkSync(file); deleted.push(file) } catch { /* best effort */ }
+        continue
+      }
+      if (!/^[0-9a-f]{24}\.json$/.test(name)) continue
+      try {
+        const document = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''))
+        if (!isPlainObject(document)) continue
+        // The OAuth path names the vault file by identity hash while the pool id is `wb_...`, so a
+        // removed account may only be nameable through the uin / uid / nickname it carried.
+        const identity = vaultStableIdentity(isPlainObject(document.account) ? document.account : {})
+        const byIdentity = wanted.has(identity)
+          || wanted.has(vaultString(document.account && document.account.uid))
+          || wanted.has(vaultString(document.account && document.account.uin))
+        if (vaultString(document.accountId) !== accountId && !byIdentity) continue
+        fs.unlinkSync(file)
+        deleted.push(file)
+      } catch { /* an unreadable sibling is not this account's problem */ }
+    }
+  }
+  return deleted
+}
+
+/**
+ * Remove ONE account from `<dshHome>/.workbuddy-pool.cn.json` (and its shared vault entry).
+ *
+ * Both the array and the map `accounts` layout are accepted, and every row naming `accountId` is
+ * removed (a re-import may have left duplicates). When the removed account was the one named by
+ * `rotation`, the next usable account is activated and persisted; with nothing left usable the
+ * rotation record is cleared instead of pointing at a deleted account.
+ *
+ * @param {{ dshHome?: string, accountId?: string }} [options]
+ * @returns {{ ok: boolean, removed: boolean, accountId: string, remainingCount: number,
+ *   rotatedTo: string|null, poolFile?: string, vaultFiles?: string[], error?: string }}
+ */
+export function removeWorkbuddyAccount({ dshHome, accountId } = {}) {
+  const home = removalHome(dshHome)
+  const target = removalId(accountId)
+  if (target === '') throw new Error('removeWorkbuddyAccount: accountId is required')
+
+  const poolFile = path.join(home, '.workbuddy-pool.cn.json')
+  const document = readJsonDocumentFile(poolFile) || {}
+  const rotationBefore = readPoolRotation(poolFile)
+
+  let removedCount = 0
+  let remainingRows = []
+  const removedIdentities = []
+  const collectIdentity = (row) => {
+    if (!isPlainObject(row)) return
+    for (const key of ['uin', 'uid', 'nickname']) {
+      const value = vaultString(row[key])
+      if (value !== undefined) removedIdentities.push(value)
+    }
+  }
+  if (Array.isArray(document.accounts)) {
+    document.accounts = document.accounts.filter((row) => {
+      const id = isPlainObject(row) ? vaultString(row.accountId) : undefined
+      if (id !== undefined && id === target) { removedCount += 1; collectIdentity(row); return false }
+      return true
+    })
+    remainingRows = document.accounts.slice()
+  } else if (isPlainObject(document.accounts)) {
+    const next = {}
+    for (const [key, row] of Object.entries(document.accounts)) {
+      const id = vaultString(isPlainObject(row) ? row.accountId : undefined) ?? key
+      if (id === target) { removedCount += 1; collectIdentity(row); continue }
+      next[key] = row
+    }
+    document.accounts = next
+    remainingRows = Object.values(next)
+  }
+  // The credit cache is keyed by account id; a stale entry would keep a removed account visible.
+  if (isPlainObject(document.credits)) delete document.credits[target]
+  document.updatedAt = new Date().toISOString()
+  writeJsonDocumentFile(poolFile, document)
+
+  const vaultFiles = deleteWorkbuddyVaultEntries(home, target, removedIdentities)
+
+  let rotatedTo = null
+  if (rotationBefore && rotationBefore.accountId === target) {
+    const best = selectBestPoolAccount({ poolFile })
+    if (best.ok && best.accountId) {
+      writePoolRotation(poolFile, best.accountId)
+      rotatedTo = best.accountId
+    } else {
+      // No usable account remains: clear the record rather than keep a dangling id.
+      const fresh = readJsonDocumentFile(poolFile) || {}
+      delete fresh.rotation
+      writeJsonDocumentFile(poolFile, fresh)
+    }
+  }
+
+  return {
+    ok: true,
+    removed: removedCount > 0,
+    accountId: target,
+    remainingCount: remainingRows.length,
+    rotatedTo,
+    poolFile,
+    vaultFiles,
+  }
+}
+
+/**
+ * Stable Trae account id of one stored credential, including the edition the caller may not pass.
+ * Mirrors `traeAccountId()` / `normalizeTraeAccount()` so an `trae_<sha256>` id can be matched even
+ * when the stored row itself has no `accountId` field.
+ */
+function traeAccountIdOfStoredRow(row) {
+  if (!isPlainObject(row)) return ''
+  const edition = typeof row.edition === 'string' && row.edition.trim() !== '' ? row.edition.trim() : 'cn'
+  const account = normalizeTraeAccount(row, { edition })
+  return account ? account.accountId : ''
+}
+
+/** Filter the ids a Trae check-in progress file records for accounts that are gone. */
+function cleanTraeCheckinState(home, removedIds, removedCount) {
+  const stateFile = path.join(home, TRAE_CHECKIN_STATE_FILE)
+  const state = readJsonDocumentFile(stateFile)
+  if (!state) return null
+  let changed = false
+  for (const key of ['doneAccountIds', 'done']) {
+    if (!Array.isArray(state[key])) continue
+    const next = state[key].filter((raw) => {
+      const id = vaultString(raw)
+      return id === undefined || !removedIds.has(id)
+    })
+    if (next.length !== state[key].length) { state[key] = next; changed = true }
+  }
+  if (typeof state.scopeSize === 'number') {
+    state.scopeSize = Math.max(0, state.scopeSize - removedCount)
+    changed = true
+  }
+  if (!changed) return null
+  writeJsonDocumentFile(stateFile, state)
+  return stateFile
+}
+
+/**
+ * Remove one (or several duplicated) Trae accounts from `<dshHome>/.trae-auth.cn.json`.
+ *
+ * A row matches when its `userId` equals `userId` OR its stored / derived account id equals
+ * `accountId` (`trae_<sha256 first 24>`). All rows of an account that share its userId are removed
+ * together — the local client used to append a fresh row on every token refresh. The removed ids
+ * are also dropped from `.trae-auto-checkin.cn.json` so the daily sweep cannot count an account
+ * that no longer exists as "already checked in".
+ *
+ * @param {{ dshHome?: string, userId?: string, accountId?: string }} [options]
+ * @returns {{ ok: boolean, removed: boolean, userId: string|null, accountId: string|null,
+ *   remainingCount: number, credentialFile?: string, removedAccountIds?: string[],
+ *   stateFile?: string|null, error?: string }}
+ */
+export function removeTraeAccount({ dshHome, userId, accountId } = {}) {
+  const home = removalHome(dshHome)
+  const wantedUserId = removalId(userId)
+  const wantedAccountId = removalId(accountId)
+  if (wantedUserId === '' && wantedAccountId === '') {
+    throw new Error('removeTraeAccount: 需要提供 userId 或 accountId')
+  }
+
+  const credentialFile = path.join(home, TRAE_CREDENTIAL_FILENAME)
+  const document = readJsonDocumentFile(credentialFile) || {}
+  const rows = Array.isArray(document.credentials) ? document.credentials : []
+  const matched = new Set()
+  const userIds = new Set()
+
+  for (let index = 0; index < rows.length; index += 1) {
+    const row = rows[index]
+    if (!isPlainObject(row)) continue
+    const rowUserId = vaultString(row.userId) ?? vaultString(row.user_id) ?? ''
+    const derived = traeAccountIdOfStoredRow(row)
+    const storedId = vaultString(row.accountId) ?? derived
+    const byUserId = wantedUserId !== '' && rowUserId === wantedUserId
+    const byAccountId = wantedAccountId !== ''
+      && (storedId === wantedAccountId || derived === wantedAccountId)
+    if (!byUserId && !byAccountId) continue
+    matched.add(index)
+    if (rowUserId !== '') userIds.add(rowUserId)
+  }
+  // Legacy duplicates may carry the same userId without an accountId: clean them in the same pass.
+  if (userIds.size) {
+    rows.forEach((row, index) => {
+      const rowUserId = isPlainObject(row) ? (vaultString(row.userId) ?? vaultString(row.user_id) ?? '') : ''
+      if (rowUserId !== '' && userIds.has(rowUserId)) matched.add(index)
+    })
+  }
+
+  const removedIds = new Set()
+  for (const index of matched) {
+    const row = rows[index]
+    const storedId = vaultString(isPlainObject(row) ? row.accountId : undefined)
+    if (storedId !== undefined) removedIds.add(storedId)
+    const derived = traeAccountIdOfStoredRow(row)
+    if (derived !== '') removedIds.add(derived)
+  }
+
+  const remaining = rows.filter((_, index) => !matched.has(index))
+  let stateFile = null
+  if (matched.size) {
+    document.credentials = remaining
+    document.updatedAt = new Date().toISOString()
+    writeJsonDocumentFile(credentialFile, document)
+    stateFile = cleanTraeCheckinState(home, removedIds, removedIds.size)
+  }
+
+  return {
+    ok: true,
+    removed: matched.size > 0,
+    userId: wantedUserId === '' ? null : wantedUserId,
+    accountId: wantedAccountId === '' ? null : wantedAccountId,
+    remainingCount: remaining.length,
+    credentialFile,
+    removedAccountIds: [...removedIds],
+    stateFile,
+  }
+}
+
+/** Atomic read-modify-write of `.credentials.yaml` for the QwenWork removal path. */
+function modifyQwenworkCredentialsFile({ home, yamlMod, mutate }) {
+  const file = path.join(home, '.credentials.yaml')
+  const text = fs.existsSync(file) ? fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '') : ''
+  const parsed = text === '' ? null : yamlMod.parse(text)
+  const document = isPlainObject(parsed) ? parsed : {}
+  const records = isPlainObject(document.records) ? document.records : {}
+  mutate(records)
+  document.records = records
+
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 })
+  let backupFile = null
+  if (fs.existsSync(file)) {
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-')
+    backupFile = `${file}.bak-${stamp}`
+    try { fs.copyFileSync(file, backupFile) } catch { backupFile = null }
+  }
+  const tmp = `${file}.tmp-${process.pid}-${Date.now()}`
+  fs.writeFileSync(tmp, yamlMod.stringify(document), { encoding: 'utf8', mode: 0o600 })
+  hardenFilePermissions(tmp)
+  fs.renameSync(tmp, file)
+  return { file, backupFile }
+}
+
+/**
+ * Remove one QwenWork account from `<dshHome>/.qwenwork-pool.json`, optionally scoped to a site.
+ *
+ * When the removed account was the one holding a site's `.credentials.yaml` slot, the healthiest
+ * remaining account of that site is activated through the SAME `{ kind: 'grant', payload }` record
+ * the login path writes; when the site has no account left, that record is removed entirely. Both
+ * the pool and the YAML file are written atomically with hardened permissions.
+ *
+ * @param {{ dshHome?: string, siteId?: string, accountId?: string }} [options]
+ * @returns {Promise<{ ok: boolean, removed: boolean, siteId: string|null, accountId: string,
+ *   remainingCount: number, rotatedTo: string|null, rotatedToBySite?: object,
+ *   credentialFile?: string|null, error?: string }>}
+ */
+export async function removeQwenworkAccount({ dshHome, siteId, accountId } = {}) {
+  const home = removalHome(dshHome)
+  const target = removalId(accountId)
+  if (target === '') throw new Error('removeQwenworkAccount: accountId is required')
+  const wantedSite = removalId(siteId) === '' ? '' : normalizeQwenworkSiteId(siteId)
+  if (wantedSite === '') throw new Error(`siteId 必须是 'cn' 或 'intl'（收到 '${siteId}'）`)
+
+  const pool = readQwenworkPool({ dshHome: home })
+  const removedRows = pool.accounts.filter((row) => {
+    const matchesId = row.accountId === target || qwenworkAccountKey(row.siteId, row.accountId) === target
+    return matchesId && (wantedSite === '' || row.siteId === wantedSite)
+  })
+  const removedBySite = new Map()
+  for (const row of removedRows) {
+    if (!removedBySite.has(row.siteId)) removedBySite.set(row.siteId, new Set())
+    removedBySite.get(row.siteId).add(row.accountId)
+  }
+
+  // A rotation that names a removed account must not survive, even if no replacement is found.
+  const nextPool = { ...pool, rotation: { ...pool.rotation }, accounts: [] }
+  const removedSet = new Set(removedRows)
+  for (const row of pool.accounts) {
+    if (removedSet.has(row)) continue
+    nextPool.accounts.push(row)
+  }
+  const yamlSites = []
+  for (const [site, ids] of removedBySite) {
+    const activeKey = pool.rotation[site]
+    const activeId = activeKey ? qwenworkRotationAccountId(activeKey, site) : ''
+    if (ids.has(activeId)) {
+      delete nextPool.rotation[site]
+      yamlSites.push(site)
+    }
+  }
+
+  // Load the YAML module BEFORE touching any file: without it the credentials slot cannot be
+  // kept in sync, so fail cleanly instead of leaving the pool and the slot disagreeing.
+  let yamlMod = null
+  if (yamlSites.length) {
+    try { yamlMod = await import('yaml') } catch (error) {
+      return { ok: false, removed: false, siteId: wantedSite === '' ? null : wantedSite, accountId: target, remainingCount: pool.accounts.length, rotatedTo: null, error: messageOf(error) }
+    }
+  }
+
+  writeQwenworkPool({ dshHome: home, pool: nextPool })
+
+  const rotatedToBySite = {}
+  let credentialFile = null
+  if (yamlSites.length) {
+    const fresh = readQwenworkPool({ dshHome: home })
+    for (const site of yamlSites) {
+      const best = selectBestQwenworkAccount({ pool: fresh, siteId: site, excludeAccountIds: [...removedBySite.get(site)] })
+      const siteId = site
+      if (best.ok && best.payload) {
+        const payload = { ...best.payload, schemaVersion: best.payload.schemaVersion >= 3 ? best.payload.schemaVersion : 3, siteId: site }
+        const written = modifyQwenworkCredentialsFile({
+          home,
+          yamlMod,
+          mutate: (records) => { records[`llm-qwenwork/${site}`] = { kind: 'grant', payload } },
+        })
+        credentialFile = written.file
+        fresh.rotation[site] = qwenworkAccountKey(site, best.accountId)
+        rotatedToBySite[site] = best.accountId
+      } else {
+        const written = modifyQwenworkCredentialsFile({
+          home,
+          yamlMod,
+          mutate: (records) => { delete records[`llm-qwenwork/${site}`] },
+        })
+        credentialFile = written.file
+        delete fresh.rotation[site]
+        rotatedToBySite[site] = null
+      }
+    }
+    writeQwenworkPool({ dshHome: home, pool: fresh })
+  }
+
+  const rotatedTo = Object.values(rotatedToBySite).find((value) => value !== null) ?? null
+  return {
+    ok: true,
+    removed: removedRows.length > 0,
+    siteId: wantedSite === '' ? null : wantedSite,
+    accountId: target,
+    remainingCount: nextPool.accounts.length,
+    rotatedTo,
+    rotatedToBySite,
+    ...credentialFile === null ? {} : { credentialFile },
+  }
+}

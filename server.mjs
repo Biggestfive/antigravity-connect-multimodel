@@ -953,6 +953,7 @@ const {
   rotateSameRouteQwenworkAccount,
   switchQwenworkAccount,
   collectAccounts,
+  removeAccount,
 } = ACCOUNT_MANAGER
 
 // ---------- native connector sign-in helpers kept inline ----------
@@ -2180,6 +2181,7 @@ const { callTool } = createToolRouter({
   saveApiKey,
   qwenworkLogin,
   switchQwenworkAccount,
+  removeAccount,
   launchLogin,
   saveConnectorCredential,
   accountsOAuthStart,

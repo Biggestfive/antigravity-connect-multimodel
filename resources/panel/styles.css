@@ -531,6 +531,20 @@ body { margin: 0; overflow: hidden; }
 .pool-accts li.is-selected { color: var(--fg); font-weight: 600; }
 .pool-accts li.is-err .num { color: var(--err); }
 
+/* 全账号总览：单列紧凑清单，一行一个账号（通道 / 名称 / 地区 / 状态 / 余额 / 操作） */
+.acct-overview { display: flex; flex-direction: column; gap: var(--sp-3); min-width: 0; padding-bottom: var(--sp-5); border-bottom: 1px solid var(--line); }
+.acct-overview-title { margin: 0; font: 600 var(--text-2xs)/1 var(--font-sans); letter-spacing: .06em; color: var(--fg-subtle); }
+.acct-overview-list { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.acct-overview-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2) var(--sp-3); min-width: 0; padding: 3px 0; border-bottom: 1px solid var(--line-subtle); font-size: var(--text-xs); color: var(--fg-muted); }
+.acct-overview-row:last-child { border-bottom: 0; }
+.acct-overview-row .acct-label { flex: none; min-width: 58px; font: 500 var(--text-2xs)/1 var(--font-sans); color: var(--fg-subtle); }
+.acct-overview-row .acct-name { flex: 1 1 96px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--fg); }
+.acct-overview-row .acct-loc { flex: none; font: 400 var(--text-2xs)/1 var(--font-mono); color: var(--fg-subtle); }
+.acct-overview-row .num { flex: none; min-width: 44px; text-align: right; font-weight: 600; color: var(--fg); }
+.acct-overview-row .acct-ops { flex: none; display: inline-flex; align-items: center; gap: var(--sp-2); margin-left: auto; }
+.pool-accts .tag--err, .acct-overview-row .tag--err { flex: none; }
+.btn--danger.btn--xs { height: 18px; padding: 0 6px; border-radius: var(--r-xs); font-size: var(--text-2xs); }
+
 .table { width: 100%; border-collapse: collapse; font-size: var(--text-xs); }
 .table th { padding: var(--sp-3) var(--sp-4); text-align: right; font-weight: 500; color: var(--fg-subtle); border-bottom: 1px solid var(--line); white-space: nowrap; }
 .table td { padding: var(--sp-3) var(--sp-4); text-align: right; border-bottom: 1px solid var(--line-subtle); font-variant-numeric: tabular-nums; }

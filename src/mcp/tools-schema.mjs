@@ -455,12 +455,13 @@ export function createTools({
       inputSchema: {
         type: 'object',
         properties: {
-          action: { type: 'string', enum: ['list', 'add_apikey', 'qwenwork_pat', 'qwenwork_switch', 'launch_login', 'oauth_start', 'oauth_poll', 'sync_desktop', 'open_browser', 'checkin_status', 'checkin_run'], description: 'list: account status for all channels (QwenWork lists every pooled account); add_apikey: store official API key; qwenwork_pat: PAT login; qwenwork_switch: make one pooled QwenWork account (siteId + accountId) the active one; launch_login: login instructions/status for one route; oauth_start: start a browser sign-in (WorkBuddy browser OAuth, or the QwenWork native device flow when route=qwenwork); oauth_poll: poll it; sync_desktop: import the local Trae client login; open_browser: open a login page; checkin_status: today`s WorkBuddy/Trae/Doubao check-in progress; checkin_run: claim today`s daily rewards now.' },
+          action: { type: 'string', enum: ['list', 'add_apikey', 'qwenwork_pat', 'qwenwork_switch', 'launch_login', 'oauth_start', 'oauth_poll', 'sync_desktop', 'open_browser', 'checkin_status', 'checkin_run', 'remove_account'], description: 'list: account status for all channels (QwenWork lists every pooled account); add_apikey: store official API key; qwenwork_pat: PAT login; qwenwork_switch: make one pooled QwenWork account (siteId + accountId) the active one; launch_login: login instructions/status for one route; oauth_start: start a browser sign-in (WorkBuddy browser OAuth, or the QwenWork native device flow when route=qwenwork); oauth_poll: poll it; sync_desktop: import the local Trae client login; open_browser: open a login page; checkin_status: today`s WorkBuddy/Trae/Doubao check-in progress; checkin_run: claim today`s daily rewards now; remove_account: remove one account from a WorkBuddy/Trae/QwenWork channel (route + accountId, or userId for Trae; siteId for QwenWork).' },
           apiKey: { type: 'string', description: 'DeepSeek API key (action=add_apikey). Never echoed back in full.' },
           siteId: { type: 'string', enum: ['cn', 'intl'], description: 'QwenWork site for action=qwenwork_pat / open_browser / oauth_start with route=qwenwork (default cn).' },
           pat: { type: 'string', description: 'QwenWork Personal Access Token (action=qwenwork_pat). Never echoed back in full.' },
-          accountId: { type: 'string', description: 'action=qwenwork_switch: which pooled QwenWork account of `siteId` to activate (the id deepseek_accounts list reports).' },
-          route: { type: 'string', enum: ['qwenwork', 'doubao', 'workbuddy', 'trae'], description: 'Target route for action=launch_login / oauth_start (workbuddy or qwenwork) / oauth_poll (workbuddy or qwenwork) / sync_desktop (trae) / open_browser.' },
+          accountId: { type: 'string', description: 'action=qwenwork_switch: which pooled QwenWork account of `siteId` to activate; action=remove_account: the account id to remove (the id deepseek_accounts list reports).' },
+          userId: { type: 'string', description: 'action=remove_account: the Trae account userId to remove (alternative to accountId; all duplicate rows of that user are removed).' },
+          route: { type: 'string', enum: ['qwenwork', 'doubao', 'workbuddy', 'trae'], description: 'Target route for action=launch_login / oauth_start (workbuddy or qwenwork) / oauth_poll (workbuddy or qwenwork) / sync_desktop (trae) / open_browser / remove_account (workbuddy, trae or qwenwork).' },
           region: { type: 'string', enum: ['cn', 'global', 'intl'], description: 'Sign-in region for action=oauth_start / oauth_poll: WorkBuddy cn / global, or the QwenWork site (cn / intl; global means intl). Default cn.' },
           loginId: { type: 'string', description: 'action=oauth_poll: the loginId returned by action=oauth_start.' },
           openBrowser: { type: 'boolean', description: 'action=oauth_start: open the sign-in page in the default browser (default true).' },
@@ -516,7 +517,7 @@ export function createTools({
     {
       name: 'neon_dsh_state',
       description:
-        'App-only tool to read/write panel preferences and dispatch history. Also acts as the app-visible fallback for model-catalog management (manageModelsList / manageModelsSet) when the host has not enabled the regular deepseek_manage_models tool, and for connector checks/updates and route sync (connectorsCheck / connectorsUpdate / syncRoutes) when the host has not enabled deepseek_connectors / deepseek_sync_routes. Third-party OpenAI/Anthropic/Gemini-compatible endpoints are managed here too: customProviderList / customProviderScan (auto-discover models from /models) / customProviderSave (persist channel + enabled models + context/effort, regenerate routes/<route>.yml) / customProviderDelete. The planner/executor/reviewer orchestration record is read/written here as well (getOrchestration / saveOrchestration) so the app-only panel can manage presets. Account/credential login has an app-only fallback here too: accountsList / accountsAddApiKey / accountsQwenworkPat / accountsLaunchLogin / accountsSaveCredential (manual import of a WorkBuddy pool or Trae auth credential), plus native sign-in that needs no DSH desktop: accountsOAuthStart / accountsOAuthPoll (browser sign-in: WorkBuddy OAuth, or the QwenWork native PKCE device flow when route=qwenwork — start returns a sign-in URL and opens the browser, poll completes it and persists the account/credential), accountsSyncDesktop (decrypt and import the local Trae client`s login state), accountsOpenBrowser (open a connector login page in the default browser). Daily check-in lives here as well: checkinStatus reads today`s WorkBuddy / Trae / Doubao progress from disk (no network) unless `probe: true` asks each connector`s own status endpoint for the live per-account state (the claim endpoint is never called, so nothing is consumed; `probeRoutes` carries the rows), and checkinRun claims the daily rewards for `routes` (default: every installed channel; `force` re-checks accounts already recorded done; `probe` adds the live per-account detail to its checkinStatus). API keys are stored in <DSH_HOME>/.env and only ever returned masked.',
+        'App-only tool to read/write panel preferences and dispatch history. Also acts as the app-visible fallback for model-catalog management (manageModelsList / manageModelsSet) when the host has not enabled the regular deepseek_manage_models tool, and for connector checks/updates and route sync (connectorsCheck / connectorsUpdate / syncRoutes) when the host has not enabled deepseek_connectors / deepseek_sync_routes. Third-party OpenAI/Anthropic/Gemini-compatible endpoints are managed here too: customProviderList / customProviderScan (auto-discover models from /models) / customProviderSave (persist channel + enabled models + context/effort, regenerate routes/<route>.yml) / customProviderDelete. The planner/executor/reviewer orchestration record is read/written here as well (getOrchestration / saveOrchestration) so the app-only panel can manage presets. Account/credential login has an app-only fallback here too: accountsList / accountsAddApiKey / accountsQwenworkPat / accountsLaunchLogin / accountsSaveCredential (manual import of a WorkBuddy pool or Trae auth credential), plus native sign-in that needs no DSH desktop: accountsOAuthStart / accountsOAuthPoll (browser sign-in: WorkBuddy OAuth, or the QwenWork native PKCE device flow when route=qwenwork — start returns a sign-in URL and opens the browser, poll completes it and persists the account/credential), accountsSyncDesktop (decrypt and import the local Trae client`s login state), accountsOpenBrowser (open a connector login page in the default browser). removeAccount removes one account from a WorkBuddy / Trae / QwenWork channel (route + accountId, or userId for Trae; siteId for QwenWork). Daily check-in lives here as well: checkinStatus reads today`s WorkBuddy / Trae / Doubao progress from disk (no network) unless `probe: true` asks each connector`s own status endpoint for the live per-account state (the claim endpoint is never called, so nothing is consumed; `probeRoutes` carries the rows), and checkinRun claims the daily rewards for `routes` (default: every installed channel; `force` re-checks accounts already recorded done; `probe` adds the live per-account detail to its checkinStatus). API keys are stored in <DSH_HOME>/.env and only ever returned masked.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -528,7 +529,7 @@ export function createTools({
               'customProviderList', 'customProviderScan', 'customProviderSave', 'customProviderDelete',
               'getOrchestration', 'saveOrchestration',
               'accountsList', 'accountsAddApiKey', 'accountsQwenworkPat', 'accountsLaunchLogin', 'accountsSaveCredential',
-              'qwenworkSwitchAccount',
+              'qwenworkSwitchAccount', 'removeAccount',
               'accountsOAuthStart', 'accountsOAuthPoll', 'accountsSyncDesktop', 'accountsOpenBrowser',
               'checkinStatus', 'checkinRun',
             ],
@@ -546,7 +547,7 @@ export function createTools({
           },
           route: {
             type: 'string',
-            description: 'Target route id (used by manageModelsList / manageModelsSet, by accountsLaunchLogin / accountsSaveCredential, and by the customProvider* actions: lowercase [a-z0-9][a-z0-9_-]*, never a built-in route name).',
+            description: 'Target route id (used by manageModelsList / manageModelsSet, by accountsLaunchLogin / accountsSaveCredential / removeAccount (workbuddy, trae or qwenwork), and by the customProvider* actions: lowercase [a-z0-9][a-z0-9_-]*, never a built-in route name).',
           },
           enabledModelIds: {
             type: 'array',
@@ -597,7 +598,11 @@ export function createTools({
           pat: { type: 'string', description: 'accountsQwenworkPat: QwenWork Personal Access Token. Written by the connector CLI into <DSH_HOME>/.credentials.yaml; never echoed back.' },
           accountId: {
             type: 'string',
-            description: 'qwenworkSwitchAccount: which pooled QwenWork account of `siteId` to make active (the accountId deepseek_accounts / accountsList reports). The credential record, the pool rotation and the quota cache are all updated.',
+            description: 'qwenworkSwitchAccount: which pooled QwenWork account of `siteId` to make active (the accountId deepseek_accounts / accountsList reports). The credential record, the pool rotation and the quota cache are all updated. removeAccount: the account id to remove (the id accountsList reports).',
+          },
+          userId: {
+            type: 'string',
+            description: 'removeAccount: the Trae account userId to remove (alternative to accountId; all duplicate rows of that user are removed).',
           },
           credential: {
             type: 'string',

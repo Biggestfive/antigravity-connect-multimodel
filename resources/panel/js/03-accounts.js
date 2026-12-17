@@ -324,6 +324,143 @@ PanelModules.define('accounts', ['state-bridge', 'dispatch', 'manage-tools', 'mo
     }
   }
 
+  // ---------- whole-account overview + per-account removal ----------
+  var OVERVIEW_ROUTES = [
+    ['workbuddy', 'WorkBuddy'], ['qwenwork', '千问办公'], ['trae', 'Trae'],
+    ['doubao', '豆包'], ['apikey', 'API Key'], ['account', '官方账号'],
+  ];
+
+  function acctRows(info) {
+    return Array.isArray(info && info.accounts) ? info.accounts : [];
+  }
+
+  function acctIsCurrent(a, info) {
+    if (!a) return false;
+    return !!(a.selected || (info && info.accountId && (a.accountId === info.accountId || a.userId === info.accountId)));
+  }
+
+  function acctBadge(a, info, logged) {
+    if (a && a.ok === false) return '<span class="tag tag--err">已失效</span>';
+    if (acctIsCurrent(a, info)) return '<span class="tag tag--ok">当前使用</span>';
+    if (!logged) return '<span class="tag tag--warn">未登录</span>';
+    if (!a) return '<span class="tag tag--ok">当前使用</span>';
+    return '';
+  }
+
+  function acctLocation(route, a) {
+    if (!a) return '';
+    if (route === 'qwenwork') return a.siteId || '—';
+    if (route === 'workbuddy') return a.region || a.siteId || '—';
+    if (route === 'trae') return a.host || '—';
+    return '';
+  }
+
+  function acctBalance(route, a, info) {
+    if (route === 'workbuddy' && a) return fmt(a.total);
+    if (route === 'qwenwork' && a) return fmt(a.remaining);
+    if (route === 'trae' && a) return fmt(a.totalBalance);
+    if (route === 'doubao') return fmt(info && info.remaining);
+    if (route === 'apikey') return (info && info.balanceCny != null) ? fmt(info.balanceCny) : '—';
+    return '—';
+  }
+
+  function acctRemoveBtn(route, a) {
+    return '<button class="btn btn--danger btn--xs" type="button" aria-label="移除账号"' +
+      ' data-acct-remove-route="' + esc(route) + '"' +
+      ' data-acct-remove-id="' + esc((a && (a.accountId || a.userId)) || '') + '"' +
+      ' data-acct-remove-userid="' + esc((a && a.userId) || '') + '"' +
+      ' data-acct-remove-site="' + esc((a && (a.siteId || a.region)) || '') + '"' +
+      ' data-acct-remove-name="' + esc((a && (a.accountName || a.userId)) || '') + '">移除</button>';
+  }
+
+  function acctCanRemove(route) {
+    return route === 'workbuddy' || route === 'qwenwork' || route === 'trae';
+  }
+
+  function renderAllAccountsOverview() {
+    var rows = [];
+    OVERVIEW_ROUTES.forEach(function (entry) {
+      var route = entry[0];
+      var label = entry[1];
+      var info = (state.accounts && state.accounts[route]) || null;
+      var accounts = acctRows(info);
+      var logged = !!(info && (info.loggedIn || info.configured));
+      if (!accounts.length) {
+        rows.push('<li class="acct-overview-row"><span class="acct-label">' + esc(label) + '</span>' +
+          '<span class="acct-name">' + esc((info && info.accountName) || '账号') + '</span>' +
+          acctBadge(null, info, logged) +
+          '<span class="num">' + acctBalance(route, null, info) + '</span></li>');
+        return;
+      }
+      accounts.forEach(function (a) {
+        var ops = '';
+        if (route === 'qwenwork' && !acctIsCurrent(a, info)) {
+          ops += '<button class="btn btn--xs" type="button" data-qw-switch-site="' + esc(a.siteId || '') +
+            '" data-qw-switch-id="' + esc(a.accountId || '') + '">切换</button>';
+        }
+        if (acctCanRemove(route)) ops += acctRemoveBtn(route, a);
+        rows.push('<li class="acct-overview-row"><span class="acct-label">' + esc(label) + '</span>' +
+          '<span class="acct-name">' + esc(a.accountName || a.userId || '账号') + '</span>' +
+          '<span class="acct-loc">' + esc(acctLocation(route, a)) + '</span>' +
+          acctBadge(a, info, logged) +
+          '<span class="num">' + acctBalance(route, a, info) + '</span>' +
+          (ops ? '<span class="acct-ops">' + ops + '</span>' : '') + '</li>');
+      });
+    });
+    return '<section id="allAccountsOverview" class="acct-overview" aria-label="全部账号总览">' +
+      '<h3 class="acct-overview-title">全部账号总览 <span class="sec-count">' + rows.length + '</span></h3>' +
+      (rows.length ? '<ul class="acct-overview-list">' + rows.join('') + '</ul>' : '<p class="hint">暂无账号状态，点「刷新」重试。</p>') +
+      '</section>';
+  }
+
+  // 受限 webview 里 window.confirm 常被拦截，所以用按钮原地的两段式确认。
+  function handleRemoveAccount(btn) {
+    if (!btn || btn.disabled) return;
+    if (btn.getAttribute('data-confirm') !== '1') {
+      btn.setAttribute('data-confirm', '1');
+      btn.textContent = '确认移除?';
+      btn.classList.add('is-confirming');
+      clearTimeout(btn._removeConfirmTimer);
+      btn._removeConfirmTimer = setTimeout(function () {
+        if (!document.body.contains(btn)) return;
+        btn.removeAttribute('data-confirm');
+        btn.textContent = '移除';
+        btn.classList.remove('is-confirming');
+      }, 4000);
+      return;
+    }
+    clearTimeout(btn._removeConfirmTimer);
+    btn.disabled = true;
+    btn.textContent = '移除中…';
+    var payload = {
+      route: btn.getAttribute('data-acct-remove-route'),
+      accountId: btn.getAttribute('data-acct-remove-id'),
+      userId: btn.getAttribute('data-acct-remove-userid'),
+      siteId: btn.getAttribute('data-acct-remove-site'),
+      accountName: btn.getAttribute('data-acct-remove-name'),
+    };
+    callAccountsTool('remove_account', 'removeAccount', payload).then(function () {
+      showToast('账号已移除：' + (payload.accountName || payload.accountId || payload.userId || ''), 'ok');
+      return loadAccounts()
+        .then(function () { return loadCheckinStatus(); })
+        .then(function () {
+          renderAccountSection();
+          return refreshQuota(true);
+        })
+        .catch(function (refreshErr) {
+          showToast('账号已移除，但刷新失败：' + ((refreshErr && refreshErr.message) || String(refreshErr)), 'warn');
+        });
+    }).catch(function (err) {
+      showToast('账号移除失败：' + ((err && err.message) || String(err)), 'err');
+      if (document.body.contains(btn)) {
+        btn.disabled = false;
+        btn.textContent = '移除';
+        btn.removeAttribute('data-confirm');
+        btn.classList.remove('is-confirming');
+      }
+    });
+  }
+
   function renderAccountSection() {
     clearLoginOAuthPolling();
     clearQwenworkOAuthPolling();
@@ -338,6 +475,8 @@ PanelModules.define('accounts', ['state-bridge', 'dispatch', 'manage-tools', 'mo
     if (state.accountsError) {
       bd += '<div class="callout callout--err login-guide"><span>账号状态读取失败：' + esc(state.accountsError) + '。可点「刷新」重试。</span></div>';
     }
+
+    if (!isCustom) bd += renderAllAccountsOverview();
 
     if (isCustom) {
       var cpInfo = state.customProviders[route] || null;
@@ -378,8 +517,9 @@ PanelModules.define('accounts', ['state-bridge', 'dispatch', 'manage-tools', 'mo
           var switchBtn = a.selected
             ? '<span class="tag tag--ok">当前使用</span>'
             : '<button class="btn btn--xs" type="button" data-qw-switch-site="' + esc(a.siteId || '') + '" data-qw-switch-id="' + esc(a.accountId || '') + '">切换</button>';
+          var invalid = a.ok === false ? '<span class="tag tag--err">已失效</span>' : '';
           return '<li><span class="acct-name">[' + esc(a.siteId || '—') + '] ' + esc(a.accountName || '账号') + ' · ' + esc(a.plan || '—') +
-            '</span><span class="num">' + fmt(a.remaining) + '</span>' + switchBtn + '</li>';
+            '</span>' + invalid + '<span class="num">' + fmt(a.remaining) + '</span>' + switchBtn + acctRemoveBtn('qwenwork', a) + '</li>';
         }).join('') + '</ul>';
       }
       if (sites.length) {
@@ -416,7 +556,9 @@ PanelModules.define('accounts', ['state-bridge', 'dispatch', 'manage-tools', 'mo
       if (accs.length) {
         bd += '<ul class="pool-accts">' + accs.map(function (a, i) {
           var v = a.total != null ? fmt(a.total) : (a.totalBalance != null ? fmt(a.totalBalance) : '可用');
-          return '<li class="' + (a.selected ? 'is-selected' : '') + '"><span class="acct-name">' + esc(a.accountName || ('账号' + (i + 1))) + '</span><span class="num">' + v + '</span></li>';
+          var invalid = a.ok === false ? '<span class="tag tag--err">已失效</span>' : '';
+          return '<li class="' + (a.selected ? 'is-selected' : '') + '"><span class="acct-name">' + esc(a.accountName || ('账号' + (i + 1))) + '</span>' + invalid +
+            '<span class="num">' + v + '</span>' + acctRemoveBtn(route, a) + '</li>';
         }).join('') + '</ul>';
       }
       if (info.hint) bd += '<p class="hint">' + esc(info.hint) + '</p>';
@@ -452,6 +594,9 @@ PanelModules.define('accounts', ['state-bridge', 'dispatch', 'manage-tools', 'mo
           if (document.body.contains(btn)) btn.disabled = false;
         }
       });
+    });
+    Array.prototype.forEach.call(card.querySelectorAll('[data-acct-remove-route]'), function (btn) {
+      btn.addEventListener('click', function () { handleRemoveAccount(btn); });
     });
     var cpEditBtn = $('cpEditBtn');
     if (cpEditBtn) cpEditBtn.addEventListener('click', function () { openCustomForm(route); });
@@ -629,4 +774,3 @@ PanelModules.define('accounts', ['state-bridge', 'dispatch', 'manage-tools', 'mo
     renderAccountSection: renderAccountSection,
   };
 });
-
