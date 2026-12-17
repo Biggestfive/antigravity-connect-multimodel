@@ -1,11 +1,12 @@
-// Zero-dependency runtime assembler for the modular MCP Apps panel.
+// Zero-dependency runtime assembler + prebuilt loader for the modular MCP Apps panel.
 //
 // `resources/panel.html` used to be a single 5,200+ line file. It is now split into
-// `resources/panel/` (shell.html + styles.css + js/*.js) and re-assembled here into the
-// exact same self-contained HTML document the MCP Apps sidebar used to receive.
+// `resources/panel/` (shell.html + styles.css + js/*.js). This module assembles those into
+// the exact same self-contained HTML document, or — when a matching prebuilt artifact exists
+// — reads one file in O(1) instead of re-reading and concatenating 15+ files on every call.
 //
-// Only `node:fs` and `node:path` are used, so the loader works in any plain Node ESM
-// runtime (server, CLI, tests) without a build step.
+// Only `node:fs`, `node:path`, `node:crypto` and `node:url` are used, so the loader works in
+// any plain Node ESM runtime (server, CLI, tests) without third-party packages.
 //
 // Assembly contract (byte-exact with the original file):
 //   shell.html  `<!-- INLINE:styles.css -->`  ->  `<style>\n` + styles.css + `</style>`
@@ -13,9 +14,17 @@
 // The `js/*.js` modules are concatenated in lexicographic filename order inside ONE
 // `<script id="app-script">` block, so they share the original lexical scope (the whole
 // app script is a single IIFE) and behave identically to the monolithic file.
+//
+// Prebuild contract (see scripts/build-panel.mjs):
+//   - `resources/panel/dist/panel.built.html`  = the assembled document
+//   - `resources/panel/dist/panel.manifest.json` = { fingerprint, builtAt, bytes, files }
+//   - `fingerprint` = SHA-256 over the sorted list of (relative path, SHA-256 of each source)
+//     for shell.html, styles.css and every js/*.js. If any source byte changes, the fingerprint
+//     changes and this loader silently falls back to dynamic assembly.
 
 import fs from 'node:fs'
 import path from 'node:path'
+import crypto from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 
 export const STYLE_MARKER = '<!-- INLINE:styles.css -->'
@@ -24,6 +33,9 @@ export const SHELL_FILE = 'shell.html'
 export const STYLES_FILE = 'styles.css'
 export const JS_DIR = 'js'
 export const SCRIPT_ID = 'app-script'
+export const DIST_DIR = 'dist'
+export const BUILT_HTML_FILE = 'panel.built.html'
+export const MANIFEST_FILE = 'panel.manifest.json'
 
 // Guard rail shared with scripts/test-panel-loader.mjs: a module that grows past this
 // is a sign the split should be re-balanced instead of silently drifting back to a monolith.
@@ -46,13 +58,110 @@ function readText(file) {
   return fs.readFileSync(file, 'utf8')
 }
 
+function sha256(buf) {
+  return crypto.createHash('sha256').update(buf).digest('hex')
+}
+
+// Missing paths / non-directory parents are expected during panel discovery.
+const EXPECTED_FS_ERROR_CODES = new Set(['ENOENT', 'ENOTDIR'])
+
+function isExpectedFsError(err) {
+  return Boolean(err && EXPECTED_FS_ERROR_CODES.has(err.code))
+}
+
 function statSafe(file) {
   try {
     const st = fs.statSync(file)
     return st.isFile() ? st : null
-  } catch {
-    return null
+  } catch (err) {
+    if (isExpectedFsError(err)) return null
+    throw err
   }
+}
+
+function readJsonSafe(file) {
+  try {
+    const text = fs.readFileSync(file, 'utf8')
+    const value = JSON.parse(text)
+    return value && typeof value === 'object' ? value : null
+  } catch (err) {
+    if (isExpectedFsError(err)) return null
+    if (err instanceof SyntaxError) return null
+    throw err
+  }
+}
+
+// Cache of loaded panel HTML keyed by resolved panelDir + fallbackHtmlPath.
+// Each entry stores the source fingerprint so a stat-only check can short-circuit the
+// ~300KB read + concat on every resources/read. Prebuilt hits are also cached here.
+const panelCache = new Map()
+
+/**
+ * Drop every cached panel HTML entry. Test helpers and callers that want to force a
+ * fresh assembly can call this.
+ */
+export function clearPanelCache() {
+  panelCache.clear()
+}
+
+function fingerprintEntry(st) {
+  return st ? st.mtimeMs + ':' + st.size : 'missing'
+}
+
+// Legacy (stat-based) fingerprint, kept for cheap cache invalidation even when the
+// SHA-256 prebuild path is unavailable.
+function buildStatFingerprint(opts) {
+  const shellPath = path.join(opts.panelDir, SHELL_FILE)
+  const shellStat = statSafe(shellPath)
+  if (shellStat) {
+    const stylesStat = statSafe(path.join(opts.panelDir, STYLES_FILE))
+    const jsDir = path.join(opts.panelDir, JS_DIR)
+    const jsParts = listJsFiles(opts.panelDir).map((name) => {
+      return name + '@' + fingerprintEntry(statSafe(path.join(jsDir, name)))
+    })
+    return {
+      mode: 'modules',
+      key: [
+        'modules',
+        'shell=' + fingerprintEntry(shellStat),
+        'styles=' + fingerprintEntry(stylesStat),
+        'js=' + jsParts.join('|'),
+      ].join('\u0000'),
+    }
+  }
+  const fallbackStat = statSafe(opts.fallbackHtmlPath)
+  if (fallbackStat) {
+    return {
+      mode: 'fallback',
+      key: 'fallback\u0000' + fingerprintEntry(fallbackStat),
+    }
+  }
+  return null
+}
+
+/**
+ * Compute the SHA-256 fingerprint over all panel source files. The digest is stable across
+ * machines (content only, no paths/mtimes) and is shared by build-panel.mjs and this loader.
+ * Returns null when the modular panel sources are absent.
+ */
+export function computePanelFingerprint({ panelDir, baseDir } = {}) {
+  const { panelDir: dir } = resolveOptions({ panelDir, baseDir })
+  const shellPath = path.join(dir, SHELL_FILE)
+  const stylesPath = path.join(dir, STYLES_FILE)
+  if (!statSafe(shellPath) || !statSafe(stylesPath)) return null
+  const jsFiles = listJsFiles(dir)
+  if (!jsFiles.length) return null
+
+  const files = [SHELL_FILE, STYLES_FILE, ...jsFiles.map((name) => JS_DIR + '/' + name)]
+  const hash = crypto.createHash('sha256')
+  for (const rel of files) {
+    const abs = path.join(dir, rel)
+    const buf = fs.readFileSync(abs)
+    hash.update(rel + '\u0000' + buf.length + '\u0000')
+    hash.update(sha256(buf))
+    hash.update('\u0000')
+  }
+  return hash.digest('hex')
 }
 
 function resolveOptions({ baseDir, panelDir, fallbackHtmlPath } = {}) {
@@ -71,8 +180,9 @@ function listJsFiles(panelDir) {
   let entries
   try {
     entries = fs.readdirSync(jsDir, { withFileTypes: true })
-  } catch {
-    return []
+  } catch (err) {
+    if (isExpectedFsError(err)) return []
+    throw err
   }
   return entries
     .filter((e) => e.isFile() && e.name.endsWith('.js'))
@@ -91,16 +201,6 @@ function describeFile(dir, name) {
 
 /**
  * List the modules that take part in the assembly, with line/byte statistics.
- *
- * @param {{ panelDir?: string, baseDir?: string }} [options]
- * @returns {{
- *   panelDir: string,
- *   shell: { name: string, exists: boolean, lines: number, bytes: number },
- *   styles: { name: string, exists: boolean, lines: number, bytes: number },
- *   modules: Array<{ name: string, exists: boolean, lines: number, bytes: number }>,
- *   files: string[],
- *   totalLines: number
- * }}
  */
 export function listPanelModules({ panelDir, baseDir } = {}) {
   const { panelDir: dir } = resolveOptions({ panelDir, baseDir })
@@ -132,18 +232,7 @@ function stripLineComments(text) {
 
 /**
  * Statically inspect the `PanelModules.define(...)` calls across the panel JS modules.
- *
- * Reports the modules that actually define something, dependencies that point at names
- * which are never defined, and dependency cycles. Pure/static: no module code is
- * evaluated, no `new Function`, no side effects.
- *
- * @param {{ panelDir?: string, baseDir?: string }} [options]
- * @returns {{
- *   modules: Array<{ file: string, name: string, deps: string[], lines: number }>,
- *   missingDeps: string[],
- *   cycles: string[][],
- *   ok: boolean
- * }}
+ * Reports defined modules, missing dependency names and dependency cycles. Pure/static.
  */
 export function inspectPanelModules({ panelDir, baseDir } = {}) {
   const { panelDir: dir } = resolveOptions({ panelDir, baseDir })
@@ -177,8 +266,6 @@ export function inspectPanelModules({ panelDir, baseDir } = {}) {
     }
   }
 
-  // Cycle detection over the subgraph of defined names (missing deps are reported
-  // separately). Back-edges to a node currently on the DFS stack form a cycle.
   const graph = new Map(
     modules.map((m) => [m.name, m.deps.filter((dep) => defined.has(dep))])
   )
@@ -189,8 +276,6 @@ export function inspectPanelModules({ panelDir, baseDir } = {}) {
   const seenCycles = new Set()
 
   const normaliseCycle = (cycle) => {
-    // Drop the repeated closing node, then rotate so the lexicographically smallest
-    // name comes first. This makes rotations of the same cycle compare equal.
     const nodes = cycle.slice(0, -1)
     if (!nodes.length) return ''
     let min = 0
@@ -274,24 +359,78 @@ function assembleFromModules({ panelDir }) {
 }
 
 /**
+ * Try to load the prebuilt panel artifact. Returns { html, fingerprint, manifestPath } on
+ * a hit, or null when the artifact is missing, stale or malformed (callers then fall back).
+ */
+function tryLoadPrebuilt(opts, fingerprint) {
+  if (!fingerprint) return null
+  const distDir = path.join(opts.panelDir, DIST_DIR)
+  const builtPath = path.join(distDir, BUILT_HTML_FILE)
+  const manifestPath = path.join(distDir, MANIFEST_FILE)
+  const builtStat = statSafe(builtPath)
+  if (!builtStat) return null
+  const manifest = readJsonSafe(manifestPath)
+  if (!manifest || manifest.fingerprint !== fingerprint) return null
+  if (manifest.bytes !== undefined && manifest.bytes !== builtStat.size) return null
+  const html = readText(builtPath)
+  // Defensive: the artifact must still be a complete document with the app script.
+  if (!html.includes('<' + 'script id="' + SCRIPT_ID + '"')) return null
+  return { html, fingerprint, manifest }
+}
+
+/**
  * Load the panel HTML.
  *
- * Prefers the modular `resources/panel/` directory (shell.html + styles.css + js/*.js).
- * When `shell.html` does not exist, falls back to the monolithic `resources/panel.html`.
+ * Order of preference:
+ *   1. a matching prebuilt artifact in `dist/` (one read, no concatenation)
+ *  2. modular `resources/panel/` assembled on the fly (shell.html + styles.css + js/*.js)
+ *   3. the monolithic `resources/panel.html` fallback when `shell.html` does not exist
  *
- * @param {{ baseDir?: string, panelDir?: string, fallbackHtmlPath?: string }} [options]
+ * Results are memoized per resolved (panelDir, fallbackHtmlPath) until any source file's
+ * fingerprint changes. Pass `noCache: true` to bypass the cache for a single call.
+ *
+ * @param {{ baseDir?: string, panelDir?: string, fallbackHtmlPath?: string, noCache?: boolean }} [options]
  * @returns {string} fully self-contained HTML document
  */
-export function loadPanelHtml({ baseDir, panelDir, fallbackHtmlPath } = {}) {
+export function loadPanelHtml({ baseDir, panelDir, fallbackHtmlPath, noCache = false } = {}) {
   const opts = resolveOptions({ baseDir, panelDir, fallbackHtmlPath })
-  const shellPath = path.join(opts.panelDir, SHELL_FILE)
-  if (statSafe(shellPath)) return assembleFromModules(opts)
-  if (!statSafe(opts.fallbackHtmlPath)) {
+  const statFingerprint = buildStatFingerprint(opts)
+  if (!statFingerprint) {
+    const shellPath = path.join(opts.panelDir, SHELL_FILE)
     throw new Error(
       '[panel-loader] no panel source found: neither ' + shellPath + ' nor ' + opts.fallbackHtmlPath + ' exists'
     )
   }
-  return readText(opts.fallbackHtmlPath)
+
+  const cacheKey = opts.panelDir + '\u0000' + opts.fallbackHtmlPath
+  if (!noCache) {
+    // Cheap stat-only check first: a warm cache never hashes or reads any source file.
+    const cached = panelCache.get(cacheKey)
+    if (cached && cached.statFingerprint === statFingerprint.key) return cached.html
+  }
+
+  let html
+  let contentDigest = null
+  if (statFingerprint.mode === 'modules') {
+    // Only hash sources when the cache is cold, to check the prebuilt artifact.
+    contentDigest = computePanelFingerprint(opts)
+    const prebuilt = contentDigest ? tryLoadPrebuilt(opts, contentDigest) : null
+    if (prebuilt) {
+      html = prebuilt.html
+    } else {
+      html = assembleFromModules(opts)
+    }
+  } else {
+    html = readText(opts.fallbackHtmlPath)
+  }
+  if (!noCache) {
+    panelCache.set(cacheKey, {
+      statFingerprint: statFingerprint.key,
+      fingerprint: contentDigest || statFingerprint.key,
+      html,
+    })
+  }
+  return html
 }
 
 export default loadPanelHtml

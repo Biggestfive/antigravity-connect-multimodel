@@ -8,14 +8,19 @@
 //
 //   const { callTool } = createToolRouter({ ...serverScope, ...dispatcherSurface })
 //
-// Three tools are NOT routed here - they are reached through `deps.callHostTool(name, args)`, which
-// answers only for them and returns null for every other tool:
+// Every tool - including the four that used to bypass this router through a `callHostTool`
+// backdoor - is now answered here. The host injects the concrete dependencies rather than a
+// catch-all dispatcher:
 //   multimodel_pipeline     registers a `kind: 'pipeline'` live job and drives
-//                           src/jobs/pipeline-runner.mjs; scripts/test-v19.mjs §1 pins that block in
-//                           server.mjs (it delimits it with the `deepseek_manage_models` branch).
-//   deepseek_manage_models  sits next to it because of that same delimiter.
-//   deepseek_accounts       scripts/test-accounts-auth.mjs §4 counts BOTH `accountsOpenBrowser(...)`
-//                           forwarders (this one and `neon_dsh_state`) in server.mjs.
+//                           src/jobs/pipeline-runner.mjs through `normalizePipelineSpec` / `runPipeline`
+//                           plus the three stage executors and `persistJob`, all from `deps`.
+//   deepseek_manage_models  delegates to `getRouteCatalog` / `setRouteEnabledModels`.
+//   deepseek_accounts       delegates to the account-manager surface in `deps`, including
+//                           `accountsOpenBrowser` for its `open_browser` action.
+//   neon_dsh_state          `accountsOpenBrowser` app-only fallback lives in the same tree below.
+//
+// scripts/test-v19.mjs §1 and scripts/test-accounts-auth.mjs §4 pin these branches by scanning
+// server.mjs TOGETHER with this file, so no tool's ownership is locked to a single file.
 
 // The live check-in probe is imported directly (not only through `deps`): `probe: true` on
 // `checkinStatus` must work on a host that has not yet wired `getCheckinStatusReport` through
@@ -24,7 +29,6 @@ import { probeCheckinStatus } from '../accounts/connector-auth.mjs'
 
 export function createToolRouter(deps = {}) {
   const {
-    callHostTool,
     newJobId,
     registerJob,
     finishJob,
@@ -37,6 +41,15 @@ export function createToolRouter(deps = {}) {
     waitForJob,
     ACTIVE_JOBS,
     JOB_RESULTS,
+    // Pipeline engine + stage executors + job persistence (previously reached through the
+    // `callHostTool` backdoor). Every one is injected by server.mjs.
+    normalizePipelineSpec,
+    runPipeline,
+    persistJob,
+    runPipelineSingleStage,
+    runPipelineParallelStage,
+    runPipelineVerifyStage,
+    warnPath,
     ROUTE_HEALTH,
     listRoutes,
     readPanelState,
@@ -69,6 +82,7 @@ export function createToolRouter(deps = {}) {
     accountsOAuthStart,
     accountsOAuthPoll,
     accountsSyncDesktop,
+    accountsOpenBrowser,
     checkinHome,
     getCheckinStatus,
     // Injected by server.mjs (the account-manager surface). Optional on purpose: an older host
@@ -85,14 +99,19 @@ export function createToolRouter(deps = {}) {
   } = deps
 
   /**
-   * True when a verify command was actually supplied (string, non-empty array, or `{ cmd }` group).
-   * Mirrors the dispatcher helper so the race gate judges exactly what the worker layer would run.
+   * True when a verify command was actually supplied (string, non-empty array, or a
+   * `{ argv: [...] }` / `{ cmd: [...] }` parameterized command). Mirrors the dispatcher helper so
+   * the race gate judges exactly what the worker layer would run.
    */
   function hasVerifyCommand(verifyCmd) {
     if (verifyCmd === undefined || verifyCmd === null) return false
     if (Array.isArray(verifyCmd)) return verifyCmd.length > 0
     if (typeof verifyCmd === 'string') return verifyCmd.trim() !== ''
-    if (typeof verifyCmd === 'object') return typeof verifyCmd.cmd === 'string' && verifyCmd.cmd.trim() !== ''
+    if (typeof verifyCmd === 'object') {
+      if (Array.isArray(verifyCmd.argv)) return verifyCmd.argv.length > 0
+      if (Array.isArray(verifyCmd.cmd)) return verifyCmd.cmd.length > 0
+      return typeof verifyCmd.cmd === 'string' && verifyCmd.cmd.trim() !== ''
+    }
     return false
   }
 
@@ -171,9 +190,199 @@ export function createToolRouter(deps = {}) {
    * @returns {Promise<{content: Array<object>, structuredContent?: object, isError: boolean}>}
    */
   async function callTool(name, args = {}) {
-    // Pipeline job lifecycle + route-model manager: owned by server.mjs (see the module header).
-    const hosted = await callHostTool(name, args)
-    if (hosted) return hosted
+    if (name === 'multimodel_pipeline') {
+      let spec = null
+      try {
+        spec = normalizePipelineSpec(args)
+      } catch (err) {
+        return { content: [{ type: 'text', text: String(err && err.message || err) }], isError: true }
+      }
+      const jobId = newJobId()
+      // A pipeline is a live job of its own kind: it has no child process (its stages spawn worker
+      // sub-jobs, tracked in `subJobIds`), and its progress is reported through `lastEvent` /
+      // `stageIndex` / `stageResults` so multimodel_jobs can follow it like any other job.
+      const job = registerJob({
+        jobId,
+        kind: 'pipeline',
+        role: null,
+        route: 'pipeline',
+        model: null,
+        workDir: spec.defaultWorkDir || null,
+        taskSummary: `流水线「${spec.name}」 (${spec.stages.length} 个阶段)`,
+        startedAtMs: Date.now(),
+        startedAt: new Date().toISOString(),
+        status: 'running',
+        toolCalls: 0,
+        lastEvent: '流水线已提交',
+        sessionId: null,
+        child: null,
+        statusFile: null,
+        pipelineName: spec.name,
+        stageIndex: 0,
+        stageTotal: spec.stages.length,
+        stageResults: [],
+        subJobIds: [],
+      })
+      const reportWarn = (context, err) => {
+        if (typeof warnPath === 'function') warnPath(context, err)
+      }
+      const runPipelineJob = async () => {
+        try {
+          const summary = await runPipeline({
+            spec,
+            job,
+            isCancelled: () => {
+              const live = ACTIVE_JOBS.get(jobId)
+              return !!(live && (live.cancelled || live.status === 'cancelled'))
+            },
+            runSingle: (stageArgs) => runPipelineSingleStage({ ...stageArgs, job }),
+            runParallel: (stageArgs) => runPipelineParallelStage({ ...stageArgs, job }),
+            runVerify: (stageArgs) => runPipelineVerifyStage(stageArgs),
+          })
+          const report = { ...summary, jobId, kind: 'pipeline', route: 'pipeline' }
+          // Surface WHICH stage failed at the top level: the caller should not have to walk the stage
+          // graph to find out why the whole pipeline came back ok:false.
+          if (summary.ok !== true && !report.error) {
+            const failedStage = (Array.isArray(summary.stages) ? summary.stages : [])
+              .find((stage) => stage && stage.ok === false)
+            if (failedStage) {
+              report.error = `流水线阶段「${failedStage.name || failedStage.id}」失败：${failedStage.error || 'unknown error'}`
+            } else {
+              report.error = summary.cancelled ? 'pipeline cancelled' : 'pipeline failed'
+            }
+          }
+          storeJobResult(jobId, report)
+          finishJob(jobId, summary.cancelled ? 'cancelled' : (summary.ok ? 'done' : 'failed'), report)
+          // finishJob() persists the finished snapshot already; persist again so the report carries
+          // the completed stage graph even when the job had been closed by an earlier attempt.
+          try { persistJob(job, report) } catch (e) { reportWarn('pipeline.persistJob', e) }
+          return report
+        } catch (err) {
+          const errorReport = {
+            ok: false,
+            cancelled: false,
+            jobId,
+            kind: 'pipeline',
+            route: 'pipeline',
+            pipelineName: spec.name,
+            stagesTotal: spec.stages.length,
+            stagesCompleted: 0,
+            failedStageId: null,
+            durationMs: 0,
+            toolCalls: 0,
+            changed: [],
+            stages: [],
+            error: String(err && err.message || err),
+          }
+          try { storeJobResult(jobId, errorReport) } catch (e) { reportWarn('pipeline.storeErrorResult', e) }
+          try { finishJob(jobId, 'failed', errorReport) } catch (e) { reportWarn('pipeline.finishFailed', e) }
+          try { persistJob(job, errorReport) } catch (e) { reportWarn('pipeline.persistErrorReport', e) }
+          return errorReport
+        }
+      }
+      if (args.async === true) {
+        runPipelineJob().catch(() => {})
+        const res = {
+          ok: true,
+          async: true,
+          jobId,
+          kind: 'pipeline',
+          name: spec.name,
+          stagesTotal: spec.stages.length,
+          status: 'running',
+          hint: `流水线已在后台异步启动（jobId=${jobId}，共 ${spec.stages.length} 个阶段）。请使用 multimodel_jobs action=wait（分段等待，默认 120s，最大 150s）或 action=status/result 获取阶段进度与最终汇总。`,
+        }
+        return {
+          content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
+          structuredContent: res,
+          isError: false,
+        }
+      }
+      const report = await runPipelineJob()
+      return {
+        content: [{ type: 'text', text: JSON.stringify(report, null, 2) }],
+        structuredContent: report,
+        isError: report.ok === false,
+      }
+    }
+    if (name === 'deepseek_manage_models') {
+      try {
+        const res = args.action === 'set'
+          ? setRouteEnabledModels(args.route, args.enabledModelIds, args.modelSettings)
+          : getRouteCatalog(args.route)
+        return {
+          content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
+          structuredContent: res,
+          isError: false,
+        }
+      } catch (err) {
+        return { content: [{ type: 'text', text: String(err && err.message || err) }], isError: true }
+      }
+    }
+    if (name === 'deepseek_accounts') {
+      const action = String(args.action || 'list')
+      try {
+        if (action === 'add_apikey') {
+          const res = { action, ...saveApiKey(args.apiKey) }
+          return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }], structuredContent: res, isError: false }
+        }
+        if (action === 'qwenwork_pat') {
+          const res = { action, ...(await qwenworkLogin({ siteId: args.siteId, pat: args.pat })) }
+          return {
+            content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
+            structuredContent: res,
+            isError: !res.ok,
+          }
+        }
+        // Manual QwenWork account switch (same helper the app-only action uses).
+        if (action === 'qwenwork_switch') {
+          const res = await switchQwenworkAccount({ siteId: args.siteId, accountId: args.accountId })
+          return {
+            content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
+            structuredContent: res,
+            isError: !res.ok,
+          }
+        }
+        if (action === 'launch_login') {
+          const res = { action, ...(await launchLogin({ route: args.route })) }
+          return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }], structuredContent: res, isError: false }
+        }
+        // Native sign-in (no DSH desktop), mirroring the neon_dsh_state app-only actions.
+        if (action === 'oauth_start') {
+          const res = await accountsOAuthStart({ route: args.route, region: args.region, siteId: args.siteId, openBrowser: args.openBrowser })
+          return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }], structuredContent: res, isError: !res.ok }
+        }
+        if (action === 'oauth_poll') {
+          const res = await accountsOAuthPoll({ route: args.route, loginId: args.loginId, region: args.region })
+          return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }], structuredContent: res, isError: !res.ok }
+        }
+        if (action === 'sync_desktop') {
+          const res = await accountsSyncDesktop({ route: args.route })
+          return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }], structuredContent: res, isError: !res.ok }
+        }
+        if (action === 'open_browser') {
+          const res = accountsOpenBrowser({ route: args.route, url: args.url, siteId: args.siteId })
+          return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }], structuredContent: res, isError: !res.ok }
+        }
+        if (action === 'checkin_status') {
+          const probe = !!args.probe
+          const report = await getCheckinStatusReport({ routes: args.routes, probe })
+          const res = { ok: true, action: 'checkinStatus', dshHome: checkinHome(), ...report }
+          return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }], structuredContent: res, isError: probe ? res.ok === false : false }
+        }
+        if (action === 'checkin_run') {
+          const res = { action: 'checkinRun', ...(await runAllCheckins({ routes: args.routes, force: !!args.force, probe: !!args.probe })) }
+          return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }], structuredContent: res, isError: !res.ok }
+        }
+        if (action === 'list') {
+          const res = await collectAccounts()
+          return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }], structuredContent: res, isError: false }
+        }
+        return { content: [{ type: 'text', text: `unknown action: ${action}` }], isError: true }
+      } catch (err) {
+        return { content: [{ type: 'text', text: String(err && err.message || err) }], isError: true }
+      }
+    }
     if (name === 'multimodel_panel' || name === 'neon_dsh_panel') {
       const prefills = {}
       for (const k of ['workDir', 'task', 'route', 'model', 'thinkingEffort', 'contextWindow']) {
@@ -556,8 +765,17 @@ export function createToolRouter(deps = {}) {
           return { content: [{ type: 'text', text: String(err && err.message || err) }], isError: true }
         }
       }
-      // `accountsOpenBrowser` is answered by callHostTool() above: both MCP surfaces must expose the
-      // same launch, and scripts/test-accounts-auth.mjs §4 asserts both forwarders live in server.mjs.
+      // App-only fallback for the same browser launch the `deepseek_accounts` tool performs with
+      // `open_browser`. scripts/test-accounts-auth.mjs §4 asserts both forwarders (this one and the
+      // deepseek_accounts branch above) forward `siteId` into `accountsOpenBrowser(...)`.
+      if (action === 'accountsOpenBrowser') {
+        try {
+          const res = accountsOpenBrowser({ route: args.route, url: args.url, siteId: args.siteId })
+          return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }], structuredContent: res, isError: !res.ok }
+        } catch (err) {
+          return { content: [{ type: 'text', text: String(err && err.message || err) }], isError: true }
+        }
+      }
       // Daily check-in: read today's progress (disk only) or claim it now.
       if (action === 'checkinStatus') {
         try {

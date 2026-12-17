@@ -66,6 +66,7 @@ import {
   workbuddyOAuthStart,
   writeWorkbuddyVaultEntry,
 } from './connector-auth.mjs'
+import { hardenFilePermissions } from './secret-store.mjs'
 import { clearRouteCooldown } from '../routes/health-cooldown.mjs'
 import { firstNumber } from '../quota/quota-service.mjs'
 
@@ -161,7 +162,11 @@ export function createAccountManager(deps = {}) {
         if (v.length >= 2 && ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'")))) v = v.slice(1, -1)
         if (v.trim()) return v.trim()
       }
-    } catch {}
+    } catch (error) {
+      // A missing file is expected (first run); any other read failure must be visible.
+      if (error && (error.code === 'ENOENT' || error.code === 'ENOTDIR')) return null
+      console.warn(`[account-manager] 读取 ${file} 失败: ${String(error && error.message || error)}`)
+    }
     return null
   }
 
@@ -183,6 +188,7 @@ export function createAccountManager(deps = {}) {
     const content = out.join('\n') + '\n'
     const tmp = `${file}.tmp-${process.pid}-${Date.now()}`
     fs.writeFileSync(tmp, content, { encoding: 'utf8', mode: 0o600 })
+    hardenFilePermissions(tmp)
     fs.renameSync(tmp, file)
     return { file, replaced, created: !existed }
   }
@@ -398,7 +404,12 @@ export function createAccountManager(deps = {}) {
             hasToken: !!c.accessToken,
           }))
         }
-      } catch {}
+      } catch (error) {
+        // A missing credential file means "not signed in"; a corrupt one is warned about.
+        if (!(error && (error.code === 'ENOENT' || error.code === 'ENOTDIR'))) {
+          console.warn(`[account-manager] 解析 ${file} 失败: ${String(error && error.message || error)}`)
+        }
+      }
       const steps = [
         '在 DSH 桌面端打开插件 dsh-connect-trae 的登录入口，用浏览器完成 trae.cn 账号授权。',
         `授权结果写入 ${file} 的 credentials 数组，可追加多个账号令牌。`,
@@ -469,7 +480,13 @@ export function createAccountManager(deps = {}) {
     if (!name) return null
     for (const home of [DESKTOP_HOME, STANDALONE_DSH_HOME]) {
       const candidate = path.join(home, name)
-      try { if (fs.existsSync(candidate)) return candidate } catch {}
+      try {
+        if (fs.existsSync(candidate)) return candidate
+      } catch (error) {
+        if (!(error && (error.code === 'ENOENT' || error.code === 'ENOTDIR'))) {
+          console.warn(`[account-manager] 检查 ${candidate} 失败: ${String(error && error.message || error)}`)
+        }
+      }
     }
     return path.join(effectiveDshHome(), name)
   }
@@ -479,7 +496,12 @@ export function createAccountManager(deps = {}) {
       if (!fs.existsSync(file)) return null
       const parsed = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''))
       return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null
-    } catch { return null }
+    } catch (error) {
+      if (!(error && (error.code === 'ENOENT' || error.code === 'ENOTDIR'))) {
+        console.warn(`[account-manager] 读取凭据文件 ${file} 失败: ${String(error && error.message || error)}`)
+      }
+      return null
+    }
   }
 
   // Atomic write (tmp + rename) with a timestamped backup of the previous file.
@@ -489,11 +511,16 @@ export function createAccountManager(deps = {}) {
     if (fs.existsSync(file)) {
       const stamp = new Date().toISOString().replace(/[:.]/g, '-')
       backupFile = `${file}.bak-${stamp}`
-      try { fs.copyFileSync(file, backupFile) } catch { backupFile = null }
+      try {
+        fs.copyFileSync(file, backupFile)
+      } catch (error) {
+        console.warn(`[account-manager] 备份 ${file} 失败: ${String(error && error.message || error)}`)
+        backupFile = null
+      }
     }
     const tmp = `${file}.tmp-${process.pid}-${Date.now()}`
     fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 })
-    try { fs.chmodSync(tmp, 0o600) } catch {}
+    hardenFilePermissions(tmp)
     fs.renameSync(tmp, file)
     return backupFile
   }
@@ -545,7 +572,13 @@ export function createAccountManager(deps = {}) {
   function workbuddyAccountsFile() {
     for (const home of [DESKTOP_HOME, STANDALONE_DSH_HOME]) {
       const candidate = path.join(home, WORKBUDDY_ACCOUNTS_FILE)
-      try { if (fs.existsSync(candidate)) return candidate } catch {}
+      try {
+        if (fs.existsSync(candidate)) return candidate
+      } catch (error) {
+        if (!(error && (error.code === 'ENOENT' || error.code === 'ENOTDIR'))) {
+          console.warn(`[account-manager] 检查 ${candidate} 失败: ${String(error && error.message || error)}`)
+        }
+      }
     }
     return path.join(effectiveDshHome(), WORKBUDDY_ACCOUNTS_FILE)
   }
@@ -1006,7 +1039,12 @@ export function createAccountManager(deps = {}) {
       try {
         count = fs.readdirSync(path.join(home, 'workbuddy-vault', 'cn'))
           .filter((name) => /^[0-9a-f]{24}\.json$/.test(name)).length
-      } catch {}
+      } catch (error) {
+        // A missing vault directory simply means this home has no WorkBuddy accounts.
+        if (!(error && (error.code === 'ENOENT' || error.code === 'ENOTDIR'))) {
+          console.warn(`[account-manager] 读取 ${home} 的 vault 失败: ${String(error && error.message || error)}`)
+        }
+      }
       if (count > bestCount) {
         bestCount = count
         best = home

@@ -38,6 +38,7 @@ import {
   extractRouteQuotaNumber,
   buildUsageStats,
   createQuotaSampler,
+  createQuotaSnapshotService,
 } from './src/quota/quota-service.mjs'
 import {
   attributeParallelChanges,
@@ -108,6 +109,8 @@ import { normalizePipelineSpec, runPipeline } from './src/jobs/pipeline-runner.m
 import { loadPanelHtml } from './src/ui/panel-loader.mjs'
 import { createWorkerDispatcher } from './src/worker/dispatcher.mjs'
 import { createToolRouter } from './src/mcp/tool-router.mjs'
+import { getGlobalConcurrencyGate, createAttemptBudget } from './src/worker/concurrency-gate.mjs'
+import { runWorkerInProcess, shouldUseInProcessWorker } from './src/worker/inprocess-runner.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 function resolveEnvPath(val, fallback) {
@@ -211,7 +214,7 @@ function effectiveDshHome({ create = false } = {}) {
     try {
       fs.mkdirSync(home, { recursive: true })
       EFFECTIVE_DSH_HOME_READY = true
-    } catch {}
+    } catch (err) { warnPath('effectiveDshHome.mkdir', err) }
   }
   return home
 }
@@ -231,7 +234,7 @@ function resolveDshBin() {
     if (!binPath) continue
     try {
       if (fs.existsSync(binPath)) return { found: true, binPath, source }
-    } catch {}
+    } catch (err) { warnPath('resolveDshBin.exists', err) }
   }
   return { found: false, binPath: null, source: null }
 }
@@ -276,7 +279,7 @@ function loadChannelRegistry() {
       const doc = JSON.parse(fs.readFileSync(CHANNELS_FILE, 'utf8'))
       if (Array.isArray(doc && doc.channels)) list = doc.channels
     }
-  } catch {}
+  } catch (err) { warnPath('loadChannelRegistry', err) }
   for (const ch of list) {
     if (ch && typeof ch.route === 'string' && ch.route.trim()) {
       const key = ch.route.trim().toLowerCase()
@@ -298,6 +301,21 @@ function ok(id, result) {
 
 function fail(id, code, message, data) {
   send({ jsonrpc: '2.0', id, error: { code, message, data } })
+}
+
+// Structured, non-fatal warning sink for degraded config / route / quota / credential paths.
+// Writes to stderr ONLY — stdout is the MCP JSON-RPC channel, so it must never carry log noise.
+// Persistence / credential failures used to vanish behind a bare `catch {}`; they are now visible.
+function warnPath(context, err) {
+  try {
+    const info = {
+      event: 'path-warning',
+      context,
+      message: String((err && err.message) || err || ''),
+      at: new Date().toISOString(),
+    }
+    console.error('[server] ' + JSON.stringify(info))
+  } catch { /* stderr unavailable during shutdown */ }
 }
 
 function killProcessTree(child) {
@@ -348,7 +366,7 @@ const {
 function registerJob(job) {
   const registered = JOB_STORE.registerJob(job)
   if (registered && registered.jobId) {
-    try { JOB_STORE.persistJob(registered) } catch {}
+    try { JOB_STORE.persistJob(registered) } catch (err) { warnPath('registerJob.persist', err) }
   }
   return registered
 }
@@ -368,7 +386,7 @@ function cancelJobDeep(jobId) {
     for (const subId of job.subJobIds) {
       const sub = ACTIVE_JOBS.get(subId)
       if (sub && sub.status === 'running') {
-        try { cancelJob(subId) } catch {}
+        try { cancelJob(subId) } catch (err) { warnPath('cancelJobDeep.subJob', err) }
       }
     }
   }
@@ -378,10 +396,13 @@ function cancelJobDeep(jobId) {
 // ---------- per-route health / cooldown breaker (src/routes/health-cooldown.mjs) ----------
 // A channel that failed with a retryable upstream error (402 / 429 / 503) is parked for a short
 // cooldown and skipped by automatic failover until it expires; a success clears it again.
-const ROUTE_HEALTH = createRouteHealthTracker({ trackerId: SHARED_TRACKER_ID })
+const ROUTE_HEALTH = createRouteHealthTracker({
+  trackerId: SHARED_TRACKER_ID,
+  persistPath: path.join(DATA_DIR, 'route-health.json'),
+})
 
 function ensureDataDir() {
-  try { fs.mkdirSync(DATA_DIR, { recursive: true }) } catch {}
+  try { fs.mkdirSync(DATA_DIR, { recursive: true }) } catch (err) { warnPath('ensureDataDir', err) }
 }
 
 // ---------- orchestration (planner / executor / reviewer) ----------
@@ -576,7 +597,7 @@ function readStoredCustomPresets() {
       const parsed = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'))
       return normalizeStoredCustomPresets(parsed && parsed.customOrchestrationPresets)
     }
-  } catch {}
+  } catch (err) { warnPath('readStoredCustomPresets', err) }
   return []
 }
 
@@ -671,7 +692,7 @@ function validateRoleSpec(roleName, spec) {
 // Public read model for tools/panel: adds preset name & binding count on top of the stored record.
 function getOrchestrationState() {
   let stored = null
-  try { stored = readPanelState().orchestration } catch {}
+  try { stored = readPanelState().orchestration } catch (err) { warnPath('getOrchestrationState', err) }
   const orchestration = normalizeStoredOrchestration(stored)
   const preset = findOrchestrationPreset(orchestration.presetId)
   const boundRoleCount = ORCHESTRATION_ROLE_NAMES.filter((r) => !!orchestration.roles[r]).length
@@ -1042,7 +1063,7 @@ function recordDispatchHistory(input, report) {
     }
     state.history = [entry, ...state.history].slice(0, MAX_HISTORY)
     writePanelState(state)
-  } catch {}
+  } catch (err) { warnPath('recordDispatchHistory', err) }
 }
 
 // Prefer the plugin's own node_modules/yaml (standalone), falling back to DSH repo if absent.
@@ -1061,7 +1082,7 @@ function loadYaml() {
       const req = createRequire(c)
       YAML_CACHE = req('yaml')
       return YAML_CACHE
-    } catch {}
+    } catch (err) { warnPath('loadYaml', err) }
   }
   YAML_CACHE = false
   return null
@@ -1137,7 +1158,7 @@ function parseRoute(file, route) {
     try {
       const doc = yaml.parse(text)
       let pluginId = `dsh-connect-${route}`
-      try { pluginId = resolveConnectorMeta(route).pluginId || pluginId } catch {}
+      try { pluginId = resolveConnectorMeta(route).pluginId || pluginId } catch (err) { warnPath('parseRoute.connectorMeta', err) }
       const entry = findRouteEntryPlain(doc, pluginId)
       const regions = (entry && entry.config && entry.config.regions) || {}
       let regionName = null
@@ -1184,7 +1205,7 @@ function parseRoute(file, route) {
         })
         return { regionName, models, metadataDegraded: false }
       }
-    } catch {}
+    } catch (err) { warnPath('parseRoute.yaml', err) }
   }
   // fallback: line scan for enabledModelIds only
   const lines = text.split(/\r?\n/)
@@ -1414,6 +1435,27 @@ const sampleRouteQuotaNumber = createQuotaSampler({
   },
 })
 
+// Disk-backed + single-flight quota snapshot. The in-memory memo inside providers.mjs dies with
+// the process, so every restart used to re-run the whole 5-6 endpoint sweep immediately. The
+// snapshot service persists a fresh snapshot under DATA_DIR, serves it straight from disk within
+// its TTL across restarts, and de-duplicates concurrent stale-cache callers with single-flight.
+// `force: true` (explicit panel refresh / post-login refresh) still starts a fresh sweep, and also
+// invalidates the provider's own memo so the sweep really hits upstream.
+const QUOTA_SNAPSHOT = createQuotaSnapshotService({
+  probe: async ({ force }) => getQuota(!!force),
+  cachePath: path.join(DATA_DIR, 'quota-cache.json'),
+  onError: (info) => {
+    try { console.error(`[quota-cache] ${JSON.stringify(info)}`) } catch { /* shutting down */ }
+  },
+})
+function getQuotaCached(force) {
+  return QUOTA_SNAPSHOT.get(!!force)
+}
+function invalidateQuotaSnapshot() {
+  invalidateQuotaCache()
+  QUOTA_SNAPSHOT.invalidate({ disk: true })
+}
+
 // ---------- channel accounts (src/accounts/account-manager.mjs) ----------
 //
 // Credential import, native OAuth / PAT sign-in, same-channel rotation, the QwenWork multi
@@ -1560,11 +1602,11 @@ function saveQwenworkCredentialPayload(siteId, payload) {
   if (fs.existsSync(file)) {
     const stamp = updatedAt.replace(/[:.]/g, '-')
     backupFile = `${file}.bak-${stamp}`
-    try { fs.copyFileSync(file, backupFile) } catch { backupFile = null }
+    try { fs.copyFileSync(file, backupFile) } catch (err) { warnPath('qwenworkCredential.backup', err); backupFile = null }
   }
   const tmp = `${file}.tmp-${process.pid}-${Date.now()}`
   fs.writeFileSync(tmp, yaml.stringify(document), { encoding: 'utf8', mode: 0o600 })
-  try { fs.chmodSync(tmp, 0o600) } catch {}
+  try { fs.chmodSync(tmp, 0o600) } catch (err) { warnPath('qwenworkCredential.chmod', err) }
   fs.renameSync(tmp, file)
 
   // Pool step 2: the account that just signed in becomes the active pool member of its site.
@@ -1825,6 +1867,11 @@ async function runWorkerWithFallback(input, opts = {}) {
   const options = (opts && typeof opts === 'object') ? opts : {}
   const jobId = options.jobId || newJobId()
   const baseInput = { ...(input || {}) }
+  // One total attempt budget per dispatch: timeout-resume (up to 2) and verify auto-fix
+  // (up to 3) used to be independent caps, so a single job could burn 2 + 3 = 5 extra
+  // worker runs. Both loops now draw from this shared budget (default 4). A caller may
+  // inject its own budget (e.g. a pipeline stage sharing one budget across stages).
+  const attemptBudget = options.attemptBudget || createAttemptBudget({ maxTotalAttempts: 4 })
   const preJob = ACTIVE_JOBS.get(jobId)
   if (preJob && (preJob.cancelled || preJob.status === 'cancelled')) {
     const cancelledReport = {
@@ -1913,7 +1960,7 @@ async function runWorkerWithFallback(input, opts = {}) {
           rotated = routeKey === 'qwenwork'
             ? await rotateSameRouteQwenworkAccount(tried)
             : rotateSameRouteAccount(routeKey, tried)
-        } catch {}
+        } catch (err) { warnPath('rotateSameRouteAccount', err) }
         if (!rotated) {
           // Nothing else to rotate to on this channel: let the cross-channel path handle it.
           failReason = classifyAccountExhaustion(report) || accountReason || failReason
@@ -1999,6 +2046,7 @@ async function runWorkerWithFallback(input, opts = {}) {
     jobId,
     kind: options.kind || 'single',
     getLiveJob: () => ACTIVE_JOBS.get(jobId),
+    attemptBudget,
   })
   const resumeRounds = resumed.resumeRounds
   const resumeHistory = resumed.resumeHistory
@@ -2048,6 +2096,7 @@ async function runWorkerWithFallback(input, opts = {}) {
         verifyTimeoutMs,
         autoFixRounds,
         initialReport: finalReport,
+        attemptBudget,
         // Auto-repair resumes the SAME worker session, so the fix prompt only has to describe what
         // broke — the agent already holds the context of what it just wrote.
         resumeWorker: async ({ sessionId, task }) => {
@@ -2115,7 +2164,7 @@ async function runWorkerWithFallback(input, opts = {}) {
       lastEvent: '',
       sessionId: finalReport.sessionId || null,
     }, finalReport)
-  } catch {}
+  } catch (err) { warnPath('runWorkerWithFallback.persistJob', err) }
   return finalReport
 }
 
@@ -2143,8 +2192,8 @@ async function runWorker(input, opts = {}) {
   if (!dryRun && (route === 'workbuddy' || route === 'trae')) {
     try {
       const rotation = ensureHealthyPoolRotation(route)
-      if (rotation && rotation.rotated) invalidateQuotaCache()
-    } catch {}
+      if (rotation && rotation.rotated) invalidateQuotaSnapshot()
+    } catch (err) { warnPath('ensureHealthyPoolRotation', err) }
   }
   // QwenWork keeps its active account in `.credentials.yaml` and its rotation in the pool file, so
   // the same "never dispatch on a spent / expired account" check has to go through the async pool
@@ -2152,8 +2201,8 @@ async function runWorker(input, opts = {}) {
   if (!dryRun && route === 'qwenwork') {
     try {
       const rotation = await ensureHealthyQwenworkRotation()
-      if (rotation && rotation.switched) invalidateQuotaCache()
-    } catch {}
+      if (rotation && rotation.switched) invalidateQuotaSnapshot()
+    } catch (err) { warnPath('ensureHealthyQwenworkRotation', err) }
   }
   const clampedTimeout = Math.min(7200000, Math.max(10000, Number(timeoutMs) || 600000))
   const wd = watchdogOptionsOf(input)
@@ -2304,7 +2353,8 @@ async function runWorker(input, opts = {}) {
       tmpStatusFile = path.join(os.tmpdir(), `neon-dsh-status-${jobId}.json`)
       job.statusFile = tmpStatusFile
       pushValueArg('StatusFile', tmpStatusFile)
-    } catch {
+    } catch (err) {
+      warnPath('runWorker.statusFile', err)
       tmpStatusFile = null
       job.statusFile = null
     }
@@ -2333,7 +2383,67 @@ async function runWorker(input, opts = {}) {
     return cancelledReport
   }
 
+  let pollTimer = null
+  // The real child-process execution lives in this inner function so it can be run under the
+  // process-wide concurrency gate. Non-dryRun dispatches are gated, so a burst of parallel
+  // tools/call dispatches cannot fork more than `NEON_DSH_MAX_CONCURRENCY` workers at once.
+  async function spawnAndWait() {
   const dshBin = resolveDshBin()
+  // Fast two-hop path (MCP server -> dsh CLI): run dsh-worker in-process instead of spawning a
+  // middle `node scripts/dsh-worker.mjs` process. Set NEON_DSH_SPAWN_WORKER=1 to force legacy mode.
+  if (nodeWorker && !process.env.NEON_DSH_WORKER && shouldUseInProcessWorker()) {
+    const abortCtrl = new AbortController()
+    job.child = { kill: () => abortCtrl.abort('cancelled') }
+    job.lastEvent = 'worker 已启动 (in-process)'
+    try {
+      return await runWorkerInProcess(
+        {
+          workDir,
+          task: tmpTaskFile ? undefined : task,
+          taskFile: tmpTaskFile || taskFile,
+          sessionId,
+          route,
+          model,
+          thinkingEffort: effectiveEffort,
+          contextWindow,
+          overlayFile: tmpOverlayFile,
+          noContract,
+          dryRun,
+          timeoutMs: clampedTimeout,
+          softDeadlineMs: wd.softDeadlineMs,
+          graceExtensionMs: wd.graceExtensionMs,
+          stallTimeoutMs: wd.stallTimeoutMs,
+          maxToolCalls: wd.maxToolCalls,
+        },
+        {
+          routesDir: ROUTES_DIR,
+          dataDir: DATA_DIR,
+          desktopHome: DESKTOP_HOME,
+          dshHome: EFFECTIVE_DSH_HOME,
+          dshRoot: DSH_ROOT,
+          dshBin: dshBin.found ? dshBin.binPath : undefined,
+          statusFile: tmpStatusFile,
+          signal: abortCtrl.signal,
+          onProgress: (p) => {
+            if (!p || typeof p !== 'object') return
+            if (typeof p.toolCalls === 'number') job.toolCalls = p.toolCalls
+            if (typeof p.lastEvent === 'string' && p.lastEvent) job.lastEvent = p.lastEvent
+            if (typeof p.sessionId === 'string' && p.sessionId) job.sessionId = p.sessionId
+          },
+        },
+      )
+    } catch (err) {
+      return {
+        ok: false,
+        error: String(err && err.message || err),
+        cancelled: abortCtrl.signal.aborted,
+        toolCalls: job.toolCalls || 0,
+      }
+    } finally {
+      job.child = null
+      cleanup()
+    }
+  }
   let child = null
   try {
     child = spawn(nodeWorker ? process.execPath : POWER_SHELL, args, {
@@ -2395,7 +2505,7 @@ async function runWorker(input, opts = {}) {
       })
     : null
 
-  let pollTimer = null
+  pollTimer = null
   if (job.statusFile) {
     pollTimer = setInterval(() => {
       readJobStatusFile(job)
@@ -2409,7 +2519,7 @@ async function runWorker(input, opts = {}) {
     if (pollTimer && typeof pollTimer.unref === 'function') pollTimer.unref()
   }
 
-  const outcome = await new Promise((resolve) => {
+  const childOutcome = await new Promise((resolve) => {
     let stdout = ''
     let stderr = ''
     let killed = false
@@ -2510,6 +2620,12 @@ async function runWorker(input, opts = {}) {
       }
     })
   })
+    return childOutcome
+  } // end spawnAndWait
+
+  const outcome = !dryRun
+    ? await getGlobalConcurrencyGate().run(() => spawnAndWait())
+    : await spawnAndWait()
 
   if (pollTimer) clearInterval(pollTimer)
   if (job.statusFile) readJobStatusFile(job)
@@ -2596,231 +2712,13 @@ const TOOLS = createTools({
   APP_ONLY_META,
 })
 
-// ---------- pipeline tool handler ----------
-//
-// multimodel_pipeline is the one tool whose handler stays next to the live job store: it registers a
-// `kind: 'pipeline'` job, drives src/jobs/pipeline-runner.mjs with the three stage executors and
-// persists the final report. scripts/test-v19.mjs §1 asserts this block in server.mjs, so it lives
-// here and src/mcp/tool-router.mjs delegates to `callHostTool` (which returns null for any other
-// tool name).
-//
-// `deepseek_manage_models` is kept immediately after it because §1 delimits the pipeline block with
-// that branch's `if (name === ...)` line - moving it into tool-router.mjs would silently disable the
-// assertion that the pipeline wiring is still present.
-//
-// `deepseek_accounts` is the third host-owned tool: scripts/test-accounts-auth.mjs §4 asserts that
-// BOTH action dispatchers (this one and the app-only `neon_dsh_state`) forward `siteId` into
-// `accountsOpenBrowser(...)`, and it counts those two call sites in this file. Routing it from
-// tool-router.mjs would leave only one, so it stays here and tool-router delegates to it too.
-async function callHostTool(name, args) {
-  if (name === 'multimodel_pipeline') {
-    let spec = null
-    try {
-      spec = normalizePipelineSpec(args)
-    } catch (err) {
-      return { content: [{ type: 'text', text: String(err && err.message || err) }], isError: true }
-    }
-    const jobId = newJobId()
-    // A pipeline is a live job of its own kind: it has no child process (its stages spawn worker
-    // sub-jobs, tracked in `subJobIds`), and its progress is reported through `lastEvent` /
-    // `stageIndex` / `stageResults` so multimodel_jobs can follow it like any other job.
-    const job = registerJob({
-      jobId,
-      kind: 'pipeline',
-      role: null,
-      route: 'pipeline',
-      model: null,
-      workDir: spec.defaultWorkDir || null,
-      taskSummary: `流水线「${spec.name}」 (${spec.stages.length} 个阶段)`,
-      startedAtMs: Date.now(),
-      startedAt: new Date().toISOString(),
-      status: 'running',
-      toolCalls: 0,
-      lastEvent: '流水线已提交',
-      sessionId: null,
-      child: null,
-      statusFile: null,
-      pipelineName: spec.name,
-      stageIndex: 0,
-      stageTotal: spec.stages.length,
-      stageResults: [],
-      subJobIds: [],
-    })
-    const runPipelineJob = async () => {
-      try {
-        const summary = await runPipeline({
-          spec,
-          job,
-          isCancelled: () => {
-            const live = ACTIVE_JOBS.get(jobId)
-            return !!(live && (live.cancelled || live.status === 'cancelled'))
-          },
-          runSingle: (stageArgs) => runPipelineSingleStage({ ...stageArgs, job }),
-          runParallel: (stageArgs) => runPipelineParallelStage({ ...stageArgs, job }),
-          runVerify: (stageArgs) => runPipelineVerifyStage(stageArgs),
-        })
-        const report = { ...summary, jobId, kind: 'pipeline', route: 'pipeline' }
-        // Surface WHICH stage failed at the top level: the caller should not have to walk the stage
-        // graph to find out why the whole pipeline came back ok:false.
-        if (summary.ok !== true && !report.error) {
-          const failedStage = (Array.isArray(summary.stages) ? summary.stages : [])
-            .find((stage) => stage && stage.ok === false)
-          if (failedStage) {
-            report.error = `流水线阶段「${failedStage.name || failedStage.id}」失败：${failedStage.error || 'unknown error'}`
-          } else {
-            report.error = summary.cancelled ? 'pipeline cancelled' : 'pipeline failed'
-          }
-        }
-        storeJobResult(jobId, report)
-        finishJob(jobId, summary.cancelled ? 'cancelled' : (summary.ok ? 'done' : 'failed'), report)
-        // finishJob() persists the finished snapshot already; persist again so the report carries
-        // the completed stage graph even when the job had been closed by an earlier attempt.
-        try { persistJob(job, report) } catch {}
-        return report
-      } catch (err) {
-        const errorReport = {
-          ok: false,
-          cancelled: false,
-          jobId,
-          kind: 'pipeline',
-          route: 'pipeline',
-          pipelineName: spec.name,
-          stagesTotal: spec.stages.length,
-          stagesCompleted: 0,
-          failedStageId: null,
-          durationMs: 0,
-          toolCalls: 0,
-          changed: [],
-          stages: [],
-          error: String(err && err.message || err),
-        }
-        try { storeJobResult(jobId, errorReport) } catch {}
-        try { finishJob(jobId, 'failed', errorReport) } catch {}
-        try { persistJob(job, errorReport) } catch {}
-        return errorReport
-      }
-    }
-    if (args.async === true) {
-      runPipelineJob().catch(() => {})
-      const res = {
-        ok: true,
-        async: true,
-        jobId,
-        kind: 'pipeline',
-        name: spec.name,
-        stagesTotal: spec.stages.length,
-        status: 'running',
-        hint: `流水线已在后台异步启动（jobId=${jobId}，共 ${spec.stages.length} 个阶段）。请使用 multimodel_jobs action=wait（分段等待，默认 120s，最大 150s）或 action=status/result 获取阶段进度与最终汇总。`,
-      }
-      return {
-        content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
-        structuredContent: res,
-        isError: false,
-      }
-    }
-    const report = await runPipelineJob()
-    return {
-      content: [{ type: 'text', text: JSON.stringify(report, null, 2) }],
-      structuredContent: report,
-      isError: report.ok === false,
-    }
-  }
-  if (name === 'deepseek_manage_models') {
-    try {
-      const res = args.action === 'set'
-        ? setRouteEnabledModels(args.route, args.enabledModelIds, args.modelSettings)
-        : getRouteCatalog(args.route)
-      return {
-        content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
-        structuredContent: res,
-        isError: false,
-      }
-    } catch (err) {
-      return { content: [{ type: 'text', text: String(err && err.message || err) }], isError: true }
-    }
-  }
-  if (name === 'deepseek_accounts') {
-    const action = String(args.action || 'list')
-    try {
-      if (action === 'add_apikey') {
-        const res = { action, ...saveApiKey(args.apiKey) }
-        return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }], structuredContent: res, isError: false }
-      }
-      if (action === 'qwenwork_pat') {
-        const res = { action, ...(await qwenworkLogin({ siteId: args.siteId, pat: args.pat })) }
-        return {
-          content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
-          structuredContent: res,
-          isError: !res.ok,
-        }
-      }
-      // Manual QwenWork account switch (same helper the app-only action uses).
-      if (action === 'qwenwork_switch') {
-        const res = await switchQwenworkAccount({ siteId: args.siteId, accountId: args.accountId })
-        return {
-          content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
-          structuredContent: res,
-          isError: !res.ok,
-        }
-      }
-      if (action === 'launch_login') {
-        const res = { action, ...(await launchLogin({ route: args.route })) }
-        return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }], structuredContent: res, isError: false }
-      }
-      // Native sign-in (no DSH desktop), mirroring the neon_dsh_state app-only actions.
-      if (action === 'oauth_start') {
-        const res = await accountsOAuthStart({ route: args.route, region: args.region, siteId: args.siteId, openBrowser: args.openBrowser })
-        return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }], structuredContent: res, isError: !res.ok }
-      }
-      if (action === 'oauth_poll') {
-        const res = await accountsOAuthPoll({ route: args.route, loginId: args.loginId, region: args.region })
-        return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }], structuredContent: res, isError: !res.ok }
-      }
-      if (action === 'sync_desktop') {
-        const res = await accountsSyncDesktop({ route: args.route })
-        return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }], structuredContent: res, isError: !res.ok }
-      }
-      if (action === 'open_browser') {
-        const res = accountsOpenBrowser({ route: args.route, url: args.url, siteId: args.siteId })
-        return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }], structuredContent: res, isError: !res.ok }
-      }
-      if (action === 'checkin_status') {
-        const probe = !!args.probe
-        const report = await getCheckinStatusReport({ routes: args.routes, probe })
-        const res = { ok: true, action: 'checkinStatus', dshHome: checkinHome(), ...report }
-        return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }], structuredContent: res, isError: probe ? res.ok === false : false }
-      }
-      if (action === 'checkin_run') {
-        const res = { action: 'checkinRun', ...(await runAllCheckins({ routes: args.routes, force: !!args.force, probe: !!args.probe })) }
-        return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }], structuredContent: res, isError: !res.ok }
-      }
-      if (action === 'list') {
-        const res = await collectAccounts()
-        return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }], structuredContent: res, isError: false }
-      }
-      return { content: [{ type: 'text', text: `unknown action: ${action}` }], isError: true }
-    } catch (err) {
-      return { content: [{ type: 'text', text: String(err && err.message || err) }], isError: true }
-    }
-  }
-  // One app-only action is answered here as well: `neon_dsh_state` / `accountsOpenBrowser` is the
-  // panel's fallback for the same launch the deepseek_accounts branch above performs, and
-  // scripts/test-accounts-auth.mjs §4 asserts that BOTH `accountsOpenBrowser(...)` forwarders live in
-  // this file. tool-router.mjs hands that single action back to us and answers every other action.
-  if (name === 'neon_dsh_state' && String(args.action || '').trim() === 'accountsOpenBrowser') {
-    try {
-      const res = accountsOpenBrowser({ route: args.route, url: args.url, siteId: args.siteId })
-      return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }], structuredContent: res, isError: !res.ok }
-    } catch (err) {
-      return { content: [{ type: 'text', text: String(err && err.message || err) }], isError: true }
-    }
-  }
-  return null
-}
-
 // ---------- MCP tool dispatch (src/mcp/tool-router.mjs) ----------
+// Every tool branch now lives in src/mcp/tool-router.mjs. The four tools that used to bypass the
+// router through a `callHostTool` backdoor - multimodel_pipeline, deepseek_manage_models,
+// deepseek_accounts and the neon_dsh_state / accountsOpenBrowser fallback - are routed there too;
+// the concrete dependencies (pipeline engine + stage executors + job persistence, account helpers)
+// are injected below instead of a catch-all dispatcher.
 const { callTool } = createToolRouter({
-  callHostTool,
   newJobId,
   registerJob,
   finishJob,
@@ -2833,6 +2731,14 @@ const { callTool } = createToolRouter({
   waitForJob,
   ACTIVE_JOBS,
   JOB_RESULTS,
+  // Pipeline engine + stage executors + persistence (previously reached via callHostTool).
+  normalizePipelineSpec,
+  runPipeline,
+  persistJob,
+  runPipelineSingleStage,
+  runPipelineParallelStage,
+  runPipelineVerifyStage,
+  warnPath,
   ROUTE_HEALTH,
   listRoutes,
   readPanelState,
@@ -2846,7 +2752,7 @@ const { callTool } = createToolRouter({
   ORCHESTRATION_PRESETS,
   ORCHESTRATION_ROLE_NAMES,
   buildUsageStats,
-  getQuota,
+  getQuota: getQuotaCached,
   getRouteCatalog,
   setRouteEnabledModels,
   checkConnectors,

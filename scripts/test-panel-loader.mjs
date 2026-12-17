@@ -12,13 +12,19 @@
 //   7. the fallback to the monolithic resources/panel.html still works
 
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
   loadPanelHtml,
+  clearPanelCache,
   listPanelModules,
   inspectPanelModules,
   MAX_MODULE_LINES,
+  computePanelFingerprint,
+  DIST_DIR,
+  BUILT_HTML_FILE,
+  MANIFEST_FILE,
 } from '../src/ui/panel-loader.mjs'
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
@@ -171,7 +177,7 @@ check('module directory lists shell + styles + js modules', () => {
   assert(listing.shell.exists, 'shell.html missing')
   assert(listing.styles.exists, 'styles.css missing')
   assert(listing.modules.length >= 5, 'expected at least 5 js modules, got ' + listing.modules.length)
-  assert(listing.modules.length <= 14, 'expected at most 14 js modules, got ' + listing.modules.length)
+  assert(listing.modules.length <= 16, 'expected at most 16 js modules, got ' + listing.modules.length)
 })
 
 check('js modules are listed in lexicographic order', () => {
@@ -573,6 +579,215 @@ check('loadPanelHtml throws when neither module dir nor fallback exists', () => 
     threw = true
   }
   assert(threw, 'expected an error for a fully missing panel source')
+})
+
+// --- panel HTML cache ---------------------------------------------------------------
+
+function withTempPanel(setup, fn) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'panel-loader-cache-'))
+  try {
+    const panelDir = path.join(root, 'panel')
+    const jsDir = path.join(panelDir, 'js')
+    const fallbackHtmlPath = path.join(root, 'panel.html')
+    const extra = setup({ root, panelDir, jsDir, fallbackHtmlPath }) || {}
+    return fn({ root, panelDir, jsDir, fallbackHtmlPath, ...extra })
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+}
+
+function writePanelSources({ panelDir, jsDir }) {
+  fs.mkdirSync(jsDir, { recursive: true })
+  fs.writeFileSync(
+    path.join(panelDir, 'shell.html'),
+    '<!DOCTYPE html>\n<html><head><!-- INLINE:styles.css --></head>' +
+      '<body><script id="app-script">\n<!-- INLINE:scripts --></script></body></html>\n'
+  )
+  fs.writeFileSync(path.join(panelDir, 'styles.css'), 'body { color: #111; }\n')
+  fs.writeFileSync(path.join(jsDir, '01-a.js'), 'window.__a = 1;\n')
+  fs.writeFileSync(path.join(jsDir, '02-b.js'), 'window.__b = 2;\n')
+}
+
+// Counts fs.readFileSync calls while `fn` runs, then restores the original.
+function countReadSync(fn) {
+  const orig = fs.readFileSync
+  let reads = 0
+  fs.readFileSync = function (...args) {
+    reads += 1
+    return orig.apply(this, args)
+  }
+  try {
+    return { value: fn(), reads }
+  } finally {
+    fs.readFileSync = orig
+  }
+}
+
+check('panel cache: repeated loads reuse cached HTML without reading files', () => {
+  withTempPanel(writePanelSources, ({ panelDir, fallbackHtmlPath }) => {
+    clearPanelCache()
+    const first = countReadSync(() => loadPanelHtml({ panelDir, fallbackHtmlPath }))
+    assert(first.reads > 0, 'first load should read source files')
+    assert(first.value.includes('window.__a = 1;') && first.value.includes('window.__b = 2;'),
+      'assembled HTML is missing module bodies')
+    const second = countReadSync(() => loadPanelHtml({ panelDir, fallbackHtmlPath }))
+    assert(second.reads === 0, 'cached load should not read files, got ' + second.reads)
+    assert(second.value === first.value, 'cached HTML differs from freshly assembled HTML')
+  })
+})
+
+check('panel cache: edits, additions and deletions invalidate the cache', () => {
+  withTempPanel(writePanelSources, ({ panelDir, jsDir, fallbackHtmlPath }) => {
+    clearPanelCache()
+    const base = loadPanelHtml({ panelDir, fallbackHtmlPath })
+    assert(base.includes('color: #111'), 'fixture styles not inlined')
+
+    fs.writeFileSync(path.join(panelDir, 'styles.css'), 'body { color: #222; /* edited */ }\n')
+    const afterStyles = loadPanelHtml({ panelDir, fallbackHtmlPath })
+    assert(afterStyles.includes('color: #222'), 'styles.css edit did not invalidate cache')
+
+    fs.writeFileSync(path.join(jsDir, '01-a.js'), 'window.__a = 42;\n')
+    const afterMod = loadPanelHtml({ panelDir, fallbackHtmlPath })
+    assert(afterMod.includes('window.__a = 42;') && !afterMod.includes('window.__a = 1;'),
+      'js module edit did not invalidate cache')
+
+    const shellPath = path.join(panelDir, 'shell.html')
+    fs.writeFileSync(shellPath, fs.readFileSync(shellPath, 'utf8').replace('<body>', '<body data-v="2">'))
+    const afterShell = loadPanelHtml({ panelDir, fallbackHtmlPath })
+    assert(afterShell.includes('data-v="2"'), 'shell.html edit did not invalidate cache')
+
+    fs.writeFileSync(path.join(jsDir, '03-c.js'), 'window.__c = 3;\n')
+    const afterAdd = loadPanelHtml({ panelDir, fallbackHtmlPath })
+    assert(afterAdd.includes('window.__c = 3;'), 'new js module did not invalidate cache')
+    assert(afterAdd.indexOf('window.__c = 3;') > afterAdd.indexOf('window.__b = 2;'),
+      'new module is not assembled in lexicographic order')
+
+    fs.rmSync(path.join(jsDir, '02-b.js'))
+    const afterDelete = loadPanelHtml({ panelDir, fallbackHtmlPath })
+    assert(!afterDelete.includes('window.__b = 2;'), 'deleted js module still present in assembled HTML')
+    assert(afterDelete.includes('window.__c = 3;'), 'remaining module missing after delete')
+  })
+})
+
+check('panel cache: mtime-only change invalidates the cache', () => {
+  withTempPanel(writePanelSources, ({ panelDir, fallbackHtmlPath }) => {
+    clearPanelCache()
+    const first = loadPanelHtml({ panelDir, fallbackHtmlPath })
+    const stylesPath = path.join(panelDir, 'styles.css')
+    const st = fs.statSync(stylesPath)
+    const future = new Date(st.mtimeMs + 2000)
+    fs.utimesSync(stylesPath, future, future)
+    const second = countReadSync(() => loadPanelHtml({ panelDir, fallbackHtmlPath }))
+    assert(second.reads > 0, 'mtime-only change did not invalidate cache')
+    assert(second.value === first, 'mtime-only rebuild changed HTML bytes')
+  })
+})
+
+check('panel cache: fallback panel.html is cached and invalidated on change', () => {
+  withTempPanel(
+    ({ panelDir, fallbackHtmlPath }) => {
+      fs.mkdirSync(panelDir, { recursive: true })
+      fs.writeFileSync(fallbackHtmlPath, '<!DOCTYPE html><html><body>fallback v1</body></html>\n')
+    },
+    ({ panelDir, fallbackHtmlPath }) => {
+      clearPanelCache()
+      const first = countReadSync(() => loadPanelHtml({ panelDir, fallbackHtmlPath }))
+      assert(first.value.includes('fallback v1'), 'fallback fixture not loaded')
+      const second = countReadSync(() => loadPanelHtml({ panelDir, fallbackHtmlPath }))
+      assert(second.reads === 0, 'cached fallback still read files: ' + second.reads)
+      assert(second.value === first.value, 'cached fallback differs from fresh read')
+      fs.writeFileSync(fallbackHtmlPath, '<!DOCTYPE html><html><body>fallback v2!</body></html>\n')
+      const third = loadPanelHtml({ panelDir, fallbackHtmlPath })
+      assert(third.includes('fallback v2!'), 'fallback change did not invalidate cache')
+    }
+  )
+})
+
+check('panel cache: noCache skips lookup and does not populate the cache', () => {
+  withTempPanel(writePanelSources, ({ panelDir, fallbackHtmlPath }) => {
+    clearPanelCache()
+    const first = countReadSync(() => loadPanelHtml({ panelDir, fallbackHtmlPath, noCache: true }))
+    assert(first.reads > 0, 'noCache load should read files')
+    const second = countReadSync(() => loadPanelHtml({ panelDir, fallbackHtmlPath, noCache: true }))
+    assert(second.reads > 0, 'noCache load must not be served from cache')
+    assert(second.value === first.value, 'noCache result differs from first load')
+
+    const third = countReadSync(() => loadPanelHtml({ panelDir, fallbackHtmlPath }))
+    assert(third.reads > 0, 'noCache load polluted the cache')
+
+    fs.writeFileSync(path.join(panelDir, 'styles.css'), 'body { color: #333; }\n')
+    const bypass = loadPanelHtml({ panelDir, fallbackHtmlPath, noCache: true })
+    assert(bypass.includes('color: #333'), 'noCache did not reflect fresh file content')
+    const refreshed = loadPanelHtml({ panelDir, fallbackHtmlPath })
+    assert(refreshed.includes('color: #333'), 'normal load did not refresh after change')
+  })
+})
+
+check('panel cache: clearPanelCache forces a rebuild on the next load', () => {
+  withTempPanel(writePanelSources, ({ panelDir, fallbackHtmlPath }) => {
+    clearPanelCache()
+    loadPanelHtml({ panelDir, fallbackHtmlPath })
+    const hit = countReadSync(() => loadPanelHtml({ panelDir, fallbackHtmlPath }))
+    assert(hit.reads === 0, 'expected a cache hit before clearPanelCache')
+    clearPanelCache()
+    const rebuilt = countReadSync(() => loadPanelHtml({ panelDir, fallbackHtmlPath }))
+    assert(rebuilt.reads > 0, 'clearPanelCache did not force a rebuild')
+  })
+})
+
+// --- prebuilt artifact ------------------------------------------------------------------
+
+check('the two split target modules stay under 650 lines', () => {
+  // 02-dispatch.js and 07-connectors-orchestration.js must be well below the 900-line red line
+  // after the split (their extracted payload lives in 02d / 07c respectively).
+  const targets = ['02-dispatch.js', '07-connectors-orchestration.js']
+  const tooBig = listing.modules.filter((m) => targets.includes(m.name) && m.lines >= 650)
+  assert(tooBig.length === 0, 'split targets at/over 650 lines: ' + tooBig.map((f) => f.name + '=' + f.lines).join(', '))
+})
+
+check('prebuilt panel.built.html is present, valid and hit by loadPanelHtml', () => {
+  const distDir = path.join(PANEL_DIR, DIST_DIR)
+  const builtPath = path.join(distDir, BUILT_HTML_FILE)
+  const manifestPath = path.join(distDir, MANIFEST_FILE)
+  assert(fs.existsSync(builtPath), 'missing ' + BUILT_HTML_FILE)
+  assert(fs.existsSync(manifestPath), 'missing ' + MANIFEST_FILE)
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'))
+  const fingerprint = computePanelFingerprint({ panelDir: PANEL_DIR })
+  assert(manifest.fingerprint === fingerprint, 'manifest fingerprint does not match current sources')
+  assert(manifest.bytes === fs.statSync(builtPath).size, 'manifest bytes mismatch')
+  assert(Array.isArray(manifest.files) && manifest.files.length === listing.modules.length + 2,
+    'manifest files list is incomplete')
+  // Prebuilt hit returns exactly the built bytes (not a fresh assembly).
+  clearPanelCache()
+  const loaded = loadPanelHtml({ baseDir: ROOT, panelDir: PANEL_DIR, fallbackHtmlPath: FALLBACK_HTML })
+  const built = fs.readFileSync(builtPath, 'utf8')
+  assert(loaded === built, 'loadPanelHtml did not serve the prebuilt artifact byte-for-byte')
+})
+
+check('source edits invalidate the prebuilt fingerprint and fall back to assembly', () => {
+  withTempPanel(writePanelSources, ({ root, panelDir, jsDir, fallbackHtmlPath }) => {
+    clearPanelCache()
+    // Build a valid prebuilt artifact for this temp panel.
+    const fresh = loadPanelHtml({ panelDir, fallbackHtmlPath, noCache: true })
+    const distDir = path.join(panelDir, DIST_DIR)
+    fs.mkdirSync(distDir, { recursive: true })
+    const fp = computePanelFingerprint({ panelDir })
+    assert(fp, 'temp panel fingerprint is missing')
+    fs.writeFileSync(path.join(distDir, BUILT_HTML_FILE), fresh)
+    fs.writeFileSync(path.join(distDir, MANIFEST_FILE), JSON.stringify({ fingerprint: fp, builtAt: new Date().toISOString(), bytes: Buffer.byteLength(fresh), files: ['shell.html', 'styles.css', 'js/01-a.js', 'js/02-b.js'] }))
+    clearPanelCache()
+    const hit = countReadSync(() => loadPanelHtml({ panelDir, fallbackHtmlPath }))
+    assert(hit.value === fresh, 'prebuilt artifact was not used')
+    // Prebuilt hit reads the built file plus the sources needed to compute the fingerprint.
+    assert(hit.reads <= 6, 'prebuilt hit read too many files, got ' + hit.reads)
+
+    // Modify a source: fingerprint no longer matches, so dynamic assembly takes over.
+    fs.writeFileSync(path.join(jsDir, '01-a.js'), 'window.__a = 99;\n')
+    clearPanelCache()
+    const fallback = loadPanelHtml({ panelDir, fallbackHtmlPath })
+    assert(fallback.includes('window.__a = 99;'), 'stale prebuild did not fall back to fresh sources')
+    assert(!fallback.includes('window.__a = 1;'), 'stale prebuilt content was served after edit')
+  })
 })
 
 console.log('')

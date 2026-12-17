@@ -41,6 +41,11 @@
     "test:panel": "node scripts/test-panel-loader.mjs",
     "test:v19": "node scripts/test-v19.mjs",
     "test:timeout-resume": "node scripts/test-timeout-resume.mjs",
+    "test:state": "node scripts/test-state-persistence.mjs",
+    "test:secret": "node scripts/test-secret-store.mjs",
+    "test:route-store": "node scripts/test-route-store.mjs",
+    "test:inprocess": "node scripts/test-inprocess-runner.mjs",
+    "build:panel": "node scripts/build-panel.mjs",
     "install:plugin": "node scripts/install.mjs"
   },
   "dependencies": {

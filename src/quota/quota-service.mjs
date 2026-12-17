@@ -1,6 +1,24 @@
-// Pure quota sampling and usage aggregation helpers (no external dependencies).
+// Quota sampling, snapshot caching and usage aggregation helpers.
+//
+// No external dependencies: Node built-ins plus `src/state/json-store.mjs` only.
+//
+// Three concerns live here:
+//   1. pure value helpers   -> firstNumber / quotaDeltaOf / extractRouteQuotaNumber / buildUsageStats
+//   2. the cheap probe      -> createQuotaSampler(), a single route's comparable balance
+//   3. the full sweep       -> createQuotaSnapshotService(), a TTL'd + disk-backed cache around a
+//      whole multi-channel quota probe, with single-flight de-duplication so N concurrent
+//      dispatches that all notice "the quota looks stale" cannot fan out into N upstream sweeps
+//      (each sweep hits 5-6 provider endpoints: that burst is what trips upstream rate limits).
+
+import fs from 'node:fs'
+import path from 'node:path'
+
+import { readJsonSafe, writeJsonAtomic } from '../state/json-store.mjs'
 
 const DEFAULT_QUOTA_SAMPLE_TIMEOUT_MS = 5000
+
+/** How long a persisted quota snapshot stays trustworthy across a process restart. */
+export const DEFAULT_QUOTA_SNAPSHOT_TTL_MS = 15000
 
 export function firstNumber(...values) {
   for (const value of values) {
@@ -146,13 +164,37 @@ export function buildUsageStats(history, nowMs = Date.now()) {
   return stats
 }
 
+/** Default structured warning sink for quota probe failures (never throws). */
+function defaultQuotaWarning(info) {
+  try {
+    console.error(`[quota-service] ${JSON.stringify(info)}`)
+  } catch { /* console unavailable during shutdown */ }
+}
+
 // Providers are zero-argument (or route-argument) query functions keyed by route.
 // The returned probe always resolves to a finite balance or null, never rejects.
-export function createQuotaSampler({ providers = {}, timeoutMs } = {}) {
+//
+// A failure here used to be swallowed by a bare `catch { return null }`, which made a
+// permanently broken provider (revoked token, renamed endpoint) indistinguishable from a
+// genuinely empty balance: quota accounting silently measured `0` consumption forever.
+// Provider errors are now recorded on the sampler (`errorCount` / `lastError`) and reported
+// through `onError` (default: one structured `console.error` line). Timeouts stay quiet on
+// purpose - they are expected on slow channels - but are counted too.
+export function createQuotaSampler({ providers = {}, timeoutMs, onError, logErrors } = {}) {
   const configuredTimeout = Number.isFinite(timeoutMs) && timeoutMs >= 0
     ? timeoutMs
     : DEFAULT_QUOTA_SAMPLE_TIMEOUT_MS
-  return async function sampleRouteQuotaNumber(route, overrideTimeoutMs) {
+  const reportError = typeof onError === 'function'
+    ? onError
+    : (info) => {
+      if (logErrors === false) return
+      defaultQuotaWarning(info)
+    }
+  let errorCount = 0
+  let timeoutCount = 0
+  let lastError = null
+
+  async function sampleRouteQuotaNumber(route, overrideTimeoutMs) {
     const key = String(route || '').trim().toLowerCase()
     if (!key || key === 'auto') return null
     const provider = providers?.[key]
@@ -161,18 +203,290 @@ export function createQuotaSampler({ providers = {}, timeoutMs } = {}) {
       ? overrideTimeoutMs
       : configuredTimeout
     let timer
+    let timedOut = false
     const deadline = new Promise((resolve) => {
-      timer = setTimeout(() => resolve(null), limit)
+      timer = setTimeout(() => {
+        timedOut = true
+        resolve(null)
+      }, limit)
     })
     try {
       const probe = Promise.resolve().then(() => provider(key)).then((result) =>
         extractRouteQuotaNumber(key, result))
       const value = await Promise.race([probe, deadline])
-      return value === null ? null : Number(Number(value).toFixed(4))
-    } catch {
+      if (value === null) {
+        if (timedOut) {
+          timeoutCount += 1
+          lastError = {
+            event: 'quota-sample.timeout',
+            route: key,
+            timeoutMs: limit,
+            at: new Date().toISOString(),
+          }
+        }
+        return null
+      }
+      return Number(Number(value).toFixed(4))
+    } catch (err) {
+      errorCount += 1
+      lastError = {
+        event: 'quota-sample.error',
+        route: key,
+        code: (err && err.code) || null,
+        message: String((err && err.message) || err),
+        at: new Date().toISOString(),
+      }
+      try {
+        reportError(lastError)
+      } catch {
+        defaultQuotaWarning(lastError)
+      }
       return null
     } finally {
       clearTimeout(timer)
     }
+  }
+
+  Object.defineProperties(sampleRouteQuotaNumber, {
+    errorCount: { get: () => errorCount },
+    timeoutCount: { get: () => timeoutCount },
+    lastError: { get: () => lastError },
+  })
+  return sampleRouteQuotaNumber
+}
+
+/**
+ * Read the `force` flag out of the several shapes callers use.
+ * `get()`, `get(false)`, `get(true)` and `get({ force })` are all accepted so this can be
+ * dropped in where `getQuota(force)` used to be called.
+ * @param {any} optionsOrForce
+ * @returns {boolean}
+ */
+function normalizeForceOption(optionsOrForce) {
+  if (optionsOrForce === undefined || optionsOrForce === null) return false
+  if (typeof optionsOrForce === 'boolean') return optionsOrForce
+  if (typeof optionsOrForce === 'object') return !!optionsOrForce.force
+  return !!optionsOrForce
+}
+
+/**
+ * Cache a full multi-channel quota snapshot in memory *and* on disk, with single-flight
+ * de-duplication around the underlying probe.
+ *
+ * Why a disk layer: the in-memory TTL dies with the process, so every restart immediately
+ * re-ran the complete 5-6 endpoint sweep. `npm`-driven reloads, crash loops and the panel's
+ * refresh button all landed on that path at once, which is exactly the burst that makes the
+ * upstream answer 429 to the *first* real dispatch. A snapshot younger than `ttlMs` is now
+ * reused straight from disk (`cachedAt` is persisted, so TTL survives the restart).
+ *
+ * Why single-flight: `probe` is expensive and slow (seconds). Ten concurrent dispatches that
+ * all see a stale cache used to start ten sweeps. Non-`force` callers now share one in-flight
+ * promise; only `force: true` (explicit user refresh, post-login refresh) starts a new sweep,
+ * and even then the newest snapshot wins the cache so a slow force probe cannot roll it back.
+ *
+ * Intended wiring (server.mjs owns the paths):
+ *
+ *   const QUOTA = createQuotaSnapshotService({
+ *     probe: (opts) => getQuota(!!opts?.force),
+ *     cachePath: path.join(DATA_DIR, 'quota-snapshot.json'),
+ *   })
+ *   const data = await QUOTA.get({ force })
+ *
+ * @param {object} options
+ * @param {(options: { force: boolean }) => any|Promise<any>} options.probe upstream sweep
+ * @param {string} [options.cachePath] optional JSON cache file (omit for memory-only)
+ * @param {number} [options.ttlMs=15000] freshness window, in memory and on disk
+ * @param {() => number} [options.now=Date.now] injectable clock (tests)
+ * @param {(info: object) => void} [options.onError] structured error sink
+ * @param {boolean} [options.persist=true] write the snapshot to `cachePath` when set
+ */
+export function createQuotaSnapshotService({
+  probe,
+  cachePath = '',
+  ttlMs = DEFAULT_QUOTA_SNAPSHOT_TTL_MS,
+  now = () => Date.now(),
+  onError = null,
+  persist = true,
+} = {}) {
+  if (typeof probe !== 'function') {
+    throw new TypeError('createQuotaSnapshotService() requires a probe function')
+  }
+  const ttl = Number.isFinite(Number(ttlMs)) && Number(ttlMs) >= 0
+    ? Number(ttlMs)
+    : DEFAULT_QUOTA_SNAPSHOT_TTL_MS
+  const target = String(cachePath ?? '').trim() ? path.resolve(String(cachePath).trim()) : ''
+  const clock = typeof now === 'function' ? now : () => Date.now()
+  const reportError = typeof onError === 'function' ? onError : defaultQuotaWarning
+  const counters = { probes: 0, hits: 0, deduped: 0, errors: 0, cacheWrites: 0 }
+  let cached = null // { data, cachedAt }
+  let inFlight = null
+  let restoredFromDisk = false
+  let lastError = null
+
+  /** Record + report a structured failure. Never throws. */
+  function noteError(phase, err, extra) {
+    counters.errors += 1
+    const structured = err && typeof err === 'object' && typeof err.event === 'string'
+    lastError = {
+      event: 'quota-snapshot.error',
+      phase,
+      cachePath: target || null,
+      code: (structured ? err.code : (err && err.code)) || null,
+      message: structured ? String(err.message || '') : String((err && err.message) || err || ''),
+      reason: (structured ? err.reason : (extra && extra.reason)) || null,
+      at: new Date(clock()).toISOString(),
+    }
+    try {
+      reportError(lastError)
+    } catch {
+      defaultQuotaWarning(lastError)
+    }
+    return lastError
+  }
+
+  /** Promote a snapshot into the cache, never letting an older write win. */
+  function commit(data, cachedAt) {
+    if (data === undefined || data === null) return false
+    if (!Number.isFinite(cachedAt)) return false
+    if (cached && cached.cachedAt > cachedAt) return false
+    cached = { data, cachedAt }
+    return true
+  }
+
+  /**
+   * Restore the previous process's snapshot.
+   * An expired snapshot is still kept as a last-good fallback (a failed fresh sweep is
+   * better answered with 20 s old numbers than with nothing), it just never counts as fresh.
+   * @returns {boolean} true when a snapshot was adopted
+   */
+  function restoreFromDisk() {
+    if (!target || !persist) return false
+    const payload = readJsonSafe(target, {
+      fallback: null,
+      onError: (info) => noteError('restore', info),
+    })
+    if (!payload || typeof payload !== 'object') return false
+    const cachedAt = Number(payload.cachedAt)
+    if (!Number.isFinite(cachedAt) || cachedAt <= 0) return false
+    if (payload.data === undefined || payload.data === null) return false
+    // Clock skew guard: a snapshot stamped further in the future than one full TTL is junk.
+    if (cachedAt - clock() > ttl) {
+      noteError('restore', new Error('cached snapshot is stamped in the future'), { reason: 'clock-skew' })
+      return false
+    }
+    cached = { data: payload.data, cachedAt }
+    restoredFromDisk = true
+    return true
+  }
+
+  /** @returns {any|null} the cached snapshot when it is still within TTL */
+  function freshSnapshot() {
+    if (!cached) return null
+    if (ttl <= 0) return null
+    if (clock() - cached.cachedAt >= ttl) return null
+    return cached.data
+  }
+
+  /** Mirror the current cache to disk; failures are reported, never thrown. */
+  function persistSnapshot() {
+    if (!target || !persist || !cached) return false
+    try {
+      writeJsonAtomic(target, {
+        version: 1,
+        cachedAt: cached.cachedAt,
+        cachedAtIso: new Date(cached.cachedAt).toISOString(),
+        savedAt: new Date(clock()).toISOString(),
+        pid: process.pid,
+        data: cached.data,
+      })
+      counters.cacheWrites += 1
+      return true
+    } catch (err) {
+      // A quota cache that cannot be written is not worth failing a dispatch over.
+      noteError('persist', err)
+      return false
+    }
+  }
+
+  /** Run the upstream sweep once and update (or keep) the cache. Never rejects. */
+  async function runProbe(force) {
+    counters.probes += 1
+    try {
+      const data = await Promise.resolve().then(() => probe({ force: true }))
+      if (data === undefined || data === null) {
+        noteError('probe', new Error('quota probe returned no snapshot'), { reason: 'empty' })
+        return cached ? cached.data : null
+      }
+      if (commit(data, clock())) persistSnapshot()
+      return data
+    } catch (err) {
+      noteError('probe', err, { force })
+      // Serving the last known snapshot beats failing the whole quota view.
+      return cached ? cached.data : null
+    }
+  }
+
+  /**
+   * Read the quota snapshot.
+   * @param {boolean|{ force?: boolean }} [optionsOrForce] `true` bypasses the cache read
+   *   and starts its own sweep (it does not join an in-flight non-forced sweep)
+   * @returns {Promise<any|null>} never rejects; null only when there is nothing to serve
+   */
+  function get(optionsOrForce) {
+    const force = normalizeForceOption(optionsOrForce)
+    if (!force) {
+      const fresh = freshSnapshot()
+      if (fresh !== null) {
+        counters.hits += 1
+        return Promise.resolve(fresh)
+      }
+      if (inFlight) {
+        // Single-flight: everybody who arrived while the sweep was running shares its result.
+        counters.deduped += 1
+        return inFlight
+      }
+    }
+    const promise = runProbe(force)
+    if (!force) {
+      inFlight = promise
+      const settle = () => { if (inFlight === promise) inFlight = null }
+      promise.then(settle, settle)
+    }
+    return promise
+  }
+
+  /** Drop the in-memory snapshot (and optionally the on-disk one). */
+  function invalidate({ disk = false } = {}) {
+    cached = null
+    if (!disk || !target) return false
+    try {
+      fs.rmSync(target, { force: true })
+      return true
+    } catch (err) {
+      noteError('invalidate', err)
+      return false
+    }
+  }
+
+  restoreFromDisk()
+
+  return {
+    get,
+    invalidate,
+    cachePath: target || null,
+    ttlMs: ttl,
+    /** Current cache without triggering a probe (may be expired). */
+    getCached: () => (cached ? { data: cached.data, cachedAt: cached.cachedAt } : null),
+    isFresh: () => freshSnapshot() !== null,
+    isProbing: () => inFlight !== null,
+    restoredFromDisk: () => restoredFromDisk,
+    lastError: () => lastError,
+    stats: () => ({
+      ...counters,
+      cachedAt: cached ? cached.cachedAt : null,
+      probing: inFlight !== null,
+      restoredFromDisk,
+      ttlMs: ttl,
+    }),
   }
 }

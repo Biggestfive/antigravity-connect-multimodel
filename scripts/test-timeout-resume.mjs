@@ -5,6 +5,7 @@
 //   - shouldAutoResumeTimeout gates on hard timeout + progress + session + budget
 //   - buildTimeoutResumePrompt lists changed files (capped at 20) and wrap-up steps
 //   - runTimeoutAutoResume resumes, caps at 2 rounds and merges deduplicated reports
+//   - an optional unified attemptBudget caps timeout-resume + auto-fix together
 //
 // Run: node scripts/test-timeout-resume.mjs      (exit 0 = pass)
 
@@ -17,6 +18,7 @@ import {
   MAX_AUTO_RESUME_ROUNDS,
   RESUME_PROMPT_FILE_LIMIT,
 } from '../src/worker/timeout-resume.mjs'
+import { createAttemptBudget } from '../src/worker/concurrency-gate.mjs'
 
 let passed = 0
 const failed = []
@@ -261,6 +263,117 @@ await test('dryRun 时不触发接力', async () => {
   })
   assert.equal(calls, 0)
   assert.equal(result.resumeRounds, 0)
+})
+
+// ---------- 5. 统一尝试总预算（attemptBudget） ----------
+section('attemptBudget 统一总预算')
+
+await test('不传 attemptBudget 时行为与原版一致', async () => {
+  const requests = []
+  const result = await runTimeoutAutoResume({
+    initialReport: hardTimeoutReport(),
+    maxRounds: 2,
+    resumeWorker: async (request) => {
+      requests.push(request)
+      return hardTimeoutReport({ ok: false, sessionId: 'sess-1', toolCalls: 1, durationMs: 10 })
+    },
+  })
+  assert.equal(requests.length, MAX_AUTO_RESUME_ROUNDS)
+  assert.equal(result.resumeRounds, MAX_AUTO_RESUME_ROUNDS)
+  assert.equal(result.budgetExhausted, false)
+})
+
+await test('预算不足时提前停止并标记 budgetExhausted', async () => {
+  const budget = createAttemptBudget({ maxTotalAttempts: 1 })
+  let calls = 0
+  const result = await runTimeoutAutoResume({
+    initialReport: hardTimeoutReport(),
+    maxRounds: 2,
+    attemptBudget: budget,
+    resumeWorker: async () => {
+      calls += 1
+      // 仍然看起来可接力，只有总预算能拦住第二轮
+      return hardTimeoutReport({ ok: false, sessionId: 'sess-1', toolCalls: 1, durationMs: 10 })
+    },
+  })
+  assert.equal(calls, 1)
+  assert.equal(result.resumeRounds, 1)
+  assert.equal(result.budgetExhausted, true)
+  assert.deepEqual(budget.snapshot(), {
+    used: 1,
+    remaining: 0,
+    maxTotalAttempts: 1,
+    exhausted: true,
+    breakdown: { timeout_resume: 1 },
+  })
+})
+
+await test('与 auto-fix 共享同一份总预算（不再 2+3 独立叠加）', async () => {
+  const budget = createAttemptBudget({ maxTotalAttempts: 3 })
+  // 模拟 verifier 的 auto-fix 已经用掉 1 次
+  assert.equal(budget.consume('auto_fix').allowed, true)
+
+  let calls = 0
+  const result = await runTimeoutAutoResume({
+    initialReport: hardTimeoutReport(),
+    maxRounds: 2,
+    attemptBudget: budget,
+    resumeWorker: async () => {
+      calls += 1
+      return hardTimeoutReport({ ok: false, sessionId: 'sess-1', toolCalls: 1, durationMs: 10 })
+    },
+  })
+  assert.equal(calls, 2)
+  assert.equal(result.resumeRounds, 2)
+  assert.equal(result.budgetExhausted, false)
+  assert.deepEqual(budget.snapshot().breakdown, { auto_fix: 1, timeout_resume: 2 })
+  assert.equal(budget.snapshot().remaining, 0)
+})
+
+await test('预算已耗尽时不消耗也不接力', async () => {
+  const budget = createAttemptBudget({ maxTotalAttempts: 1 })
+  budget.consume('auto_fix')
+  const requests = []
+  const result = await runTimeoutAutoResume({
+    initialReport: hardTimeoutReport(),
+    maxRounds: 2,
+    attemptBudget: budget,
+    resumeWorker: async (request) => { requests.push(request) },
+  })
+  assert.equal(requests.length, 0)
+  assert.equal(result.resumeRounds, 0)
+  assert.equal(result.budgetExhausted, true)
+  // 被拒绝的尝试不会写入 breakdown
+  assert.deepEqual(budget.snapshot().breakdown, { auto_fix: 1 })
+  assert.equal(budget.snapshot().used, 1)
+})
+
+await test('不需要接力时不消耗预算', async () => {
+  const budget = createAttemptBudget({ maxTotalAttempts: 4 })
+  let calls = 0
+  const result = await runTimeoutAutoResume({
+    initialReport: { ok: true, sessionId: 's' },
+    maxRounds: 2,
+    attemptBudget: budget,
+    resumeWorker: async () => { calls += 1 },
+  })
+  assert.equal(calls, 0)
+  assert.equal(result.resumeRounds, 0)
+  assert.equal(result.budgetExhausted, false)
+  assert.equal(budget.snapshot().used, 0)
+})
+
+await test('attemptBudget 传入非法对象时按“未提供”处理', async () => {
+  let calls = 0
+  const result = await runTimeoutAutoResume({
+    initialReport: hardTimeoutReport(),
+    maxRounds: 1,
+    attemptBudget: { noConsume: true },
+    resumeWorker: async () => { calls += 1; return { ok: true } },
+  })
+  assert.equal(calls, 1)
+  assert.equal(result.resumeRounds, 1)
+  assert.equal(result.budgetExhausted, false)
 })
 
 // ---------- summary ----------

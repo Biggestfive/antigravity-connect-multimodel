@@ -39,6 +39,26 @@ const VALUE_KEYS = new Set([
 ])
 const BOOL_KEYS = new Set(['nocontract', 'dryrun', 'help', 'h'])
 
+// Structured options accepted by `runDshWorker(options, hooks)`. The CLI builds
+// exactly this object from argv, so both entry points share one execution path.
+const RUN_DSH_WORKER_OPTION_KEYS = [
+  'workDir', 'task', 'taskFile', 'sessionId', 'route', 'model', 'thinkingEffort',
+  'statusFile', 'overlayFile', 'desktopHome', 'dshHome', 'dshRoot', 'routesDir', 'dataDir',
+  'logDir', 'dshBin', 'timeoutMs', 'softDeadlineMs', 'graceExtensionMs', 'stallTimeoutMs',
+  'maxToolCalls', 'noContract', 'dryRun',
+]
+
+// Structured options -> CLI-style lowercase keys, so the shared runner can read
+// one shape regardless of whether it came from argv or an in-process caller.
+function normalizeRunOptions(options = {}) {
+  const src = (options && typeof options === 'object') ? options : {}
+  const out = {}
+  for (const key of RUN_DSH_WORKER_OPTION_KEYS) {
+    if (src[key] !== undefined && src[key] !== null) out[key.toLowerCase()] = src[key]
+  }
+  return out
+}
+
 // `--work-dir x`, `--work-dir=x`, `-WorkDir x` and `-WorkDir:x` all normalize to
 // the same key, so PowerShell-style callers keep working unchanged.
 function parseArgs(argv) {
@@ -136,9 +156,10 @@ function numArg(value, fallback) {
   return Math.floor(n)
 }
 
-// Numeric env override, same fallback contract as `numArg`.
-function envNumber(name, fallback) {
-  const raw = process.env[name]
+// Numeric env override, same fallback contract as `numArg`. Reads from the
+// supplied env object so an in-process run never depends on mutated globals.
+function envNumber(name, fallback, envObj = process.env) {
+  const raw = envObj[name]
   if (raw === undefined || raw === null || String(raw).trim() === '') return fallback
   return numArg(raw, fallback)
 }
@@ -147,19 +168,25 @@ function printJson(obj) {
   process.stdout.write(JSON.stringify(obj) + '\n')
 }
 
-let CLEANUP_FILES = []
-
-function cleanupTemp() {
-  for (const file of CLEANUP_FILES) {
-    try { fs.unlinkSync(file) } catch { /* best effort */ }
+// Input / resolution errors. The CLI turns this into the historical exit code 2
+// plus a one-line JSON report; in-process callers get a normal report object.
+class WorkerAbortError extends Error {
+  constructor(message, exitCode = 2) {
+    super(String(message))
+    this.name = 'WorkerAbortError'
+    this.exitCode = exitCode
   }
-  CLEANUP_FILES = []
 }
 
 function fail(message) {
-  cleanupTemp()
-  printJson({ ok: false, error: String(message) })
-  process.exit(2)
+  throw new WorkerAbortError(message)
+}
+
+function cleanupTemp(files) {
+  for (const file of files) {
+    try { fs.unlinkSync(file) } catch { /* best effort */ }
+  }
+  files.length = 0
 }
 
 // file:/// URL for a local absolute path (Windows `E:\a\b` -> `file:///E:/a/b`,
@@ -184,12 +211,12 @@ function fileUrlToPath(value) {
   return rest
 }
 
-function globalNodeRoots() {
+function globalNodeRoots(envObj = process.env) {
   const roots = []
-  for (const part of String(process.env.NODE_PATH || '').split(path.delimiter)) {
+  for (const part of String(envObj.NODE_PATH || '').split(path.delimiter)) {
     if (part) roots.push(part)
   }
-  if (process.env.APPDATA) roots.push(path.join(process.env.APPDATA, 'npm', 'node_modules'))
+  if (envObj.APPDATA) roots.push(path.join(envObj.APPDATA, 'npm', 'node_modules'))
   roots.push(path.join(os.homedir(), '.npm-global', 'lib', 'node_modules'))
   roots.push(path.join(os.homedir(), '.local', 'lib', 'node_modules'))
   roots.push('/usr/local/lib/node_modules')
@@ -510,13 +537,44 @@ function updateWorkerProgress(progress, event) {
 // main
 // ---------------------------------------------------------------------------
 
-async function main() {
-  const args = parseArgs(process.argv.slice(2))
-  if (args.help || args.h) {
-    printUsage()
-    return 0
-  }
+/**
+ * Run one worker task in the current process.
+ *
+ * This is the in-process counterpart of the historical CLI: it prepares the
+ * same overlays, resolves the same route/model and spawns the same `dsh` child,
+ * but it never parses argv, never touches global `process.env`, never writes to
+ * stdout and never exits the process. The optional hooks let `server.mjs` stream
+ * progress and cancel an in-flight run through an AbortSignal.
+ *
+ * @param {object} options structured options (CLI arguments, camel-cased)
+ * @param {{ onProgress?: (progress: object) => void, signal?: AbortSignal }} [hooks]
+ * @returns {Promise<object>} the same report object the CLI printed as JSON
+ */
+export async function runDshWorker(options = {}, hooks = {}) {
+  const src = (options && typeof options === 'object') ? options : {}
+  const args = normalizeRunOptions(src)
+  const hookBag = (hooks && typeof hooks === 'object') ? hooks : {}
+  // Work on a private copy: an in-process caller must not observe any mutation
+  // of its own environment (DSH_HOME / empty keys / route overrides).
+  const envObj = { ...process.env }
+  const cleanupFiles = []
 
+  // Structured options are the in-process equivalent of the CLI's env wiring.
+  // Explicit values always win over whatever the host process happens to carry.
+  if (src.dataDir) envObj.NEON_DSH_DATA_DIR = path.resolve(String(src.dataDir))
+  if (src.routesDir) envObj.NEON_DSH_ROUTES = path.resolve(String(src.routesDir))
+  if (src.desktopHome) envObj.NEON_DSH_DESKTOP_HOME = path.resolve(String(src.desktopHome))
+  if (src.dshRoot) envObj.NEON_DSH_ROOT = path.resolve(String(src.dshRoot))
+  if (src.dshBin) envObj.NEON_DSH_BIN = String(src.dshBin)
+  if (src.dshHome) envObj.DSH_HOME = path.resolve(String(src.dshHome))
+
+  const signal = hookBag.signal && typeof hookBag.signal.addEventListener === 'function'
+    ? hookBag.signal
+    : null
+  let signalListener = null
+  let onTerminationSignal = null
+
+  try {
   // ---------- inputs ----------
   const workDirInput = String(args.workdir || '')
   if (!workDirInput || !isDir(workDirInput)) fail('WorkDir not found: ' + workDirInput)
@@ -539,18 +597,18 @@ async function main() {
   const dryRun = Boolean(args.dryrun)
 
   const desktopHome = path.resolve(String(
-    args.desktophome || process.env.NEON_DSH_DESKTOP_HOME || path.join(os.homedir(), '.dsh'),
+    args.desktophome || envObj.NEON_DSH_DESKTOP_HOME || path.join(os.homedir(), '.dsh'),
   ))
   const dshRoot = path.resolve(String(
-    args.dshroot || process.env.NEON_DSH_ROOT || path.join(os.homedir(), 'deepseek-harness'),
+    args.dshroot || envObj.NEON_DSH_ROOT || path.join(os.homedir(), 'deepseek-harness'),
   ))
   const routesDir = path.resolve(String(
-    args.routesdir || process.env.NEON_DSH_ROUTES || path.join(BASE_DIR, 'routes'),
+    args.routesdir || envObj.NEON_DSH_ROUTES || path.join(BASE_DIR, 'routes'),
   ))
   const logDir = path.resolve(String(
     args.logdir
-      || (process.env.NEON_DSH_DATA_DIR
-        ? path.join(process.env.NEON_DSH_DATA_DIR, 'logs')
+      || (envObj.NEON_DSH_DATA_DIR
+        ? path.join(envObj.NEON_DSH_DATA_DIR, 'logs')
         : path.join(BASE_DIR, 'logs')),
   ))
   try { fs.mkdirSync(logDir, { recursive: true }) } catch { /* best effort */ }
@@ -570,12 +628,12 @@ async function main() {
     if (dshCandidates.some((c) => c.file === resolved)) return
     dshCandidates.push({ label, file: resolved })
   }
-  const binFromEnv = String(args.dshbin || process.env.NEON_DSH_BIN || '').trim()
+  const binFromEnv = String(args.dshbin || envObj.NEON_DSH_BIN || '').trim()
   if (binFromEnv) addCandidate('env', binFromEnv)
   const devBin = path.join(dshRoot, 'apps', 'cli', 'lib', 'bin.js')
   addCandidate('dsh-source-tree', devBin)
   addCandidate('plugin-bundled', path.join(BASE_DIR, 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js'))
-  for (const root of [...localModuleRoots, ...globalNodeRoots(), path.join(dshRoot, 'node_modules')]) {
+  for (const root of [...localModuleRoots, ...globalNodeRoots(envObj), path.join(dshRoot, 'node_modules')]) {
     addCandidate('node_modules', path.join(root, '@deepseek-ai', 'dsh', 'lib', 'bin.js'))
   }
   let dshBin = ''
@@ -618,8 +676,8 @@ async function main() {
 
   // A machine without the DSH desktop profile can still run connectors out of
   // `<NEON_DSH_DATA_DIR>/dsh-home`; both are accepted as DSH_HOME here.
-  const standaloneHome = process.env.NEON_DSH_DATA_DIR
-    ? path.join(path.resolve(process.env.NEON_DSH_DATA_DIR), 'dsh-home')
+  const standaloneHome = envObj.NEON_DSH_DATA_DIR
+    ? path.join(path.resolve(envObj.NEON_DSH_DATA_DIR), 'dsh-home')
     : ''
   const credentialFileNames = ['.workbuddy-pool.cn.json', '.trae-auth.cn.json', '.credentials.yaml']
   const homeHasConnectorMarker = (home) => {
@@ -639,21 +697,21 @@ async function main() {
   if (!connectorHomeForRun && standaloneHome && isDir(standaloneHome)) connectorHomeForRun = standaloneHome
 
   const homeDsh = path.join(os.homedir(), '.dsh')
-  const dshHomeForKeys = process.env.DSH_HOME ? path.resolve(process.env.DSH_HOME) : homeDsh
+  const dshHomeForKeys = envObj.DSH_HOME ? path.resolve(envObj.DSH_HOME) : homeDsh
   // custom-api channels keep their key in the same DSH home the MCP server writes
   // (<DSH_HOME>/.env): desktop ~/.dsh when it exists, else the plugin's standalone home.
   const customApiHome = (() => {
-    const envHome = String(process.env.DSH_HOME || '').trim()
+    const envHome = String(envObj.DSH_HOME || '').trim()
     if (envHome) return path.resolve(envHome)
-    const explicit = String(args.desktophome || process.env.NEON_DSH_DESKTOP_HOME || '').trim()
+    const explicit = String(args.desktophome || envObj.NEON_DSH_DESKTOP_HOME || '').trim()
     if (explicit && isDir(path.resolve(explicit))) return path.resolve(explicit)
     if (isDir(homeDsh)) return homeDsh
     if (standaloneHome && isDir(standaloneHome)) return standaloneHome
     return homeDsh
   })()
 
-  const envKey = typeof process.env.DEEPSEEK_API_KEY === 'string' ? process.env.DEEPSEEK_API_KEY.trim() : ''
-  if (process.env.DEEPSEEK_API_KEY !== undefined && envKey === '') delete process.env.DEEPSEEK_API_KEY
+  const envKey = typeof envObj.DEEPSEEK_API_KEY === 'string' ? envObj.DEEPSEEK_API_KEY.trim() : ''
+  if (envObj.DEEPSEEK_API_KEY !== undefined && envKey === '') delete envObj.DEEPSEEK_API_KEY
   const keyFileHasKey = (file) => {
     try {
       if (!isFile(file)) return false
@@ -685,7 +743,7 @@ async function main() {
     if (String(ch.kind || '') === 'custom-api') {
       const envName = String(ch.apiKeyEnv || '').trim()
       if (!envName) return false
-      const fromProcess = typeof process.env[envName] === 'string' ? process.env[envName].trim() : ''
+      const fromProcess = typeof envObj[envName] === 'string' ? envObj[envName].trim() : ''
       if (fromProcess) return true
       return envFileHasVar(path.join(customApiHome, '.env'), envName)
         || envFileHasVar(path.join(workDir, '.env'), envName)
@@ -757,11 +815,11 @@ async function main() {
       fail('Desktop home not found: ' + desktopHome
         + ' (expected profiles/desktop, a credential file, or ' + (standaloneHome || '<NEON_DSH_DATA_DIR>/dsh-home') + ')')
     }
-    process.env.DSH_HOME = connectorHomeForRun
+    envObj.DSH_HOME = connectorHomeForRun
   }
   // custom-api: DSH resolves `apiKeyEnv` itself, so point it at the home that holds the key.
-  if (kind === 'custom-api' && !process.env.DSH_HOME && customApiHome) {
-    process.env.DSH_HOME = customApiHome
+  if (kind === 'custom-api' && !envObj.DSH_HOME && customApiHome) {
+    envObj.DSH_HOME = customApiHome
   }
 
   let overlay = path.join(routesDir, route + '.yml')
@@ -825,7 +883,7 @@ async function main() {
             )
             const body = blockWithName(block.lines, toFileUrl(entry)).join('\n')
             fs.writeFileSync(overrideFile, body + '\n', 'utf8')
-            CLEANUP_FILES.push(overrideFile)
+            cleanupFiles.push(overrideFile)
             patches.push(overrideFile)
           }
         }
@@ -843,7 +901,7 @@ async function main() {
       + '\n    model: ' + yamlSingleQuote(model) + '\n'
     if (thinkingEffort) modelYaml += '    reasoningEffort: ' + yamlSingleQuote(thinkingEffort) + '\n'
     fs.writeFileSync(modelOverlay, modelYaml, 'utf8')
-    CLEANUP_FILES.push(modelOverlay)
+    cleanupFiles.push(modelOverlay)
     patches.push(modelOverlay)
   } else if (thinkingEffort) {
     fail('ThinkingEffort requires -Model (the model overlay rebuilds the whole agent-default-model config).')
@@ -859,28 +917,25 @@ async function main() {
   dshArgs.push('-')
 
   if (dryRun) {
-    try {
-      printJson({
-        ok: true,
-        dryRun: true,
-        route,
-        provider,
-        kind,
-        model,
-        thinkingEffort,
-        hasApiKey: hasKey,
-        dshHome: process.env.DSH_HOME || dshHomeForKeys,
-        dshBin,
-        routesDir,
-        logDir,
-        workDir,
-        command: 'node ' + dshArgs.join(' '),
-        taskPreview: fullTask.slice(0, Math.min(300, fullTask.length)),
-      })
-    } finally {
-      cleanupTemp()
+    // A dry run never touches the worktree, so skip the full-repo `git status`
+    // entirely (it is the most expensive step on large repos).
+    return {
+      ok: true,
+      dryRun: true,
+      route,
+      provider,
+      kind,
+      model,
+      thinkingEffort,
+      hasApiKey: hasKey,
+      dshHome: envObj.DSH_HOME || dshHomeForKeys,
+      dshBin,
+      routesDir,
+      logDir,
+      workDir,
+      command: 'node ' + dshArgs.join(' '),
+      taskPreview: fullTask.slice(0, Math.min(300, fullTask.length)),
     }
-    return 0
   }
 
   // ---------- git baseline ----------
@@ -901,6 +956,15 @@ async function main() {
     lastEventAtMs: 0,
     updatedAtMs: startedMs,
     bytes: 0,
+  }
+  // Publish every progress tick to both the legacy status file and the optional
+  // in-process hook. The hook is best-effort: a misbehaving observer must never
+  // break a run.
+  const emitProgress = (p) => {
+    writeWorkerStatus(statusFile, p)
+    if (typeof hookBag.onProgress === 'function') {
+      try { hookBag.onProgress({ ...p }) } catch { /* ignore hook errors */ }
+    }
   }
   let stderrTailBuffer = ''
   let stderrFd = null
@@ -928,7 +992,7 @@ async function main() {
       const detail = control.killMessage ? control.killMessage.slice(0, 120) : ''
       progress.lastEvent = '终止：' + control.killReason + (detail ? '（' + detail + '）' : '')
       touchActivity(progress, 'event')
-      writeWorkerStatus(statusFile, progress)
+      emitProgress(progress)
       terminateChild(false)
     },
   }
@@ -963,36 +1027,44 @@ async function main() {
     if (first) {
       progress.lastEvent = '收到 ' + name + '，终止 dsh 并保留已完成改动...'
       touchActivity(progress, 'event')
-      writeWorkerStatus(statusFile, progress)
+      emitProgress(progress)
     }
     // Second signal: stop being polite.
     terminateChild(!first)
   }
 
+  // In-process cancellation: an AbortSignal replaces the CLI's process-level
+  // SIGINT/SIGTERM listeners. It is registered for the duration of this run and
+  // removed in `finally` so a long-lived host process leaks no listeners.
+  const abortRun = () => onTerminationSignal('SIGINT')
+  if (signal) {
+    signalListener = abortRun
+    if (signal.aborted) abortRun()
+    else signal.addEventListener('abort', signalListener)
+  }
+
   try {
     try { stderrFd = fs.openSync(errFile, 'w') } catch { stderrFd = null }
-    writeWorkerStatus(statusFile, progress)
+    emitProgress(progress)
 
     watchdog = createWorkerWatchdog({
-      timeoutMs: numArg(args.timeoutms, envNumber('NEON_DSH_WORKER_TIMEOUT_MS', WATCHDOG_DEFAULTS.timeoutMs)),
-      softDeadlineMs: numArg(args.softdeadlinems, envNumber('NEON_DSH_WORKER_SOFT_DEADLINE_MS', WATCHDOG_DEFAULTS.softDeadlineMs)),
-      graceExtensionMs: numArg(args.graceextensionms, envNumber('NEON_DSH_WORKER_GRACE_MS', WATCHDOG_DEFAULTS.graceExtensionMs)),
-      stallTimeoutMs: numArg(args.stalltimeoutms, envNumber('NEON_DSH_WORKER_STALL_TIMEOUT_MS', WATCHDOG_DEFAULTS.stallTimeoutMs)),
-      maxToolCalls: numArg(args.maxtoolcalls, envNumber('NEON_DSH_WORKER_MAX_TOOL_CALLS', WATCHDOG_DEFAULTS.maxToolCalls)),
+      timeoutMs: numArg(args.timeoutms, envNumber('NEON_DSH_WORKER_TIMEOUT_MS', WATCHDOG_DEFAULTS.timeoutMs, envObj)),
+      softDeadlineMs: numArg(args.softdeadlinems, envNumber('NEON_DSH_WORKER_SOFT_DEADLINE_MS', WATCHDOG_DEFAULTS.softDeadlineMs, envObj)),
+      graceExtensionMs: numArg(args.graceextensionms, envNumber('NEON_DSH_WORKER_GRACE_MS', WATCHDOG_DEFAULTS.graceExtensionMs, envObj)),
+      stallTimeoutMs: numArg(args.stalltimeoutms, envNumber('NEON_DSH_WORKER_STALL_TIMEOUT_MS', WATCHDOG_DEFAULTS.stallTimeoutMs, envObj)),
+      maxToolCalls: numArg(args.maxtoolcalls, envNumber('NEON_DSH_WORKER_MAX_TOOL_CALLS', WATCHDOG_DEFAULTS.maxToolCalls, envObj)),
       onSoftDeadline: ({ remainingMs, active }) => {
         const seconds = Math.max(0, Math.round(toNumberOr(remainingMs, 0) / 1000))
         progress.lastEvent = '软截止：剩余约 ' + seconds + ' 秒'
           + (active ? '，检测到活跃输出，允许宽限' : '，无活跃输出')
         touchActivity(progress, 'event')
-        writeWorkerStatus(statusFile, progress)
+        emitProgress(progress)
       },
       onKill: (info) => {
         control.kill(info && info.reason, info && info.message)
       },
     })
     watchdog.start()
-    process.on('SIGINT', onTerminationSignal)
-    process.on('SIGTERM', onTerminationSignal)
 
     const exitCode = await runDshProcess({
       dshArgs,
@@ -1000,9 +1072,10 @@ async function main() {
       workDir,
       lines,
       progress,
-      statusFile,
+      emitProgress,
       control,
       watchdog,
+      env: envObj,
       writeStderr: (chunk) => {
         stderrTailBuffer += chunk
         if (stderrTailBuffer.length > 512 * 1024) stderrTailBuffer = stderrTailBuffer.slice(-256 * 1024)
@@ -1013,7 +1086,7 @@ async function main() {
     })
 
     if (!progress.lastEvent) progress.lastEvent = 'worker 已退出'
-    writeWorkerStatus(statusFile, progress)
+    emitProgress(progress)
 
     // Kept for the report; `stop()` (in `finally`) also returns the pre-stop state.
     const watchdogState = watchdog ? watchdog.getState() : null
@@ -1084,7 +1157,7 @@ async function main() {
     const partialWorkRecovered = changed.length > 0
     const killClass = control.killSource === 'watchdog' ? classifyWatchdogKill(control.killReason) : ''
 
-    printJson({
+    return {
       ok: exitCode === 0 && !control.interrupted,
       exitCode,
       durationMs: Math.round(Date.now() - startedMs),
@@ -1112,15 +1185,16 @@ async function main() {
       // instead of treating the run as "nothing happened".
       partialWorkRecovered,
       watchdog: watchdogState,
-    })
-    return 0
+    }
   } finally {
     if (watchdog) {
       try { watchdog.stop() } catch { /* ignore */ }
       watchdog = null
     }
-    try { process.removeListener('SIGINT', onTerminationSignal) } catch { /* ignore */ }
-    try { process.removeListener('SIGTERM', onTerminationSignal) } catch { /* ignore */ }
+    if (signal && signalListener) {
+      try { signal.removeEventListener('abort', signalListener) } catch { /* ignore */ }
+      signalListener = null
+    }
     if (forceKillTimer !== null) {
       try { clearTimeout(forceKillTimer) } catch { /* ignore */ }
       forceKillTimer = null
@@ -1128,8 +1202,12 @@ async function main() {
     if (stderrFd !== null) {
       try { fs.closeSync(stderrFd) } catch { /* ignore */ }
     }
-    cleanupTemp()
+    cleanupTemp(cleanupFiles)
   }
+} finally {
+  // Early validation failures (before the run try) must not leak temp overlays.
+  cleanupTemp(cleanupFiles)
+}
 }
 
 function formatStamp(date) {
@@ -1144,7 +1222,7 @@ function formatStamp(date) {
 // ---------------------------------------------------------------------------
 
 function runDshProcess({
-  dshArgs, fullTask, workDir, lines, progress, statusFile, writeStderr, control, watchdog,
+  dshArgs, fullTask, workDir, lines, progress, emitProgress, writeStderr, control, watchdog, env: childEnv,
 }) {
   return new Promise((resolve) => {
     let child = null
@@ -1152,7 +1230,7 @@ function runDshProcess({
       child = spawn(process.execPath, dshArgs, {
         cwd: workDir,
         stdio: ['pipe', 'pipe', 'pipe'],
-        env: process.env,
+        env: childEnv || process.env,
         windowsHide: true,
       })
     } catch (err) {
@@ -1185,8 +1263,8 @@ function runDshProcess({
         // Enforce the budget immediately instead of waiting for the next poll.
         watchdog.check()
       }
-      // `writeWorkerStatus` is a no-op without `--status-file`.
-      writeWorkerStatus(statusFile, progress)
+      // Publishes to both the status file and the in-process progress hook.
+      if (typeof emitProgress === 'function') emitProgress(progress)
     }
 
     const settle = (code) => {
@@ -1242,12 +1320,75 @@ function runDshProcess({
   })
 }
 
-main()
-  .then((code) => {
-    process.exitCode = typeof code === 'number' ? code : 0
-  })
-  .catch((err) => {
-    cleanupTemp()
-    printJson({ ok: false, error: String((err && err.stack) || err) })
-    process.exitCode = 1
-  })
+// ---------------------------------------------------------------------------
+// CLI entry — ONLY when executed as the main module. `server.mjs` imports
+// `runDshWorker` and must never inherit argv parsing, signal listeners or an
+// exit: that is what turns the old three-hop spawn chain into a two-hop one.
+// ---------------------------------------------------------------------------
+
+function isMainModule() {
+  return path.resolve(process.argv[1] || '') === fileURLToPath(import.meta.url)
+}
+
+function cliOptions(args) {
+  const out = {}
+  for (const key of RUN_DSH_WORKER_OPTION_KEYS) {
+    const value = args[key.toLowerCase()]
+    if (value !== undefined) out[key] = value
+  }
+  return out
+}
+
+// A repeatable abort source for the CLI: a first SIGINT asks the worker to stop
+// gracefully, a second one escalates to a hard kill. A real AbortController only
+// dispatches `abort` once, so the CLI wires a tiny EventTarget-compatible adapter.
+function createCliAbortSource() {
+  const listeners = new Set()
+  return {
+    aborted: false,
+    addEventListener(type, fn) { if (type === 'abort') listeners.add(fn) },
+    removeEventListener(type, fn) { listeners.delete(fn) },
+    abort() {
+      this.aborted = true
+      for (const fn of [...listeners]) {
+        try { fn() } catch { /* ignore */ }
+      }
+    },
+  }
+}
+
+async function main() {
+  const args = parseArgs(process.argv.slice(2))
+  if (args.help || args.h) {
+    printUsage()
+    return 0
+  }
+  const controller = createCliAbortSource()
+  const onSigint = () => controller.abort()
+  process.on('SIGINT', onSigint)
+  process.on('SIGTERM', onSigint)
+  try {
+    const report = await runDshWorker(cliOptions(args), { signal: controller })
+    printJson(report)
+    return 0
+  } finally {
+    try { process.removeListener('SIGINT', onSigint) } catch { /* ignore */ }
+    try { process.removeListener('SIGTERM', onSigint) } catch { /* ignore */ }
+  }
+}
+
+if (isMainModule()) {
+  main()
+    .then((code) => {
+      process.exitCode = typeof code === 'number' ? code : 0
+    })
+    .catch((err) => {
+      if (err instanceof WorkerAbortError) {
+        printJson({ ok: false, error: String(err.message) })
+        process.exitCode = err.exitCode
+      } else {
+        printJson({ ok: false, error: String((err && err.stack) || err) })
+        process.exitCode = 1
+      }
+    })
+}

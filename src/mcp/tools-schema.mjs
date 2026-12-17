@@ -40,10 +40,40 @@ export function createTools({
   }
   const verifyPropertySchemas = {
     verifyCmd: {
-      description: '宿主侧验证命令（在宿主进程执行，绕开 worker 沙箱的 spawn EPERM）：runHostVerification 的入参，字符串或字符串数组。',
+      description: '宿主侧验证命令（在宿主进程执行，绕开 worker 沙箱的 spawn EPERM）：runHostVerification 的入参。支持字符串（走 shell）、字符串数组，或参数化命令对象 { argv: [...] } / { cmd: [...] }（数组形式走 shell:false，不经过 shell 解析）。',
       anyOf: [
         { type: 'string' },
-        { type: 'array', items: { type: 'string' }, minItems: 1 },
+        {
+          type: 'array',
+          items: {
+            anyOf: [
+              { type: 'string' },
+              {
+                type: 'object',
+                properties: {
+                  cmd: { anyOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }] },
+                  argv: { type: 'array', items: { type: 'string' }, minItems: 1 },
+                  cwd: { type: 'string' },
+                  timeoutMs: { type: 'integer', minimum: 0 },
+                  continueOnError: { type: 'boolean' },
+                },
+                additionalProperties: true,
+              },
+            ],
+          },
+          minItems: 1,
+        },
+        {
+          type: 'object',
+          properties: {
+            cmd: { anyOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }] },
+            argv: { type: 'array', items: { type: 'string' }, minItems: 1 },
+            cwd: { type: 'string' },
+            timeoutMs: { type: 'integer', minimum: 0 },
+            continueOnError: { type: 'boolean' },
+          },
+          additionalProperties: true,
+        },
       ],
     },
     verifyTimeoutMs: {

@@ -12,6 +12,12 @@ import readline from 'node:readline'
 import { fileURLToPath } from 'node:url'
 import { createRouteHealthTracker } from '../src/routes/health-cooldown.mjs'
 import { createConnectorUpdater } from '../src/routes/connector-updater.mjs'
+import {
+  getGlobalConcurrencyGate,
+  resetGlobalConcurrencyGate,
+  createAttemptBudget,
+  DEFAULT_MAX_TOTAL_ATTEMPTS,
+} from '../src/worker/concurrency-gate.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const pluginRoot = path.resolve(__dirname, '..')
@@ -337,6 +343,45 @@ function testCooldownUnit() {
   console.log('[OK] 2. Route cooldown tiers, shouldSkipRoute, selectHealthyCandidate & clearRouteCooldown verified')
 }
 
+// Cross-module wiring check for the global concurrency gate + unified attempt budget.
+// This asserts behaviour/contracts across server.mjs + dispatcher.mjs + tool-router.mjs by text
+// (semantic anchors — function bodies / call sites), NOT by line order or neighbouring branches,
+// so reordering unrelated code no longer breaks the architecture suite.
+function testConcurrencyWiring() {
+  const serverSrc = fs.readFileSync(serverPath, 'utf8')
+  const dispatcherSrc = fs.readFileSync(path.join(pluginRoot, 'src', 'worker', 'dispatcher.mjs'), 'utf8')
+  const routerSrc = fs.readFileSync(path.join(pluginRoot, 'src', 'mcp', 'tool-router.mjs'), 'utf8')
+
+  assert(serverSrc.includes("import { getGlobalConcurrencyGate, createAttemptBudget } from './src/worker/concurrency-gate.mjs'"), 'server imports concurrency gate helpers')
+  assert(/getGlobalConcurrencyGate\(\)\.run\(/.test(serverSrc), 'server wraps real dispatch in the global gate')
+  assert(/createAttemptBudget\(\{ maxTotalAttempts: 4 \}\)/.test(serverSrc), 'server creates a per-dispatch unified budget')
+  assert(/runVerifyAndAutoFix\(\{[\s\S]*?attemptBudget/.test(serverSrc), 'server shares budget with verify auto-fix')
+  assert(/maybeResumeTimeout\(\{[\s\S]*?attemptBudget/.test(serverSrc), 'server shares budget with timeout resume')
+  assert(/runTimeoutAutoResume\(\{[\s\S]*?attemptBudget/.test(dispatcherSrc), 'dispatcher forwards budget to timeout resume')
+  assert(/verifyCmd\.argv/.test(dispatcherSrc) && /verifyCmd\.argv/.test(routerSrc), 'both hasVerifyCommand variants accept { argv }')
+
+  // Behavioural (not textual): the shared gate really caps concurrent work, and the budget really
+  // caps total attempts across both kinds.
+  const prev = process.env.NEON_DSH_MAX_CONCURRENCY
+  try {
+    process.env.NEON_DSH_MAX_CONCURRENCY = '2'
+    const gate = resetGlobalConcurrencyGate(2)
+    assert(gate.getStats().maxConcurrency === 2, 'global gate honours the configured ceiling')
+    assert(getGlobalConcurrencyGate() === gate, 'getGlobalConcurrencyGate returns the shared instance')
+    const budget = createAttemptBudget()
+    assert(budget.maxTotalAttempts === DEFAULT_MAX_TOTAL_ATTEMPTS, 'default total budget is 4')
+    for (let i = 0; i < 4; i += 1) assert(budget.consume(i % 2 ? 'auto_fix' : 'timeout_resume').allowed === true, 'budget grants 4 attempts')
+    assert(budget.consume('auto_fix').allowed === false, 'budget refuses the 5th attempt')
+    assert(budget.snapshot().breakdown.timeout_resume === 2 && budget.snapshot().breakdown.auto_fix === 2, 'breakdown splits 2 + 2')
+  } finally {
+    resetGlobalConcurrencyGate()
+    if (prev === undefined) delete process.env.NEON_DSH_MAX_CONCURRENCY
+    else process.env.NEON_DSH_MAX_CONCURRENCY = prev
+  }
+
+  console.log('[OK] 6. Global concurrency gate & unified attempt budget wiring verified')
+}
+
 function testInstallers() {
   const out = execFileSync(process.execPath, [installMjsPath, '--dry-run', '--json'], { encoding: 'utf8' })
   const res = JSON.parse(out.trim())
@@ -468,12 +513,14 @@ const unitOnly = cliArgs.has('--cooldown-unit-only') || cliArgs.has('--unit-only
 try {
   if (unitOnly) {
     testCooldownUnit()
+    testConcurrencyWiring()
     await testConnectorUpdater()
     console.log('\nUNIT TESTS PASSED!')
   } else {
     setupFixtures()
     await testPersistenceAndCooldown()
     testCooldownUnit()
+    testConcurrencyWiring()
     testInstallers()
     await testConnectorUpdater()
     console.log('\nALL ARCH TESTS PASSED!')

@@ -1,0 +1,24 @@
+{
+  "fingerprint": "bf78e17ed0e4575226d3b290abf4f462ffd9288c85244470a552260f4be32ae1",
+  "builtAt": "2026-12-17T04:12:36.328Z",
+  "bytes": 394896,
+  "files": [
+    "shell.html",
+    "styles.css",
+    "js/00-module-registry.js",
+    "js/01-state-bridge.js",
+    "js/02-dispatch.js",
+    "js/02b-usage-viz.js",
+    "js/02c-heavy-modes.js",
+    "js/02d-dispatch-render.js",
+    "js/03-accounts.js",
+    "js/03b-checkin-feedback.js",
+    "js/04-manage-tools.js",
+    "js/05-model-settings.js",
+    "js/06-custom-api.js",
+    "js/07-connectors-orchestration.js",
+    "js/07b-orch-presets.js",
+    "js/07c-connectors-list.js",
+    "js/08-init.js"
+  ]
+}

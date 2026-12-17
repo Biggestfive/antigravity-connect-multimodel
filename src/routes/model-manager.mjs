@@ -25,6 +25,35 @@ import fs from 'node:fs'
 import path from 'node:path'
 
 import { normalizeCustomApi } from '../custom-api/scanner.mjs'
+import {
+  withRoutesLock,
+  writeTextAtomic,
+} from './route-store.mjs'
+
+// withFileLock is async, but this manager's public write APIs are synchronous (server.mjs,
+// tool-router.mjs and provider-store.mjs call them without awaiting). Serialize writes in a
+// FIFO: each write runs synchronously inside the lock callback; concurrent callers queue their
+// write thunks behind it and the queue drains in later microtasks. This preserves the sync
+// return contract while still guaranteeing the lock is held for every write and release.
+const writeQueue = []
+let queueDraining = false
+
+function drainWriteQueue() {
+  if (queueDraining || writeQueue.length === 0) return
+  queueDraining = true
+  const job = writeQueue.shift()
+  withRoutesLock(job.routesDir, job.fn, job.options)
+    .catch((err) => { if (typeof job.onError === 'function') job.onError(err) })
+    .finally(() => {
+      queueDraining = false
+      drainWriteQueue()
+    })
+}
+
+function queueWrite(routesDir, fn, options) {
+  writeQueue.push({ routesDir, fn, options })
+  drainWriteQueue()
+}
 
 /**
  * Build the route model manager surface. `deps` carries the server-scope config and helpers
@@ -97,16 +126,16 @@ export function createRouteModelManager(deps = {}) {
         .filter((f) => f.startsWith(`${baseName}.`) && f.endsWith('.bak'))
         .sort()
         .reverse()
-      for (const old of baks.slice(10)) { try { fs.unlinkSync(path.join(backupDir, old)) } catch {} }
+      for (const old of baks.slice(10)) {
+        try { fs.unlinkSync(path.join(backupDir, old)) } catch { /* best effort */ }
+      }
       return target
-    } catch { return null }
+    } catch { return null } // backups are best effort
   }
 
   function writeChannelsFileAtomic(doc) {
     const text = JSON.stringify(doc, null, 2) + '\n'
-    const tmp = `${CHANNELS_FILE}.tmp-${process.pid}-${Date.now()}`
-    fs.writeFileSync(tmp, text, 'utf8')
-    fs.renameSync(tmp, CHANNELS_FILE)
+    queueWrite(ROUTES_DIR, () => writeTextAtomic(CHANNELS_FILE, text))
     return text
   }
 
@@ -186,11 +215,9 @@ export function createRouteModelManager(deps = {}) {
       const entry = findRouteEntryAst(doc, pluginId)
       if (!entry) return false
       entry.setIn(['config', 'generation', 'contextWindowTier'], target.contextWindow)
-      fs.writeFileSync(file, doc.toString(), 'utf8')
+      queueWrite(ROUTES_DIR, () => writeTextAtomic(file, doc.toString()))
       return true
-    } catch {
-      return false
-    }
+    } catch { return false }
   }
 
   // channels.json defaultModels channels: enable/disable is persisted as `disabledModels`, per-model
@@ -411,8 +438,10 @@ export function createRouteModelManager(deps = {}) {
         .filter((f) => f.startsWith(`${key}.yml.`) && f.endsWith('.bak'))
         .sort()
         .reverse()
-      for (const old of baks.slice(10)) { try { fs.unlinkSync(path.join(backupDir, old)) } catch {} }
-    } catch {}
+      for (const old of baks.slice(10)) {
+        try { fs.unlinkSync(path.join(backupDir, old)) } catch { /* best effort */ }
+      }
+    } catch { /* backups are best effort */ }
 
     const doc = yaml.parseDocument(fs.readFileSync(file, 'utf8'))
     const entry = findRouteEntryAst(doc, pluginId)
@@ -429,7 +458,7 @@ export function createRouteModelManager(deps = {}) {
       cleanIds = current && Array.isArray(current.items) ? current.items.map((n) => n && n.value).filter(Boolean) : []
     }
     const appliedSettings = applyYmlModelSettings(doc, region, settings)
-    fs.writeFileSync(file, doc.toString(), 'utf8')
+    queueWrite(ROUTES_DIR, () => writeTextAtomic(file, doc.toString()))
     return {
       ok: true,
       route: key,

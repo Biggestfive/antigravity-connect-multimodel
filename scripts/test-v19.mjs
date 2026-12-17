@@ -29,6 +29,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { createWorkerDispatcher } from '../src/worker/dispatcher.mjs'
+import { createToolRouter } from '../src/mcp/tool-router.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const pluginRoot = path.resolve(__dirname, '..')
@@ -65,6 +66,51 @@ function step(title) {
 // 1. static wiring in server.mjs
 // ---------------------------------------------------------------------------
 
+/**
+ * Pull the body of a named top-level `function name(...) { ... }` by brace matching instead of
+ * slicing between two neighbouring `if (name === '...')` lines. This keeps the assertions
+ * semantic: reordering unrelated branches in server.mjs no longer breaks the suite.
+ */
+function functionBodyOf(src, name) {
+  const match = src.match(new RegExp('(?:async\\s+)?function\\s+' + name + '\\s*\\('))
+  if (!match || match.index === undefined) return ''
+  // Skip the parameter list first (default params can contain `{}`, e.g. `opts = {}`).
+  const parenOpen = src.indexOf('(', match.index)
+  let parenDepth = 0
+  let parenEnd = -1
+  for (let i = parenOpen; i < src.length; i += 1) {
+    if (src[i] === '(') parenDepth += 1
+    else if (src[i] === ')') {
+      parenDepth -= 1
+      if (parenDepth === 0) { parenEnd = i; break }
+    }
+  }
+  if (parenEnd < 0) return ''
+  const open = src.indexOf('{', parenEnd)
+  if (open < 0) return ''
+  let depth = 0
+  let inString = null
+  let escaped = false
+  for (let i = open; i < src.length; i += 1) {
+    const ch = src[i]
+    if (inString) {
+      if (escaped) { escaped = false; continue }
+      if (ch === '\\') { escaped = true; continue }
+      if (ch === inString) inString = null
+      continue
+    }
+    if (ch === '"' || ch === "'" || ch === '`') { inString = ch; continue }
+    if (ch === '/' && src[i + 1] === '/') { while (i < src.length && src[i] !== '\n') i += 1; continue }
+    if (ch === '/' && src[i + 1] === '*') { const end = src.indexOf('*/', i + 2); i = end < 0 ? src.length : end + 1; continue }
+    if (ch === '{') depth += 1
+    else if (ch === '}') {
+      depth -= 1
+      if (depth === 0) return src.slice(open, i + 1)
+    }
+  }
+  return ''
+}
+
 function staticChecks() {
   step('1. server.mjs 接线（静态断言）')
   const src = fs.readFileSync(serverPath, 'utf8')
@@ -74,12 +120,18 @@ function staticChecks() {
     "import { runHostVerification, runVerifyAndAutoFix } from './src/worker/verifier.mjs'",
     "import { normalizePipelineSpec, runPipeline } from './src/jobs/pipeline-runner.mjs'",
     "import { loadPanelHtml } from './src/ui/panel-loader.mjs'",
+    "import { getGlobalConcurrencyGate, createAttemptBudget } from './src/worker/concurrency-gate.mjs'",
   ]
   for (const line of imports) {
     check(src.includes(line), '引入 ' + line.replace(/^import \{ /, '').replace(/ \} from.*$/, ''))
   }
+  check(/createQuotaSnapshotService[\s\S]{0,80}from '\.\/src\/quota\/quota-service\.mjs'/.test(src) || src.includes('  createQuotaSnapshotService,'), '引入 createQuotaSnapshotService')
 
   // -- watchdog --
+  const runWorkerBody = functionBodyOf(src, 'runWorker')
+  const runWorkerWithFallbackBody = functionBodyOf(src, 'runWorkerWithFallback')
+  check(runWorkerBody !== '', '可在 server.mjs 中定位 runWorker 函数体（按花括号而非行顺序）')
+  check(runWorkerWithFallbackBody !== '', '可在 server.mjs 中定位 runWorkerWithFallback 函数体')
   check(/const watchdogEnabled = !dryRun/.test(src), 'dryRun 时不启用 watchdog（watchdogEnabled = !dryRun）')
   for (const flag of ['TimeoutMs', 'StallTimeoutMs', 'SoftDeadlineMs', 'GraceExtensionMs', 'MaxToolCalls']) {
     check(src.includes(`pushValueArg('${flag}'`), `nodeWorker 透传 --${flag.replace(/([a-z0-9])([A-Z])/g, '$1-$2').toLowerCase()}`)
@@ -92,35 +144,39 @@ function staticChecks() {
   }
   check(src.includes('watchdog.recordActivity('), 'stdout/stderr 与 status file 进度喂给 watchdog')
 
-  const classifyStart = src.indexOf('function classifyFailoverError(')
-  const classifyEnd = src.indexOf('function classifyAccountExhaustion(')
-  const classifyBody = classifyStart >= 0 && classifyEnd > classifyStart
-    ? src.slice(classifyStart, classifyEnd)
-    : ''
+  const classifyBody = functionBodyOf(src, 'classifyFailoverError')
   check(
     classifyBody.includes("return 'stall_timeout'") && /stall_timeout/i.test(classifyBody),
-    'classifyFailoverError 识别 stall_timeout 并进入故障切换',
+    'classifyFailoverError（按函数名定位）识别 stall_timeout 并进入故障切换',
   )
 
   // -- host verification --
-  check(src.includes('runVerifyAndAutoFix({'), 'runWorkerWithFallback 调用 runVerifyAndAutoFix')
+  check(runWorkerWithFallbackBody.includes('runVerifyAndAutoFix({'), 'runWorkerWithFallback 调用 runVerifyAndAutoFix')
   check(src.includes('finalReport.verification') && src.includes('finalReport.fixRounds'), 'verification / fixRounds 写入 report')
   check(src.includes("'host verification failed'"), '验证失败时把 ok 置为 false 并写入 error')
 
-  // -- pipeline --
-  const pipelineStart = src.indexOf("if (name === 'multimodel_pipeline')")
-  const pipelineEnd = src.indexOf("if (name === 'deepseek_manage_models')")
-  const pipelineBlock = pipelineStart >= 0 && pipelineEnd > pipelineStart ? src.slice(pipelineStart, pipelineEnd) : ''
-  check(pipelineBlock !== '', 'callTool 实现 multimodel_pipeline')
-  check(pipelineBlock.includes('normalizePipelineSpec(args)'), 'pipeline spec 先经 normalizePipelineSpec 校验')
-  check(pipelineBlock.includes("kind: 'pipeline'"), '注册 kind: \'pipeline\' 的 live job')
+  // -- pipeline (now routed through src/mcp/tool-router.mjs) --
+  // The branch used to live in server.mjs's callHostTool(). Scan BOTH files so the assertion does
+  // not lock the pipeline wiring to a single file.
+  const routerSrc = fs.readFileSync(path.join(pluginRoot, 'src', 'mcp', 'tool-router.mjs'), 'utf8')
+  const pipelineSrc = src + routerSrc
+  check(pipelineSrc.includes("name === 'multimodel_pipeline'"), 'multimodel_pipeline 分支存在（server.mjs + tool-router.mjs）')
+  check(pipelineSrc.includes('normalizePipelineSpec(args)'), 'pipeline spec 先经 normalizePipelineSpec 校验')
+  check(pipelineSrc.includes("kind: 'pipeline'"), '注册 kind: \'pipeline\' 的 live job')
   for (const call of ['runSingle:', 'runParallel:', 'runVerify:']) {
-    check(pipelineBlock.includes(call), 'pipeline ' + call.replace(':', '') + ' 委托给宿主侧实现')
+    check(pipelineSrc.includes(call), 'pipeline ' + call.replace(':', '') + ' 委托给宿主侧实现')
   }
   for (const persistCall of ['storeJobResult(jobId, report)', 'finishJob(jobId,', 'persistJob(job, report)']) {
-    check(pipelineBlock.includes(persistCall), '完成后写入 ' + persistCall)
+    check(pipelineSrc.includes(persistCall), '完成后写入 ' + persistCall)
   }
-  check(pipelineBlock.includes('async: true'), '支持 async:true 立即返回 jobId')
+  check(pipelineSrc.includes('async: true'), '支持 async:true 立即返回 jobId')
+
+  // -- cross-module contract: all four formerly-hosted tools are answered by tool-router --
+  for (const tool of ['multimodel_pipeline', 'deepseek_manage_models', 'deepseek_accounts']) {
+    check(routerSrc.includes("'" + tool + "'"), `tool-router 覆盖宿主工具 ${tool}`)
+  }
+  check(!/function\s+callHostTool\s*\(/.test(src) && !/\bcallHostTool\s*,/.test(src), 'server.mjs 不再保留 callHostTool 后门实现/注入')
+  check(!/await\s+callHostTool\s*\(/.test(routerSrc) && !/^\s*callHostTool\s*,/m.test(routerSrc), 'tool-router.mjs 不再依赖 callHostTool 后门委派')
 
   // -- panel loader --
   check(src.includes('loadPanelHtml({'), 'readResource 改用 loadPanelHtml 装配面板')
@@ -138,12 +194,7 @@ function staticChecks() {
     check(typeof pkg.scripts?.[name] === 'string' && pkg.scripts[name].startsWith('node scripts/'), 'package.json 提供 npm run ' + name)
   }
 
-  // -- dispatcher hardening: thinking-effort clamp wiring --
-  const runWorkerStart = src.indexOf('async function runWorker(')
-  const runWorkerEnd = src.indexOf('// ---------- tools ----------')
-  const runWorkerBody = runWorkerStart >= 0 && runWorkerEnd > runWorkerStart
-    ? src.slice(runWorkerStart, runWorkerEnd)
-    : ''
+  // -- dispatcher hardening: thinking-effort clamp wiring (function-body based) --
   check(
     runWorkerBody.includes('clampThinkingEffortForRoute(route, model, thinkingEffort)'),
     'runWorker 在派单前调用 clampThinkingEffortForRoute',
@@ -160,6 +211,63 @@ function staticChecks() {
     /export \{[^}]*clampThinkingEffortForRoute[^}]*\}/.test(src),
     'server.mjs 导出 clampThinkingEffortForRoute',
   )
+
+  // -- global concurrency gate + unified attempt budget wiring --
+  check(
+    /getGlobalConcurrencyGate\(\)\.run\(/.test(runWorkerBody),
+    'runWorker 把真实子进程执行包入全局并发闸门 getGlobalConcurrencyGate().run(...)',
+  )
+  check(
+    runWorkerWithFallbackBody.includes('createAttemptBudget({ maxTotalAttempts: 4 })'),
+    'runWorkerWithFallback 为每次任务创建统一总预算（默认 4）',
+  )
+  check(
+    runWorkerWithFallbackBody.includes('attemptBudget') && runWorkerWithFallbackBody.includes('maybeResumeTimeout({'),
+    'runWorkerWithFallback 把 attemptBudget 传给超时接力',
+  )
+  check(
+    /runVerifyAndAutoFix\(\{[\s\S]*?attemptBudget/.test(runWorkerWithFallbackBody),
+    'runWorkerWithFallback 把 attemptBudget 传给 runVerifyAndAutoFix',
+  )
+  const dispatcherSrc = fs.readFileSync(path.join(pluginRoot, 'src', 'worker', 'dispatcher.mjs'), 'utf8')
+  check(
+    /runTimeoutAutoResume\(\{[\s\S]*?attemptBudget/.test(dispatcherSrc),
+    'dispatcher.maybeResumeTimeout 把 attemptBudget 传给 runTimeoutAutoResume',
+  )
+  check(
+    /function hasVerifyCommand\([^)]*\)[\s\S]*?verifyCmd\.argv/.test(dispatcherSrc),
+    'dispatcher.hasVerifyCommand 支持 { argv: [...] }',
+  )
+  check(
+    /function hasVerifyCommand\([^)]*\)[\s\S]*?Array\.isArray\(verifyCmd\.cmd\)/.test(dispatcherSrc),
+    'dispatcher.hasVerifyCommand 支持 { cmd: [...] }',
+  )
+  check(
+    /function hasVerifyCommand\([^)]*\)[\s\S]*?verifyCmd\.argv/.test(routerSrc),
+    'tool-router.hasVerifyCommand 支持 { argv: [...] }',
+  )
+  const schemaSrc = fs.readFileSync(path.join(pluginRoot, 'src', 'mcp', 'tools-schema.mjs'), 'utf8')
+  check(/verifyCmd[\s\S]{0,600}argv/.test(schemaSrc), 'tools-schema.verifyCmd 描述涵盖 { argv } 参数化命令')
+
+  // -- state persistence wiring --
+  check(
+    /createRouteHealthTracker\(\{[\s\S]*?persistPath:\s*path\.join\(DATA_DIR, 'route-health\.json'\)/.test(src),
+    'ROUTE_HEALTH 接线 persistPath（<DATA_DIR>/route-health.json）',
+  )
+  check(
+    /createQuotaSnapshotService\(\{[\s\S]*?cachePath:\s*path\.join\(DATA_DIR, 'quota-cache\.json'\)/.test(src),
+    '配额快照服务接线 cachePath（<DATA_DIR>/quota-cache.json）',
+  )
+
+  // -- cross-module behavioural probe: hasVerifyCommand must judge parameterized commands --
+  const router = createToolRouter({
+    newJobId: () => 'id',
+    ACTIVE_JOBS: new Map(),
+    JOB_RESULTS: new Map(),
+    listRoutes: () => [],
+    readPanelState: () => ({}),
+  })
+  check(typeof router.callTool === 'function', 'createToolRouter 暴露 callTool（工具层可实例化）')
 }
 
 // ---------------------------------------------------------------------------
@@ -248,6 +356,19 @@ async function dispatcherChecks() {
   check(traeMax.thinkingEffort === 'xhigh' && traeMax.clamped === true, 'trae/mimo-v2.6-flash 不接受 max → xhigh', JSON.stringify(traeMax))
   const traeMedium = clampThinkingEffortForRoute('trae', 'mimo-v2.6-flash', 'medium')
   check(traeMedium.thinkingEffort === 'medium' && traeMedium.clamped === false, 'trae 支持的 medium 原样保留')
+
+  step('2a2. hasVerifyCommand：字符串 / 数组 / { argv } / { cmd: [] } 参数化命令')
+  const { hasVerifyCommand } = makeDispatcher()
+  check(hasVerifyCommand(undefined) === false && hasVerifyCommand(null) === false, '未传 verifyCmd → false')
+  check(hasVerifyCommand('') === false && hasVerifyCommand('  ') === false, '空字符串 → false')
+  check(hasVerifyCommand('node --version') === true, '字符串命令 → true')
+  check(hasVerifyCommand(['node --version']) === true, '非空字符串数组 → true')
+  check(hasVerifyCommand([]) === false, '空数组 → false')
+  check(hasVerifyCommand({ argv: ['node', '--version'] }) === true, '{ argv: [...] } 参数化命令 → true')
+  check(hasVerifyCommand({ argv: [] }) === false, '{ argv: [] } 空数组 → false')
+  check(hasVerifyCommand({ cmd: ['node', '--version'] }) === true, '{ cmd: [...] } 参数化命令 → true')
+  check(hasVerifyCommand({ cmd: 'node --version' }) === true, '{ cmd: "..." } 仍受支持 → true')
+  check(hasVerifyCommand({ cmd: '' }) === false, '{ cmd: "" } 空字符串 → false')
 
   step('2b. buildFallbackCandidates：候选通道按自身元数据钳制')
   const candidates = buildFallbackCandidates({

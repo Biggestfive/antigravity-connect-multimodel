@@ -55,6 +55,7 @@ import {
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const pluginRoot = path.resolve(__dirname, '..')
 const serverPath = path.join(pluginRoot, 'server.mjs')
+const routerPath = path.join(pluginRoot, 'src', 'mcp', 'tool-router.mjs')
 
 const TRAE_AUTH_STORAGE_KEY = 'iCubeAuthInfo://icube.cloudide'
 
@@ -983,9 +984,16 @@ async function testPanelAndServerContract() {
   assert(qwIntl.loginUrl === 'https://www.qwenwork.ai/', 'loginUrl follows siteId')
   sandboxFor({ ok: true, launcher: 'powershell.exe' })({ route: 'qwenwork', siteId: 'intl', url: 'https://www.qwenwork.cn/sso' })
   assert(launched[2] === 'https://www.qwenwork.cn/sso', 'an explicit url still wins over siteId')
+  // Both action dispatchers (neon_dsh_state / deepseek_accounts) forward siteId into
+  // accountsOpenBrowser. They now live in src/mcp/tool-router.mjs, but scan server.mjs too so
+  // this assertion does not lock the branch to a single file if it is moved back.
+  const routerSource = fs.readFileSync(routerPath, 'utf8')
+  const forwarderPattern = /accountsOpenBrowser\(\{ route: args\.route, url: args\.url, siteId: args\.siteId \}\)/g
+  const forwarderCount = ((serverSource.match(forwarderPattern) || []).length)
+    + ((routerSource.match(forwarderPattern) || []).length)
   assert(
-    (serverSource.match(/accountsOpenBrowser\(\{ route: args\.route, url: args\.url, siteId: args\.siteId \}\)/g) || []).length === 2,
-    'both action dispatchers (neon_dsh_state / deepseek_accounts) forward siteId into accountsOpenBrowser',
+    forwarderCount === 2,
+    'both action dispatchers (neon_dsh_state / deepseek_accounts) forward siteId into accountsOpenBrowser (found ' + forwarderCount + ' across server.mjs + tool-router.mjs)',
   )
   ok('accountsOpenBrowser maps qwenwork to www.qwenwork.cn / www.qwenwork.ai by siteId')
 }

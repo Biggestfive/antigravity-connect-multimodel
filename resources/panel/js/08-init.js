@@ -4,6 +4,7 @@
 PanelModules.define('init', [
   'state-bridge',
   'dispatch',
+  'dispatch-render',
   'heavy-modes',
   'usage-viz',
   'accounts',
@@ -11,6 +12,7 @@ PanelModules.define('init', [
   'model-settings',
   'custom-api',
   'connectors-orchestration',
+  'connectors-list',
   'orch-presets',
 ], function (ctx) {
   'use strict';
@@ -40,10 +42,11 @@ PanelModules.define('init', [
   var runHere = dispatch.runHere;
   var refreshJobs = dispatch.refreshJobs;
   var refreshQuota = dispatch.refreshQuota;
-  var renderHistory = dispatch.renderHistory;
-  var renderUsageTable = dispatch.renderUsageTable;
-  var renderQuota = dispatch.renderQuota;
-  var renderQuotaViz = dispatch.renderQuotaViz;
+  var render = ctx['dispatch-render'];
+  var renderHistory = render.renderHistory;
+  var renderUsageTable = render.renderUsageTable;
+  var renderQuota = render.renderQuota;
+  var renderQuotaViz = render.renderQuotaViz;
   var renderRoutePills = dispatch.renderRoutePills;
   var heavyModes = ctx['heavy-modes'];
   var initHeavyModes = heavyModes.initHeavyModes;
@@ -71,8 +74,9 @@ PanelModules.define('init', [
   var addMgrManualModel = customApi.addMgrManualModel;
   var renderCpModelList = customApi.renderCpModelList;
   var orch = ctx['connectors-orchestration'];
-  var checkConnectors = orch.checkConnectors;
-  var updateConnectors = orch.updateConnectors;
+  var connList = ctx['connectors-list'];
+  var checkConnectors = connList.checkConnectors;
+  var updateConnectors = connList.updateConnectors;
   var refreshModels = orch.refreshModels;
   var syncRoutes = orch.syncRoutes;
   var loadOrchestration = orch.loadOrchestration;

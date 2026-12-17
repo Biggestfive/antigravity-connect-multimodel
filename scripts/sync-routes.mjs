@@ -27,6 +27,12 @@ import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
+import {
+  withRoutesLock,
+  writeTextAtomic,
+} from '../src/routes/route-store.mjs'
+import { writeJsonAtomic } from '../src/state/json-store.mjs'
+
 const __filename = fileURLToPath(import.meta.url)
 const __dirname = path.dirname(__filename)
 const BASE_DIR = path.resolve(__dirname, '..')
@@ -418,12 +424,21 @@ const FALLBACK_CHANNELS = [
   { route: 'account', displayName: 'DeepSeek 账号', provider: 'deepseek-account', kind: 'official', priority: 95, autoEligible: false },
 ]
 
-function main() {
+async function main() {
   const args = parseArgs(process.argv.slice(2))
   if (args.help || args.h) {
     printUsage()
     return 0
   }
+  // All route/channel writes happen while holding the cross-process routes lock, so a
+  // concurrent panel tool or another sync process cannot interleave a partial update.
+  const routesDirForLock = path.resolve(String(
+    args.routesdir || process.env.NEON_DSH_ROUTES || path.join(BASE_DIR, 'routes'),
+  ))
+  return withRoutesLock(routesDirForLock, () => runSync(args))
+}
+
+function runSync(args) {
 
   const dryRun = Boolean(args.dryrun)
   const discover = Boolean(args.discover)
@@ -522,7 +537,7 @@ function main() {
           version: regDoc && regDoc.version ? regDoc.version : 1,
           channels: channelList,
         }
-        fs.writeFileSync(regPath, JSON.stringify(out, null, 2) + '\n', 'utf8')
+        writeJsonAtomic(regPath, out)
       }
     }
 
@@ -679,11 +694,10 @@ function main() {
       }
     }
     if (discovered.length > 0 && !dryRun) {
-      fs.writeFileSync(
-        regPath,
-        JSON.stringify({ version: regDoc && regDoc.version ? regDoc.version : 1, channels: channelList }, null, 2) + '\n',
-        'utf8',
-      )
+      writeJsonAtomic(regPath, {
+        version: regDoc && regDoc.version ? regDoc.version : 1,
+        channels: channelList,
+      })
     }
   }
 
@@ -825,7 +839,7 @@ function writeRouteFile(routeFile, routeName, text, now) {
       }
     } catch { /* backups are best effort */ }
   }
-  fs.writeFileSync(routeFile, text, 'utf8')
+  writeTextAtomic(routeFile, text)
 }
 
 function fail(message) {
@@ -834,7 +848,7 @@ function fail(message) {
 }
 
 try {
-  process.exitCode = main()
+  process.exitCode = await main()
 } catch (err) {
   printJson({ ok: false, error: String((err && err.stack) || err) })
   process.exitCode = 1

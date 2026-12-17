@@ -16,6 +16,11 @@
 // resumes already done); user-facing round numbers in prompts, `onResume`
 // callbacks and `resumeHistory` are 1-based. `runTimeoutAutoResume` bridges the
 // two so a budget of 2 yields exactly two resumes (rounds 1 and 2).
+//
+// Optional shared attempt budget: pass `attemptBudget` (see
+// `createAttemptBudget` in ./concurrency-gate.mjs) to charge every resume to a
+// single total that verify auto-fix draws from too. Without it the engine keeps
+// its own 0..2 cap, i.e. behaviour is unchanged.
 // ---------------------------------------------------------------------------
 
 /** Hard cap for automatic timeout resumes, regardless of the requested value. */
@@ -23,6 +28,9 @@ export const MAX_AUTO_RESUME_ROUNDS = 2
 
 /** Maximum number of changed files listed in a resume prompt. */
 export const RESUME_PROMPT_FILE_LIMIT = 20
+
+/** Attempt-budget kind consumed by every timeout resume. */
+export const TIMEOUT_RESUME_ATTEMPT_KIND = 'timeout_resume'
 
 function toNonNegativeNumber(value, fallback) {
   const n = Number(value)
@@ -48,6 +56,21 @@ function errorMessage(error) {
   if (error === undefined || error === null) return null
   if (error instanceof Error) return error.message || error.name
   return String(error)
+}
+
+/**
+ * Charge one resume to the shared budget.
+ *
+ * Returns `{ tracked, allowed, lease }`: without a usable budget every attempt
+ * is allowed (the module's own round cap still applies). A budget that already
+ * reported `allowed: false` stops the hand-off loop.
+ */
+function consumeResumeAttempt(attemptBudget) {
+  if (!attemptBudget || typeof attemptBudget.consume !== 'function') {
+    return { tracked: false, allowed: true, lease: null }
+  }
+  const lease = attemptBudget.consume(TIMEOUT_RESUME_ATTEMPT_KIND)
+  return { tracked: true, allowed: Boolean(lease && lease.allowed === true), lease }
 }
 
 /** A stable identity for a changed entry (file path string or `{path}` object). */
@@ -192,7 +215,10 @@ export function buildTimeoutResumePrompt({
  * @param {number} [options.maxRounds=0] requested resume budget
  * @param {(request: {sessionId: string, task: string}) => Promise<object|undefined>} [options.resumeWorker]
  * @param {(info: {round: number, maxRounds: number, sessionId: string}) => void} [options.onResume]
- * @returns {Promise<{report: object, resumeRounds: number, resumeHistory: Array<{round: number, ok: boolean, durationMs: number, toolCalls: number, error: string|null}>}>}
+ * @param {{consume: (kind?: string) => {allowed?: boolean}}|null} [options.attemptBudget]
+ *   optional unified attempt budget shared with verify auto-fix; when it runs
+ *   dry the loop stops and `budgetExhausted` becomes `true`
+ * @returns {Promise<{report: object, resumeRounds: number, resumeHistory: Array<{round: number, ok: boolean, durationMs: number, toolCalls: number, error: string|null}>, budgetExhausted: boolean}>}
  */
 export async function runTimeoutAutoResume({
   input,
@@ -200,11 +226,13 @@ export async function runTimeoutAutoResume({
   maxRounds = 0,
   resumeWorker,
   onResume,
+  attemptBudget = null,
 } = {}) {
   const budget = clampAutoResumeRounds(maxRounds)
   const resumeHistory = []
   const mergedChanged = []
   const seen = new Set()
+  let budgetExhausted = false
 
   const collectChanges = (report) => {
     for (const item of changedArray(report)) {
@@ -229,6 +257,14 @@ export async function runTimeoutAutoResume({
         round: roundIndex,
         maxRounds: budget,
       })) break
+
+      const attempt = consumeResumeAttempt(attemptBudget)
+      if (!attempt.allowed) {
+        // Total attempt budget (timeout-resume + auto-fix) is spent: stop the
+        // hand-off chain instead of the two loops stacking to 2 + 3 runs.
+        budgetExhausted = true
+        break
+      }
 
       const round = roundIndex + 1
       const sessionId = sessionIdOf(report)
@@ -272,5 +308,5 @@ export async function runTimeoutAutoResume({
     }
   }
 
-  return { report, resumeRounds: resumeHistory.length, resumeHistory }
+  return { report, resumeRounds: resumeHistory.length, resumeHistory, budgetExhausted }
 }

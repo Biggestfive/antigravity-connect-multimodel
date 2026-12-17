@@ -19,6 +19,17 @@
 //       old 45 s guess still produced avoidable 429 piggy-backing in practice.
 //   * anything else (connection
 //       reset / 5xx / unknown)  -> 45 s (45000 ms). Cheap to retry, so park briefly.
+//
+// Persistence is opt-in: pass `persistPath` and the tracker survives a process restart
+// (a 402 park must not evaporate because `dsh` was restarted 3 s later, or the very first
+// dispatch after the restart burns another 10 s proving the account is still empty).
+// Without `persistPath` the tracker stays exactly what it always was: pure memory, fully
+// isolated, zero filesystem access. Writes go through `writeJsonAtomic` (temp file +
+// rename), reads through `readJsonSafe` (corrupt state is quarantined, never swallowed).
+
+import path from 'node:path'
+
+import { readJsonSafe, writeJsonAtomic } from '../state/json-store.mjs'
 
 /** Cooldown duration per (normalized) failure reason, in milliseconds. */
 export const DEFAULT_COOLDOWN_MS = Object.freeze({
@@ -151,6 +162,67 @@ function resolveTarget(route, model) {
   return { route: routeName, model: modelName }
 }
 
+/** Default structured warning sink for persistence failures (never throws). */
+function defaultPersistWarning(info) {
+  try {
+    console.error(`[route-health] ${JSON.stringify(info)}`)
+  } catch { /* console unavailable during shutdown */ }
+}
+
+/**
+ * Validate one persisted cooldown entry, dropping anything that cannot be trusted.
+ *
+ * The state file is written by us but read by a *different* process (possibly an older
+ * build, possibly a hand-edited file), so every field is re-validated instead of being
+ * spread into the live map: a bogus `untilMs` of `Infinity` would park a channel forever.
+ *
+ * @param {any} raw
+ * @param {number} now
+ * @returns {object|null} a normalized entry, or null when it must be discarded
+ */
+function sanitizePersistedEntry(raw, now) {
+  if (!raw || typeof raw !== 'object') return null
+  const route = normalizeRouteName(raw.route)
+  if (!route) return null
+  const model = normalizeModelName(raw.model)
+  const expectedKey = model ? `${route}/${model}` : route
+  const key = String(raw.key ?? '').trim()
+  if (key && key !== expectedKey) return null
+
+  const untilMs = Number(raw.untilMs)
+  if (!Number.isFinite(untilMs) || untilMs <= now) return null
+
+  const cooldownMs = Number(raw.cooldownMs)
+  const failures = Number(raw.failures)
+  const lastFailureMs = Number(raw.lastFailureMs)
+  const reason = String(raw.reason ?? '').trim().toLowerCase()
+  const resolvedCooldownMs = Number.isFinite(cooldownMs) && cooldownMs > 0
+    ? cooldownMs
+    : Math.max(1, untilMs - now)
+  const resolvedFailureMs = Number.isFinite(lastFailureMs) && lastFailureMs > 0
+    ? lastFailureMs
+    : Math.max(0, untilMs - resolvedCooldownMs)
+  let lastFailureAt = typeof raw.lastFailureAt === 'string' && raw.lastFailureAt
+    ? raw.lastFailureAt
+    : null
+  if (!lastFailureAt) {
+    try { lastFailureAt = new Date(resolvedFailureMs).toISOString() } catch { lastFailureAt = null }
+  }
+  return {
+    key: expectedKey,
+    route,
+    model: model || '',
+    level: model ? 'model' : 'route',
+    reason: reason || 'unknown',
+    untilMs,
+    cooldownMs: resolvedCooldownMs,
+    failures: Number.isFinite(failures) && failures > 0 ? Math.floor(failures) : 1,
+    lastDetail: raw.lastDetail === undefined ? null : raw.lastDetail,
+    lastFailureAt,
+    lastFailureMs: resolvedFailureMs,
+  }
+}
+
 /**
  * Create a route health / cooldown tracker.
  * @param {object} [options]
@@ -160,17 +232,54 @@ function resolveTarget(route, model) {
  *   Pass `SHARED_TRACKER_ID` when a module also wants the module level helpers
  *   (`shouldSkipRoute` / `selectHealthyCandidate` / `clearRouteCooldown`) to see the
  *   same cooldowns. Trackers sharing an id should also share `cooldownMsByReason`.
+ * @param {string} [options.persistPath] opt-in JSON state file. When set, unexpired
+ *   cooldowns are restored on creation and re-persisted after every mutation. When not
+ *   set the tracker never touches the filesystem (previous pure-memory behaviour).
+ * @param {(info: object) => void} [options.onPersistError] structured sink for restore /
+ *   write failures (default: one `console.error` JSON line). Persistence failures never
+ *   throw into the dispatch path.
  */
 export function createRouteHealthTracker({
   cooldownMsByReason = { ...DEFAULT_COOLDOWN_MS },
   maxEntries = DEFAULT_MAX_ENTRIES,
   trackerId = '',
+  persistPath = '',
+  onPersistError = null,
 } = {}) {
   const cooldowns = resolveState(trackerId)
   const cooldownConfig = { ...DEFAULT_COOLDOWN_MS, ...(cooldownMsByReason || {}) }
   const entryCap = Number.isFinite(Number(maxEntries)) && Number(maxEntries) > 0
     ? Math.floor(Number(maxEntries))
     : DEFAULT_MAX_ENTRIES
+  const persistTarget = String(persistPath ?? '').trim()
+    ? path.resolve(String(persistPath).trim())
+    : ''
+  const persistErrorHandler = typeof onPersistError === 'function'
+    ? onPersistError
+    : defaultPersistWarning
+  let lastPersistError = null
+
+  /** Report a persistence problem structurally; never let logging break a dispatch. */
+  function notePersistError(phase, err, extra) {
+    const structured = err && typeof err === 'object' && typeof err.event === 'string'
+    const info = {
+      event: 'route-health.persist-error',
+      phase,
+      persistPath: persistTarget || null,
+      code: (structured ? err.code : (err && err.code)) || null,
+      message: structured ? String(err.message || '') : String((err && err.message) || err || ''),
+      reason: (structured ? err.reason : (extra && extra.reason)) || null,
+      backupPath: (structured ? err.backupPath : null) || null,
+      at: new Date().toISOString(),
+    }
+    lastPersistError = info
+    try {
+      persistErrorHandler(info)
+    } catch {
+      defaultPersistWarning(info)
+    }
+    return info
+  }
 
   /** Case-insensitive config lookup so `Credit_402` in user config still applies. */
   function lookupConfig(key) {
@@ -228,6 +337,91 @@ export function createRouteHealthTracker({
       if (cooldowns.size <= entryCap) break
       cooldowns.delete(key)
     }
+  }
+
+  // -------------------------------------------------------------------------
+  // Optional persistence (only active when `persistPath` was passed).
+  // -------------------------------------------------------------------------
+
+  /** Current cooling entries in a JSON-safe shape; expired entries are pruned first. */
+  function collectPersistedEntries(now) {
+    const entries = []
+    for (const [key, entry] of [...cooldowns.entries()]) {
+      if (!entry || !Number.isFinite(entry.untilMs) || entry.untilMs <= now) {
+        cooldowns.delete(key)
+        continue
+      }
+      const parsed = parseCooldownKey(key)
+      const model = entry.model || parsed.model || ''
+      entries.push({
+        key,
+        route: entry.route || parsed.route,
+        model: model || '',
+        level: entry.level || (model ? 'model' : 'route'),
+        reason: entry.reason || 'unknown',
+        untilMs: entry.untilMs,
+        cooldownMs: Number.isFinite(entry.cooldownMs) ? entry.cooldownMs : null,
+        failures: Number.isFinite(entry.failures) ? entry.failures : 1,
+        lastDetail: entry.lastDetail === undefined ? null : entry.lastDetail,
+        lastFailureAt: entry.lastFailureAt || null,
+        lastFailureMs: Number.isFinite(entry.lastFailureMs) ? entry.lastFailureMs : null,
+      })
+    }
+    return entries
+  }
+
+  /**
+   * Persist the currently cooling entries. Never throws: a state file that cannot be
+   * written must degrade to the old in-memory-only behaviour, not break the dispatch.
+   * @param {number} [now]
+   * @returns {boolean} true when the file was written
+   */
+  function persistCooldowns(now = Date.now()) {
+    if (!persistTarget) return false
+    try {
+      const entries = collectPersistedEntries(now)
+      writeJsonAtomic(persistTarget, {
+        version: 1,
+        savedAt: new Date(now).toISOString(),
+        pid: process.pid,
+        entries,
+      })
+      lastPersistError = null
+      return true
+    } catch (err) {
+      notePersistError('write', err)
+      return false
+    }
+  }
+
+  /**
+   * Restore unexpired cooldowns written by a previous process (or a previous tracker).
+   * Entries that are already expired, malformed, or shorter than what this tracker
+   * already knows about are ignored.
+   * @returns {number} how many entries were adopted
+   */
+  function restoreCooldowns() {
+    if (!persistTarget) return 0
+    const payload = readJsonSafe(persistTarget, {
+      fallback: null,
+      onError: (info) => notePersistError('restore', info),
+    })
+    const list = Array.isArray(payload)
+      ? payload
+      : (payload && Array.isArray(payload.entries) ? payload.entries : [])
+    if (!list.length) return 0
+    const now = Date.now()
+    let restored = 0
+    for (const raw of list) {
+      const entry = sanitizePersistedEntry(raw, now)
+      if (!entry) continue
+      const existing = cooldowns.get(entry.key)
+      if (existing && Number.isFinite(existing.untilMs) && existing.untilMs >= entry.untilMs) continue
+      cooldowns.set(entry.key, entry)
+      restored += 1
+    }
+    if (restored) enforceCapacity(now)
+    return restored
   }
 
   /** Create / refresh one cooldown entry. Never shortens an already longer park. */
@@ -304,6 +498,7 @@ export function createRouteHealthTracker({
       if (!primary) primary = entry
     }
     enforceCapacity(now)
+    persistCooldowns(now)
     return {
       ...primary,
       remainingMs: Math.max(0, primary.untilMs - now),
@@ -326,6 +521,7 @@ export function createRouteHealthTracker({
     if (cooldowns.delete(target.route)) removed = true
     if (target.model) {
       if (cooldowns.delete(`${target.route}/${target.model}`)) removed = true
+      if (removed) persistCooldowns()
       return removed
     }
     for (const key of [...cooldowns.keys()]) {
@@ -334,6 +530,7 @@ export function createRouteHealthTracker({
         removed = true
       }
     }
+    if (removed) persistCooldowns()
     return removed
   }
 
@@ -352,6 +549,7 @@ export function createRouteHealthTracker({
     if (cooldowns.delete(target.route)) removed = true
     if (target.model) {
       if (cooldowns.delete(`${target.route}/${target.model}`)) removed = true
+      if (removed) persistCooldowns()
       return removed
     }
     for (const key of [...cooldowns.keys()]) {
@@ -360,6 +558,19 @@ export function createRouteHealthTracker({
         removed = true
       }
     }
+    if (removed) persistCooldowns()
+    return removed
+  }
+
+  /**
+   * Drop every cooldown this tracker sees (route + model level) and persist the empty set.
+   * Used by "reset everything" panel actions / tests; idempotent.
+   * @returns {number} how many entries were removed
+   */
+  function clearAll() {
+    const removed = cooldowns.size
+    cooldowns.clear()
+    persistCooldowns()
     return removed
   }
 
@@ -585,6 +796,10 @@ export function createRouteHealthTracker({
     return out
   }
 
+  // Load a previous run's park list before handing the tracker out, so the very first
+  // dispatch after a restart already respects it.
+  const restoredEntryCount = restoreCooldowns()
+
   return {
     // Backward compatible surface.
     markFailure,
@@ -597,6 +812,12 @@ export function createRouteHealthTracker({
     shouldSkipRoute,
     selectHealthyCandidate,
     clearRouteCooldown,
+    // Persistence surface (no-ops unless `persistPath` was supplied).
+    clearAll,
+    flush: () => persistCooldowns(),
+    persistPath: persistTarget || null,
+    restoredEntryCount,
+    lastPersistError: () => lastPersistError,
   }
 }
 

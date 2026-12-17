@@ -237,12 +237,16 @@ export function createWorkerDispatcher(deps = {}) {
     }
   }
 
-  /** True when a verify command was actually supplied (string, array, or { cmd } group). */
+  /** True when a verify command was actually supplied (string, array, or a `{ argv: [...] }` / `{ cmd: [...] }` parameterized command). */
   function hasVerifyCommand(verifyCmd) {
     if (verifyCmd === undefined || verifyCmd === null) return false
     if (Array.isArray(verifyCmd)) return verifyCmd.length > 0
     if (typeof verifyCmd === 'string') return verifyCmd.trim() !== ''
-    if (typeof verifyCmd === 'object') return typeof verifyCmd.cmd === 'string' && verifyCmd.cmd.trim() !== ''
+    if (typeof verifyCmd === 'object') {
+      if (Array.isArray(verifyCmd.argv)) return verifyCmd.argv.length > 0
+      if (Array.isArray(verifyCmd.cmd)) return verifyCmd.cmd.length > 0
+      return typeof verifyCmd.cmd === 'string' && verifyCmd.cmd.trim() !== ''
+    }
     return false
   }
 
@@ -280,8 +284,19 @@ export function createWorkerDispatcher(deps = {}) {
     if (inp.verifyCmd !== undefined && inp.verifyCmd !== null) {
       const list = Array.isArray(inp.verifyCmd) ? inp.verifyCmd : [inp.verifyCmd]
       for (const item of list) {
-        const cmd = typeof item === 'string' ? item : (item && typeof item.cmd === 'string' ? item.cmd : null)
-        if (cmd === null) return 'verifyCmd must be a string or a list of strings / verifyCmd 必须是字符串或字符串数组'
+        if (typeof item === 'string') continue
+        if (item && typeof item === 'object') {
+          // Parameterized command: { argv: [...] } or { cmd: [...] } (shell:false).
+          const argv = Array.isArray(item.argv) ? item.argv : (Array.isArray(item.cmd) ? item.cmd : null)
+          if (argv) {
+            if (argv.length === 0 || argv.every((v) => v === '' || v === null || v === undefined)) {
+              return 'verifyCmd command array must be non-empty / verifyCmd 命令数组不能为空'
+            }
+            continue
+          }
+          if (typeof item.cmd === 'string') continue
+        }
+        return 'verifyCmd must be a string, a command array, or { argv } / { cmd } / verifyCmd 必须是字符串、命令数组或 { argv } / { cmd }'
       }
     }
     return null
@@ -635,6 +650,8 @@ export function createWorkerDispatcher(deps = {}) {
    * @param {string} [options.jobId]
    * @param {string} [options.kind]
    * @param {() => object|null} [options.getLiveJob] live job accessor for progress labels
+   * @param {{consume: (kind?: string) => {allowed?: boolean}}|null} [options.attemptBudget]
+   *   unified attempt budget shared with verify auto-fix
    * @returns {Promise<{report: object, resumeRounds: number, resumeHistory: object[]}>}
    */
   async function maybeResumeTimeout({
@@ -644,6 +661,7 @@ export function createWorkerDispatcher(deps = {}) {
     jobId,
     kind = 'single',
     getLiveJob,
+    attemptBudget = null,
   } = {}) {
     const inp = (input && typeof input === 'object') ? input : {}
     const requestedRounds = inp.autoResumeOnTimeout
@@ -663,6 +681,7 @@ export function createWorkerDispatcher(deps = {}) {
       input: inp,
       initialReport: report,
       maxRounds: budget,
+      attemptBudget,
       onResume: ({ round, maxRounds }) => {
         const liveJob = typeof getLiveJob === 'function' ? getLiveJob() : null
         if (liveJob) liveJob.lastEvent = `硬超时自动接力收尾 (${round}/${maxRounds})`

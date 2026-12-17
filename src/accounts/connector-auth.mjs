@@ -15,6 +15,8 @@ import os from 'node:os'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 
+import { hardenFilePermissions } from './secret-store.mjs'
+
 /** CN billing base; matches the upstream `CN_BILLING_BASE`. */
 export const CN_BILLING_BASE = 'https://www.codebuddy.cn'
 /** Default international base (the desktop gateway); matches `GLOBAL_BILLING_BASE`. */
@@ -1523,7 +1525,7 @@ export function writeWorkbuddyVaultEntry({ dshHome, region = DEFAULT_REGION, acc
   // tmp + rename: a reader (the connector, a `dsh` dispatch) never sees a half-written file.
   const tmp = `${file}.${process.pid}-${Date.now()}.tmp`
   fs.writeFileSync(tmp, `${JSON.stringify(document, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 })
-  try { fs.chmodSync(tmp, 0o600) } catch {}
+  hardenFilePermissions(tmp)
   fs.renameSync(tmp, file)
 
   return {
@@ -2202,7 +2204,7 @@ function writeJsonDocumentFile(file, document, mode = 0o600) {
   fs.mkdirSync(path.dirname(target), { recursive: true, mode: 0o700 })
   const tmp = `${target}.${process.pid}-${Date.now()}.tmp`
   fs.writeFileSync(tmp, `${JSON.stringify(document, null, 2)}\n`, { encoding: 'utf8', mode })
-  try { fs.chmodSync(tmp, mode) } catch {}
+  hardenFilePermissions(tmp, { mode })
   fs.renameSync(tmp, target)
   return target
 }
