@@ -171,6 +171,88 @@
               </div>
             </div>
           </details>
+          <!-- 编排模式：默认「日常单兵」零配置；切到重型模式才展开对应配置（渐进式披露） -->
+          <section class="hm" id="heavy-modes-box" aria-label="编排模式">
+            <div class="hm-hd">
+              <span class="hm-title">编排模式</span>
+              <div class="seg seg--compact" role="radiogroup" aria-label="编排模式" id="heavyModePills">
+                <button class="seg-item" type="button" role="radio" aria-checked="true" data-mode="single">日常单兵</button>
+                <button class="seg-item" type="button" role="radio" aria-checked="false" data-mode="race">赛马 Race</button>
+                <button class="seg-item" type="button" role="radio" aria-checked="false" data-mode="review">审校闭环</button>
+                <button class="seg-item" type="button" role="radio" aria-checked="false" data-mode="dag">多模块 DAG</button>
+              </div>
+            </div>
+            <div class="hm-bd" id="heavyModePanel" hidden>
+              <p class="hint" id="heavyModeDesc"></p>
+
+              <!-- 赛马 Race：2–3 路候选 + 客观裁判 -->
+              <div class="hm-pane" id="heavyRacePane" hidden>
+                <div class="hm-lanes" id="heavyRaceLanes"></div>
+                <div class="hm-judge" id="heavyRaceJudge" role="status" aria-live="polite"></div>
+                <label class="check"><input type="checkbox" id="heavyAllowPaid"><span>允许付费通道参赛（allowPaidInRace）</span></label>
+                <p class="hint" id="heavyRaceGuard"></p>
+              </div>
+
+              <!-- 审校闭环：异构评审者 -->
+              <div class="hm-pane" id="heavyReviewPane" hidden>
+                <div class="hm-grid">
+                  <div class="field">
+                    <label class="field-label" for="heavyReviewRoute">评审通道 reviewRoute</label>
+                    <div class="select select--sm">
+                      <select id="heavyReviewRoute" aria-label="评审通道"></select>
+                      <svg class="select-caret" viewBox="0 0 12 12" aria-hidden="true"><path d="M3 4.5 6 7.5 9 4.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                    </div>
+                  </div>
+                  <div class="field">
+                    <label class="field-label" for="heavyReviewModel">评审模型 reviewModel</label>
+                    <div class="select select--sm">
+                      <select id="heavyReviewModel" aria-label="评审模型"></select>
+                      <svg class="select-caret" viewBox="0 0 12 12" aria-hidden="true"><path d="M3 4.5 6 7.5 9 4.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                    </div>
+                  </div>
+                  <div class="field">
+                    <label class="field-label" for="heavyReviewEffort">思考强度 reviewEffort</label>
+                    <div class="select select--sm">
+                      <select id="heavyReviewEffort" aria-label="评审思考强度"></select>
+                      <svg class="select-caret" viewBox="0 0 12 12" aria-hidden="true"><path d="M3 4.5 6 7.5 9 4.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                    </div>
+                  </div>
+                  <div class="field">
+                    <span class="field-label">最大返工轮数 reviewMaxRounds</span>
+                    <div class="seg seg--compact" role="radiogroup" aria-label="最大返工轮数" id="heavyReviewRounds">
+                      <button class="seg-item" type="button" role="radio" aria-checked="false" data-rounds="1">1 轮</button>
+                      <button class="seg-item" type="button" role="radio" aria-checked="true" data-rounds="2">2 轮</button>
+                      <button class="seg-item" type="button" role="radio" aria-checked="false" data-rounds="3">3 轮</button>
+                    </div>
+                  </div>
+                </div>
+                <div class="hm-judge" id="heavyReviewJudge" role="status" aria-live="polite"></div>
+                <p class="hint" id="heavyReviewHint"></p>
+              </div>
+
+              <!-- 多模块 DAG：只读共享契约 + 场景预设 -->
+              <div class="hm-pane" id="heavyDagPane" hidden>
+                <div class="field">
+                  <label class="field-label" for="heavyContractFile">只读共享契约 contractFile</label>
+                  <input class="input input--sm input--mono" id="heavyContractFile" type="text" placeholder="docs/api-contract.md" autocomplete="off" spellcheck="false">
+                  <p class="hint">阶段 prompt 自动注入「只读遵循」提示；越界写入会被判定违规。</p>
+                </div>
+                <div class="hm-presets">
+                  <button class="btn btn--xs" type="button" id="heavyDagPresetFanout" data-preset="fanout">前后端并行 + 验收</button>
+                  <button class="btn btn--xs" type="button" id="heavyDagPresetCleanup" data-preset="cleanup">实现 + 失败清理</button>
+                </div>
+                <div class="hm-topo" id="heavyDagTopology" aria-label="拓扑阶段预览"></div>
+              </div>
+
+              <div class="hm-ft">
+                <span class="hint" id="heavyModeSummary"></span>
+                <span class="sp"></span>
+                <button class="btn btn--xs" type="button" id="heavyCopyBtn">复制指令</button>
+                <button class="btn btn--xs btn--primary" type="button" id="heavySyncBtn">写入任务指令</button>
+              </div>
+              <pre class="code hm-preview" id="heavyModePreview"></pre>
+            </div>
+          </section>
           <div class="composer-feedback">
             <p class="hint" id="surfaceHint"></p>
             <div class="status-line" id="status" role="status" aria-live="polite"></div>

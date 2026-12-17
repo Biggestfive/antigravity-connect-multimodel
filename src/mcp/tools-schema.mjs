@@ -59,6 +59,90 @@ export function createTools({
     },
   }
 
+  // Best-of-N knobs. Shared by the parallel tool (multimodel_parallel / its deepseek_parallel alias)
+  // and by a multimodel_pipeline stage of kind='parallel', so the wording can never drift apart.
+  const racePropertySchemas = {
+    mode: {
+      type: 'string',
+      enum: ['partition', 'race'],
+      description: 'partition（默认）分工切片，全部成功方为成功；race = Best-of-N 竞跑同一任务，先过 verifyCmd 的分支胜出并回写，其余取消（强制 worktree）。',
+    },
+    allowPaidInRace: {
+      type: 'boolean',
+      description: '默认 false：race 仅限非官方低倍率通道；传 true 才放开官方付费（apikey/account）与高倍率模型。',
+    },
+  }
+
+  // One input schema object, two tool names: multimodel_parallel is the generic surface,
+  // deepseek_parallel stays as its backward-compatible alias (same object, no duplicated JSON).
+  const parallelInputSchema = {
+    type: 'object',
+    properties: {
+      defaultWorkDir: { type: 'string', description: 'Default absolute project directory applied to tasks that omit workDir.' },
+      maxConcurrency: { type: 'integer', description: 'Max concurrent subagents (1-8, default 4).' },
+      async: { type: 'boolean', description: 'Start the parallel batch asynchronously and return a batch jobId immediately; fetch the result with multimodel_jobs (action=wait/result/status).' },
+      isolate: {
+        type: 'string',
+        enum: ['shared', 'worktree'],
+        description: 'Workspace isolation mode for parallel subagents: shared (default, smart allowPaths attribution) or worktree (isolated git worktree per subagent). mode=race always forces worktree.',
+      },
+      ...racePropertySchemas,
+      // Top-level defaults for every subagent; a per-task value always wins.
+      ...watchdogPropertySchemas,
+      ...verifyPropertySchemas,
+      tasks: {
+        type: 'array',
+        minItems: 1,
+        maxItems: 8,
+        description: 'List of subagent tasks to execute in parallel.',
+        items: {
+          type: 'object',
+          properties: {
+            id: { type: 'string', description: 'Short identifier, e.g. backend, frontend, tests.' },
+            role: { type: 'string', description: 'Role label shown in reports/history, e.g. 后端专家 / 前端专家.' },
+            workDir: { type: 'string', description: 'Project directory (falls back to defaultWorkDir).' },
+            task: { type: 'string', description: 'Task brief for this subagent.' },
+            taskFile: { type: 'string', description: 'Path to task file; overrides task.' },
+            allowPaths: {
+              type: 'array',
+              items: { type: 'string' },
+              description: 'Exclusive writable file/dir paths for this subagent to prevent parallel edit conflicts.',
+            },
+            route: { type: 'string', description: 'Channel route id from routes/channels.json (or "auto").' },
+            model: { type: 'string', description: 'Model id for this subagent.' },
+            thinkingEffort: { type: 'string' },
+            contextWindow: { type: 'integer' },
+            sessionId: { type: 'string' },
+            dryRun: { type: 'boolean' },
+            noContract: { type: 'boolean' },
+            timeoutMs: { type: 'integer' },
+            fallback: {
+              type: 'array',
+              description: 'Ordered fallback channels for this subagent on 402/429/5xx errors before any tool call.',
+              items: {
+                type: 'object',
+                properties: {
+                  route: { type: 'string' },
+                  model: { type: 'string' },
+                  thinkingEffort: { type: 'string' },
+                  contextWindow: { type: 'integer' },
+                },
+                required: ['route'],
+                additionalProperties: true,
+              },
+            },
+            autoFallback: { type: 'boolean', description: 'Automatically switch to another non-official channel with an equivalent model on 402/429/5xx (default true).' },
+            ...watchdogPropertySchemas,
+            ...verifyPropertySchemas,
+          },
+          additionalProperties: false,
+        },
+      },
+    },
+    required: ['tasks'],
+    additionalProperties: false,
+  }
+
   return [
     {
       name: 'multimodel_panel',
@@ -184,80 +268,21 @@ export function createTools({
       },
     },
     {
+      name: 'multimodel_parallel',
+      description:
+        '跨通道/模型并发派单（最多 8，默认 partition 按 allowPaths 分工；mode="race" 为 Best-of-N 赛跑，先过 verifyCmd 胜出）。返回汇总结果与跨任务文件冲突检测；优先非官方通道（workbuddy/trae 等），避免 apikey/account。',
+      inputSchema: parallelInputSchema,
+    },
+    {
       name: 'deepseek_parallel',
       description:
-        'Dispatch multiple coding/research tasks concurrently across different routes and models (prefer workbuddy and trae; avoid apikey/account official balance unless explicitly requested). Returns an aggregated report with per-subagent results and cross-subagent file conflict detection.',
-      inputSchema: {
-        type: 'object',
-        properties: {
-          defaultWorkDir: { type: 'string', description: 'Default absolute project directory applied to tasks that omit workDir.' },
-          maxConcurrency: { type: 'integer', description: 'Max concurrent subagents (1-8, default 4).' },
-          async: { type: 'boolean', description: 'Start the parallel batch asynchronously and return a batch jobId immediately; fetch the result with multimodel_jobs (action=wait/result/status).' },
-          isolate: {
-            type: 'string',
-            enum: ['shared', 'worktree'],
-            description: 'Workspace isolation mode for parallel subagents: shared (default, smart allowPaths attribution) or worktree (isolated git worktree per subagent).',
-          },
-          // Top-level defaults for every subagent; a per-task value always wins.
-          ...watchdogPropertySchemas,
-          ...verifyPropertySchemas,
-          tasks: {
-            type: 'array',
-            minItems: 1,
-            maxItems: 8,
-            description: 'List of subagent tasks to execute in parallel.',
-            items: {
-              type: 'object',
-              properties: {
-                id: { type: 'string', description: 'Short identifier, e.g. backend, frontend, tests.' },
-                role: { type: 'string', description: 'Role label shown in reports/history, e.g. 后端专家 / 前端专家.' },
-                workDir: { type: 'string', description: 'Project directory (falls back to defaultWorkDir).' },
-                task: { type: 'string', description: 'Task brief for this subagent.' },
-                taskFile: { type: 'string', description: 'Path to task file; overrides task.' },
-                allowPaths: {
-                  type: 'array',
-                  items: { type: 'string' },
-                  description: 'Exclusive writable file/dir paths for this subagent to prevent parallel edit conflicts.',
-                },
-                route: { type: 'string', description: 'Channel route id from routes/channels.json (or "auto").' },
-                model: { type: 'string', description: 'Model id for this subagent.' },
-                thinkingEffort: { type: 'string' },
-                contextWindow: { type: 'integer' },
-                sessionId: { type: 'string' },
-                dryRun: { type: 'boolean' },
-                noContract: { type: 'boolean' },
-                timeoutMs: { type: 'integer' },
-                fallback: {
-                  type: 'array',
-                  description: 'Ordered fallback channels for this subagent on 402/429/5xx errors before any tool call.',
-                  items: {
-                    type: 'object',
-                    properties: {
-                      route: { type: 'string' },
-                      model: { type: 'string' },
-                      thinkingEffort: { type: 'string' },
-                      contextWindow: { type: 'integer' },
-                    },
-                    required: ['route'],
-                    additionalProperties: true,
-                  },
-                },
-                autoFallback: { type: 'boolean', description: 'Automatically switch to another non-official channel with an equivalent model on 402/429/5xx (default true).' },
-                ...watchdogPropertySchemas,
-                ...verifyPropertySchemas,
-              },
-              additionalProperties: false,
-            },
-          },
-        },
-        required: ['tasks'],
-        additionalProperties: false,
-      },
+        'multimodel_parallel 的兼容别名（参数与返回完全一致，新代码请用 multimodel_parallel）。',
+      inputSchema: parallelInputSchema,
     },
     {
       name: 'multimodel_pipeline',
       description:
-        'Run a multi-stage pipeline (single worker dispatch -> parallel batch -> host-side verification) inside ONE background job, so the main model does not have to babysit a sequence of dispatches. Each stage is kind=single (one worker, full fallback/watchdog/verification support), kind=parallel (a concurrent batch across subagents) or kind=verify (commands executed in the host process, bypassing the worker sandbox spawn EPERM). Later stages can reference earlier results with {{prev.final}} / {{prev.changed}} / {{stages.<id>.final}} placeholders. With async=true it returns a jobId immediately and the run is tracked by multimodel_jobs (status/result/wait/cancel).',
+        '在单个后台 job 内跑多阶段流水线：single（派 worker）/ parallel（并发批次）/ verify（宿主进程执行验证，绕开沙箱 spawn EPERM）。默认按数组顺序串行；声明 dependsOn 转 DAG 波次并发，when 控制条件分支，single 阶段可加 reviewBy 异构评审返工，contractFile 注入只读共享契约。支持 {{prev.final}} / {{stages.<id>.final}} 等占位符；async=true 立即返回 jobId，用 multimodel_jobs 跟进。',
       inputSchema: {
         type: 'object',
         properties: {
@@ -265,11 +290,12 @@ export function createTools({
           defaultWorkDir: { type: 'string', description: '阶段未指定 workDir 时使用的默认项目目录。' },
           stopOnFailure: { type: 'boolean', description: '任一阶段失败后是否短路后续阶段（默认 true）。' },
           async: { type: 'boolean', description: 'true：立即返回 jobId，用 multimodel_jobs action=wait/status/result/cancel 跟进；false（默认）：同步等待全部阶段结束并返回汇总。' },
+          contractFile: { type: 'string', description: '只读共享契约文件（如 docs/api-contract.md）：派单 prompt 自动注入只读遵循提示，阶段级可覆盖。' },
           stages: {
             type: 'array',
             minItems: 1,
             maxItems: 12,
-            description: '按顺序执行的阶段列表（1..12 项）。可用 {{prev.final}} / {{prev.changed}} / {{prev.ok}} / {{prev.error}} 或 {{stages.<id>.final}} 引用前面阶段的结果。',
+            description: '阶段列表（1..12）。默认顺序线性执行；任一阶段声明 dependsOn 即转 DAG 波次并发，用 when 控制条件；支持 {{prev.final}} / {{prev.changed}} / {{prev.ok}} / {{prev.error}} / {{stages.<id>.final}} 占位符。',
             items: {
               type: 'object',
               properties: {
@@ -297,7 +323,32 @@ export function createTools({
                   },
                 },
                 maxConcurrency: { type: 'integer', description: 'kind=parallel：并发上限（1-8，默认 4）。' },
-                isolate: { type: 'string', enum: ['shared', 'worktree'], description: 'kind=parallel：工作区隔离方式（默认 shared）。' },
+                isolate: { type: 'string', enum: ['shared', 'worktree'], description: 'kind=parallel：工作区隔离方式（默认 shared；mode=race 时强制 worktree）。' },
+                ...racePropertySchemas,
+                dependsOn: {
+                  type: 'array',
+                  maxItems: 12,
+                  items: { type: 'string' },
+                  description: '前置阶段 id 列表。任一阶段声明后整条流水线按 DAG 波次执行（依赖就绪即并发）；省略=依赖上一个阶段，[]=无依赖首波即跑；未知 id 或成环直接报错。',
+                },
+                when: {
+                  type: 'string',
+                  enum: ['always', 'on_success', 'on_failure'],
+                  description: '条件执行（默认 on_success）：on_success 前驱全成功才跑；on_failure 仅前驱有失败时跑（清理/回滚/失败报告）；always 无条件跑。',
+                },
+                reviewBy: {
+                  type: 'object',
+                  description: 'kind=single：异构评审闭环。执行者通过 verifyCmd 后派评审者审 diff，输出 JSON {"verdict":"PASS"|"REJECT","issues":["..."]}；REJECT 自动带同一 sessionId 返工并重验，最多 maxRounds 轮；解析失败降级放行并留 warning。',
+                  properties: {
+                    route: { type: 'string', description: '评审者通道 route id（建议与执行者不同通道）。' },
+                    model: { type: 'string', description: '评审者模型 id（勿与执行者同模型）。' },
+                    thinkingEffort: { type: 'string', description: '评审者思考强度（可选）。' },
+                    maxRounds: { type: 'integer', minimum: 1, maximum: 3, description: '最大评审轮数（默认 1，上限 3）。' },
+                  },
+                  required: ['route', 'model'],
+                  additionalProperties: false,
+                },
+                contractFile: { type: 'string', description: '该阶段只读共享契约文件（覆盖顶层）；kind=parallel 时注入每个子任务 prompt。' },
                 continueOnFailure: { type: 'boolean', description: '该阶段失败后是否仍继续后续阶段（默认 false）。' },
                 route: { type: 'string', description: 'kind=single：通道 route id（或 auto）。' },
                 model: { type: 'string', description: 'kind=single：模型 id。' },

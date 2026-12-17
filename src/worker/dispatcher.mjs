@@ -26,6 +26,9 @@ import {
   clampAutoResumeRounds,
   MAX_AUTO_RESUME_ROUNDS,
 } from './timeout-resume.mjs'
+// The read-only shared contract notice is owned by the pipeline engine (one source of truth for
+// the wording); the stage executors re-apply it so a direct dispatcher caller gets the same prompt.
+import { applySharedContract, contractIsOutOfScope } from '../jobs/pipeline-runner.mjs'
 
 export function createWorkerDispatcher(deps = {}) {
   const {
@@ -52,6 +55,9 @@ export function createWorkerDispatcher(deps = {}) {
     syncAndCleanupWorktree,
     attributeParallelChanges,
     quotaDeltaOf,
+    // Race mode stops the losing branches through the host job store; absent in unit tests that
+    // only exercise partition mode, so every call site re-checks it is a function.
+    cancelJobDeep,
   } = deps
 
   // ---------- per-dispatch overlay (context window) ----------
@@ -748,12 +754,60 @@ export function createWorkerDispatcher(deps = {}) {
   /** Upper bound of the aggregated `error` digest returned by `runParallelTasks`. */
   const PARALLEL_ERROR_DIGEST_LIMIT = 400
 
-  async function runParallelTasks({ tasks, defaultWorkDir, maxConcurrency, batchJob, isolate }) {
+  /**
+   * Run one batch of subagents.
+   *
+   * `mode` selects how the batch treats its branches:
+   *   - `'partition'` (default, unchanged): every branch runs to completion on its own slice of the
+   *     work; the batch succeeds only when ALL of them succeed.
+   *   - `'race'` (Best-of-N): the branches may all attempt the SAME work, so the first branch that
+   *     reports `ok === true` is locked in as the winner, every other branch is cancelled through
+   *     `cancelJobDeep` (and no queued task is started any more), and only the winner's worktree is
+   *     synced back into the real workspace. The batch then succeeds even though the losers failed.
+   *
+   * Race mode forces worktree isolation: several branches write the same files, so a shared
+   * workspace would interleave their edits and there would be nothing to discard on a loss.
+   * `allowPaidInRace` is echoed on the summary for the caller's audit bookkeeping; an explicit
+   * `mode: 'race'` is itself the consent to pay for N parallel attempts.
+   */
+  async function runParallelTasks({ tasks, defaultWorkDir, maxConcurrency, batchJob, isolate, mode, allowPaidInRace }) {
     const startedAt = Date.now()
     const limit = Math.max(1, Math.min(8, Number(maxConcurrency) || 4))
-    const worktreeIsolation = isolate === 'worktree'
+    const raceMode = String(mode === undefined || mode === null ? '' : mode).trim().toLowerCase() === 'race'
+    const canIsolate = typeof createWorktreeForTask === 'function' && typeof syncAndCleanupWorktree === 'function'
+    const worktreeIsolation = canIsolate && (raceMode || isolate === 'worktree')
     const results = new Array(tasks.length)
     let nextIdx = 0
+
+    // Race bookkeeping. `winnerId` doubles as the "stop starting new branches" flag and as the
+    // mutually-exclusive lock on the real workspace; `winner` is the public descriptor filled in
+    // once the winning branch finished its worktree sync.
+    let winnerId = null
+    let winner = null
+    const startedSubJobs = new Map()
+    const cancelledLosers = []
+
+    /** Lock the first successful branch in and stop everything else. Idempotent. */
+    function lockRaceWinner(winningId) {
+      if (winnerId) return
+      winnerId = winningId
+      if (batchJob) batchJob.lastEvent = `竞争模式：${winningId} 先胜出，正在取消其余分支`
+      for (const [otherId, subJobId] of startedSubJobs) {
+        if (otherId === winningId) continue
+        let cancelled = null
+        try {
+          if (typeof cancelJobDeep === 'function') cancelled = cancelJobDeep(subJobId)
+        } catch {
+          cancelled = null
+        }
+        // A branch that already finished reports { ok: false } ("job already finished") and is not
+        // a cancellation; a running branch returns { ok: true }; an uninstrumented test stub
+        // returns nothing at all and still counts as handled.
+        if (cancelled === undefined || cancelled === null || cancelled.ok !== false) {
+          if (!cancelledLosers.includes(otherId)) cancelledLosers.push(otherId)
+        }
+      }
+    }
 
     const bumpProgress = (id, ok) => {
       if (!batchJob) return
@@ -771,9 +825,12 @@ export function createWorkerDispatcher(deps = {}) {
     async function workerLoop() {
       while (true) {
         if (batchJob && batchJob.cancelled) break
+        // A won race must not start anything else: queued branches stay unstarted.
+        if (raceMode && winnerId) break
         const idx = nextIdx++
         if (idx >= tasks.length) break
         if (batchJob && batchJob.cancelled) break
+        if (raceMode && winnerId) break
         const t = tasks[idx] || {}
         const id = t.id || `subagent-${idx + 1}`
         const role = t.role || id
@@ -790,6 +847,7 @@ export function createWorkerDispatcher(deps = {}) {
         }
         let worktreeInfo = null
         let taskResult = null
+        let branchInput = null
         try {
           if (worktreeIsolation && !t.dryRun) {
             worktreeInfo = createWorktreeForTask({ repoDir: taskWorkDir, taskId: id })
@@ -824,23 +882,29 @@ export function createWorkerDispatcher(deps = {}) {
             autoFixRounds: t.autoFixRounds,
             autoResumeOnTimeout: t.autoResumeOnTimeout,
           }
+          branchInput = input
           const subJobId = newJobId()
           if (batchJob) {
             if (!Array.isArray(batchJob.subJobIds)) batchJob.subJobIds = []
             batchJob.subJobIds.push(subJobId)
             batchJob.lastEvent = `启动子任务 ${id} (${t.route || 'auto'}/${t.model || 'default'})`
           }
+          startedSubJobs.set(id, subJobId)
           const report = await runWorkerWithFallback(input, { jobId: subJobId, kind: 'single' })
           recordDispatchHistory(input, report)
           taskResult = { id, role, ...report }
           if (t.allowPaths !== undefined) taskResult.allowPaths = t.allowPaths
           results[idx] = taskResult
           bumpProgress(id, !!(report && report.ok))
+          // Best-of-N: the FIRST ok branch owns the result; everything else is stopped right here
+          // so a slow loser cannot keep burning quota or write into the winner's worktree.
+          if (raceMode && report && report.ok === true) lockRaceWinner(id)
         } catch (err) {
           taskResult = { id, role, ok: false, error: String(err && err.message || err) }
           results[idx] = taskResult
           bumpProgress(id, false)
         } finally {
+          const branchWon = raceMode && winnerId !== null && winnerId === id
           if (worktreeInfo) {
             let synced = null
             try {
@@ -849,6 +913,9 @@ export function createWorkerDispatcher(deps = {}) {
                 worktreeDir: worktreeInfo.worktreeDir,
                 allowPaths: t.allowPaths,
                 baseCommit: worktreeInfo.baseCommit,
+                // Only the winner may write into the real workspace; a loser's worktree is thrown
+                // away untouched (skipSync) so it can never pollute the main checkout.
+                skipSync: raceMode && !branchWon,
               })
             } catch (err) {
               synced = {
@@ -875,6 +942,21 @@ export function createWorkerDispatcher(deps = {}) {
               results[idx] = taskResult
             }
           }
+          // The public winner descriptor is completed only after the sync, so `syncedFiles` is the
+          // real list of files the winning branch wrote into the main workspace.
+          if (branchWon && !winner) {
+            const report = taskResult && typeof taskResult === 'object' ? taskResult : {}
+            winner = {
+              id,
+              role,
+              route: report.route || (branchInput && branchInput.route) || null,
+              model: report.model || (branchInput && branchInput.model) || null,
+              durationMs: typeof report.durationMs === 'number' && Number.isFinite(report.durationMs)
+                ? report.durationMs
+                : Date.now() - startedAt,
+              syncedFiles: Array.isArray(report.syncedFiles) ? report.syncedFiles : [],
+            }
+          }
         }
       }
     }
@@ -886,7 +968,19 @@ export function createWorkerDispatcher(deps = {}) {
       if (!results[i]) {
         const t = tasks[i] || {}
         const id = t.id || `subagent-${i + 1}`
-        results[i] = { id, role: t.role || id, ok: false, cancelled: true, error: 'batch cancelled before start' }
+        if (raceMode && winnerId) {
+          // Never started: the race was already decided, so this branch was stopped on purpose.
+          results[i] = {
+            id,
+            role: t.role || id,
+            ok: false,
+            cancelled: true,
+            error: `race already won by ${winnerId} before start`,
+          }
+          if (!cancelledLosers.includes(id)) cancelledLosers.push(id)
+        } else {
+          results[i] = { id, role: t.role || id, ok: false, cancelled: true, error: 'batch cancelled before start' }
+        }
       }
     }
 
@@ -896,10 +990,14 @@ export function createWorkerDispatcher(deps = {}) {
     const conflicts = attribution.conflicts
     const violations = attribution.violations
     const succeeded = results.filter((r) => r && r.ok).length
+    const raceWinner = raceMode ? winner : null
+    // Partition mode: the batch only succeeds when every branch succeeded. Race mode: ONE winner is
+    // enough — the cancelled / failed losers were stopped by the race itself, not by an error.
+    const ok = raceMode ? !!raceWinner : succeeded === results.length
     // Top-level failure digest: an MCP caller / pipeline stage sees WHY a batch failed without
     // walking every `results[]` entry. Capped so an 8-way batch can never flood the report.
     let error
-    if (succeeded < results.length) {
+    if (!ok) {
       const digest = results
         .filter((r) => !(r && r.ok))
         .map((r) => `${(r && r.id) || 'subagent'}: ${(r && (r.error || r.killReason)) || 'failed'}`)
@@ -907,11 +1005,19 @@ export function createWorkerDispatcher(deps = {}) {
       error = digest.length > PARALLEL_ERROR_DIGEST_LIMIT ? digest.slice(0, PARALLEL_ERROR_DIGEST_LIMIT) + '…' : digest
     }
     if (batchJob) {
-      batchJob.lastEvent = batchJob.cancelled
-        ? `批次已取消：已完成 ${succeeded}/${results.length}`
-        : (error
-          ? `批次完成：成功 ${succeeded}/${results.length}；失败 ${results.length - succeeded} 个：${error.length > 200 ? error.slice(0, 200) + '…' : error}`
-          : `批次完成：成功 ${succeeded}/${results.length}`)
+      if (raceMode) {
+        batchJob.lastEvent = batchJob.cancelled
+          ? `竞争批次已取消：${raceWinner ? `${raceWinner.id} 已胜出` : `已完成 ${succeeded}/${results.length}`}`
+          : (raceWinner
+            ? `竞争模式完成：${raceWinner.id} 胜出，取消其余 ${cancelledLosers.length} 个分支`
+            : `竞争模式失败：${results.length} 个分支全部失败`)
+      } else {
+        batchJob.lastEvent = batchJob.cancelled
+          ? `批次已取消：已完成 ${succeeded}/${results.length}`
+          : (error
+            ? `批次完成：成功 ${succeeded}/${results.length}；失败 ${results.length - succeeded} 个：${error.length > 200 ? error.slice(0, 200) + '…' : error}`
+            : `批次完成：成功 ${succeeded}/${results.length}`)
+      }
     }
 
     // Aggregate measured quota consumption (per-route window: first sample before → last sample after).
@@ -934,7 +1040,7 @@ export function createWorkerDispatcher(deps = {}) {
     const quotaDelta = sumOrNull(quotaByRoute.filter((r) => typeof r.delta === 'number').map((r) => r.delta))
 
     const summary = {
-      ok: succeeded === results.length,
+      ok,
       total: results.length,
       succeeded,
       failed: results.length - succeeded,
@@ -946,6 +1052,13 @@ export function createWorkerDispatcher(deps = {}) {
       conflicts,
       violations,
       results,
+    }
+    if (raceMode) {
+      // Additive keys only, and only in race mode, so a partition batch keeps its exact shape.
+      summary.mode = 'race'
+      summary.winner = raceWinner
+      summary.cancelledLosers = cancelledLosers.slice()
+      summary.allowPaidInRace = allowPaidInRace === true
     }
     if (error) summary.error = error
     return summary
@@ -963,11 +1076,305 @@ export function createWorkerDispatcher(deps = {}) {
     return flat.length > limit ? flat.slice(0, limit) + '…' : flat
   }
 
+  // ---------- evaluator-optimizer review loop (stage.reviewBy) ----------
+  //
+  // A `kind: 'single'` stage may name a DIFFERENT route/model as its judge (`reviewBy`). After the
+  // executor finished AND passed its own verification, the judge reads the changed files and must
+  // answer with a strict JSON verdict. A REJECT is fed back into the SAME executor session (the
+  // agent still holds its context) and re-verified, until PASS or the round budget runs out.
+  //
+  // The judge is heterogeneous on purpose: a model reviewing its own work rubber-stamps it. A
+  // failed / unparseable review degrades to a pass WITH a warning — a flaky judge must never turn a
+  // green implementation red — and the degradation is always visible in `report.warnings`.
+  const REVIEW_MAX_ROUNDS = 3
+
+  /** Normalize `stage.reviewBy`; null when the stage has no judge configured. */
+  function normalizeReviewSpec(reviewBy) {
+    if (!reviewBy || typeof reviewBy !== 'object' || Array.isArray(reviewBy)) return null
+    const route = typeof reviewBy.route === 'string' ? reviewBy.route.trim() : ''
+    const model = typeof reviewBy.model === 'string' ? reviewBy.model.trim() : ''
+    if (!route || !model) return null
+    const requested = toFiniteNumber(reviewBy.maxRounds)
+    const maxRounds = requested === null || requested < 1
+      ? 1
+      : Math.max(1, Math.min(REVIEW_MAX_ROUNDS, Math.trunc(requested)))
+    const spec = { route, model, maxRounds }
+    if (typeof reviewBy.thinkingEffort === 'string' && reviewBy.thinkingEffort.trim()) {
+      spec.thinkingEffort = reviewBy.thinkingEffort.trim()
+    }
+    return spec
+  }
+
+  /** Turn a parsed reviewer payload into `{ verdict, issues }`; null when it is not a verdict. */
+  function normalizeReviewPayload(payload) {
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return null
+    const rawVerdict = payload.verdict
+    if (typeof rawVerdict !== 'string') return null
+    const verdict = rawVerdict.trim().toUpperCase()
+    if (verdict !== 'PASS' && verdict !== 'REJECT') return null
+    const issues = Array.isArray(payload.issues)
+      ? payload.issues.map((item) => {
+        if (typeof item === 'string') return item.trim()
+        if (item === undefined || item === null) return ''
+        if (typeof item === 'object') {
+          try { return JSON.stringify(item) } catch { return '' }
+        }
+        return String(item).trim()
+      }).filter(Boolean)
+      : []
+    return { verdict, issues }
+  }
+
+  /**
+   * Extract the verdict JSON from a reviewer's free-form answer.
+   * Tolerates a fenced ```json block, prose around it, and a pretty-printed object; returns null
+   * when nothing parses into `{ verdict: 'PASS' | 'REJECT', issues: [...] }`.
+   */
+  function reviewVerdictFromText(text) {
+    const raw = typeof text === 'string' ? text : (text === undefined || text === null ? '' : String(text))
+    if (!raw.trim()) return null
+    const candidates = []
+    const fenced = raw.match(/```(?:json)?\s*([\s\S]*?)```/i)
+    if (fenced && fenced[1]) candidates.push(fenced[1])
+    candidates.push(raw)
+    // Scan '{' positions bottom-up: the judgement is the LAST document the judge printed.
+    const starts = []
+    for (let i = 0; i < raw.length; i += 1) if (raw[i] === '{') starts.push(i)
+    const close = raw.lastIndexOf('}')
+    for (let i = starts.length - 1, tries = 0; i >= 0 && tries < 16; i -= 1, tries += 1) {
+      if (close > starts[i]) candidates.push(raw.slice(starts[i], close + 1))
+    }
+    for (const candidate of candidates) {
+      let parsed = null
+      try { parsed = JSON.parse(String(candidate).trim()) } catch { continue }
+      const verdict = normalizeReviewPayload(parsed)
+      if (verdict) return verdict
+    }
+    return null
+  }
+
+  /** Reviewer brief: the objective, the claimed changes, and the required strict JSON answer. */
+  function buildReviewerTask({ stage, task, report, round, maxRounds, workDir, contractFile } = {}) {
+    const stageName = (stage && (stage.name || stage.id)) || 'stage'
+    const changed = Array.isArray(report && report.changed) ? report.changed.filter(Boolean) : []
+    const lines = [
+      `[异构评审 / Evaluator-Optimizer · ${stageName} · 第 ${round}/${maxRounds} 轮]`,
+      '角色：独立评审者（只读复核）。你没有写权限，不要修改、创建或删除任何文件。',
+      `工作目录：${workDir || '（继承 pipeline defaultWorkDir）'}`,
+    ]
+    if (contractFile) lines.push(`只读共享契约（必须遵守，禁止修改）：${contractFile}`)
+    lines.push(
+      '',
+      '## 任务目标（执行者收到的原始任务）',
+      pipelineSummaryText(task, 4000) || '（未提供）',
+      '',
+      '## 执行者报告的改动文件',
+      changed.length
+        ? changed.map((file) => `- ${file}`).join('\n')
+        : '- （执行者未报告改动文件，请自行在 workDir 中核对 git status / git diff）',
+      '',
+      '## 执行者的最终结论',
+      pipelineSummaryText((report && report.final) || '（无）', 2000),
+    )
+    if (report && report.verification) {
+      lines.push('', `宿主侧验证：${report.verification.ok ? 'PASS' : 'FAIL'}`)
+    }
+    lines.push(
+      '',
+      '## 评审要求',
+      '1. 实际打开上述改动文件阅读关键 diff（必要时对比任务目标），不要只凭执行者的自述下结论。',
+      '2. 逐条核对：任务目标是否真的完成、是否越界改动、是否有明显 bug / 遗漏、是否破坏既有行为、验证是否可信。',
+      '3. 只输出一个严格 JSON 对象，不要任何解释文字、不要 markdown 代码块：',
+      '{"verdict":"PASS"|"REJECT","issues":["具体问题1","具体问题2"]}',
+      '   - PASS：issues 必须是空数组 []。',
+      '   - REJECT：issues 每条写清「哪个文件 / 哪一行 / 什么不对 / 应改成什么」，执行者会照此返工。',
+    )
+    return lines.join('\n')
+  }
+
+  /** Rework brief fed back into the same executor session after a REJECT. */
+  function buildReworkTask({ task, issues, round, maxRounds, contractFile } = {}) {
+    const list = Array.isArray(issues) && issues.length
+      ? issues.map((issue, index) => `${index + 1}. ${issue}`).join('\n')
+      : '1. 评审者未给出具体问题，请自行复核任务目标与改动是否完整。'
+    const lines = [
+      `[评审返工 / Review Rework · 第 ${round}/${maxRounds} 轮]`,
+      '独立评审者判定你上一轮的改动未通过（REJECT）。请在同一会话内逐条修复下列问题：',
+      list,
+      '',
+      '要求：只修改与上述问题相关的代码，不要重写无关部分；修完重新运行验证命令，并汇总改动文件。',
+    ]
+    if (contractFile) lines.push('', `只读共享契约（禁止修改）：${contractFile}`)
+    const objective = pipelineSummaryText(task, 2000)
+    if (objective) lines.push('', '## 原始任务目标（供对照）', objective)
+    return lines.join('\n')
+  }
+
+  /** Merge the review verdict into the stage report (`ok:false` + readable error on REJECT). */
+  function attachReview(report, review, warnings, maxRounds) {
+    const base = report && typeof report === 'object'
+      ? { ...report }
+      : { ok: false, error: '评审前执行者未返回报告', changed: [], toolCalls: 0 }
+    base.review = review
+    if (review.verdict === 'REJECT' && base.ok !== false) {
+      base.ok = false
+      base.error = `独立评审未通过（REJECT，${review.rounds}/${maxRounds} 轮）：${review.issues.join('；') || '评审者未给出具体问题'}`
+    }
+    if (Array.isArray(warnings) && warnings.length) {
+      const existing = Array.isArray(base.warnings) ? base.warnings : []
+      base.warnings = [...existing, ...warnings]
+    }
+    return base
+  }
+
+  /**
+   * Drive the evaluator-optimizer loop for one finished `kind: 'single'` stage.
+   * Returns the final (possibly reworked / rejected) report, always carrying
+   * `review: { verdict, rounds, issues }` when a judge was configured and reached at all.
+   */
+  async function runStageReviewLoop({ stage, task, workDir, job, baseInput, report, contractFile } = {}) {
+    const reviewSpec = normalizeReviewSpec(stage && stage.reviewBy)
+    if (!reviewSpec) return report
+    const stageName = (stage && (stage.name || stage.id)) || 'stage'
+    const review = { verdict: 'PASS', rounds: 0, issues: [] }
+    const warnings = []
+    let current = report && typeof report === 'object' ? report : null
+    // The executor failed (or its verification did): there is no finished work to judge, and the
+    // stage already fails on its own. No judge dispatch, no `review` field (the loop never ran).
+    if (!current || current.ok !== true) return current
+    // A dryRun only validated the configuration — nothing was written, so a real judge dispatch
+    // would burn quota to review an empty workspace.
+    if (baseInput.dryRun) return current
+    let sessionId = current.sessionId || baseInput.sessionId || null
+    let exhausted = false
+    const changedSeen = new Set(Array.isArray(current.changed) ? current.changed : [])
+    const changedAll = Array.isArray(current.changed) ? current.changed.slice() : []
+    const reviewTimeoutMs = toNonNegativeInt(stage.reviewTimeoutMs, undefined) !== undefined
+      ? toNonNegativeInt(stage.reviewTimeoutMs, undefined)
+      : toNonNegativeInt(stage.timeoutMs, undefined)
+
+    for (let round = 1; round <= reviewSpec.maxRounds; round += 1) {
+      review.rounds = round
+      const reviewInput = {
+        role: `${stage.role || stage.name || stage.id} 评审员`,
+        task: buildReviewerTask({
+          stage,
+          task,
+          report: current,
+          round,
+          maxRounds: reviewSpec.maxRounds,
+          workDir,
+          contractFile,
+        }),
+        workDir,
+        route: reviewSpec.route,
+        model: reviewSpec.model,
+        thinkingEffort: reviewSpec.thinkingEffort,
+        // A judge only reads: no verification command, no watchdog budget of its own, no worker contract.
+        noContract: true,
+        timeoutMs: reviewTimeoutMs,
+      }
+      const reviewValidation = validateWorkerInput(reviewInput)
+      if (reviewValidation) {
+        warnings.push(`评审者派单被拒，已降级放行（reviewer dispatch rejected）：${reviewValidation}`)
+        break
+      }
+      const reviewJobId = newJobId()
+      if (job && typeof job === 'object') {
+        if (!Array.isArray(job.subJobIds)) job.subJobIds = []
+        job.subJobIds.push(reviewJobId)
+        job.lastEvent = `阶段「${stageName}」异构评审 ${round}/${reviewSpec.maxRounds} 轮（${reviewSpec.route}/${reviewSpec.model}）`
+      }
+      let reviewReport = null
+      try {
+        reviewReport = await runWorkerWithFallback(reviewInput, { jobId: reviewJobId, kind: 'single' })
+      } catch (err) {
+        reviewReport = { ok: false, error: String(err && err.message || err) }
+      }
+      const verdict = reviewReport && reviewReport.ok !== false
+        ? reviewVerdictFromText(reviewReport.final)
+        : null
+      if (!verdict) {
+        warnings.push(reviewReport && reviewReport.ok === false
+          ? `评审者执行失败，已降级放行：${reviewReport.error || 'unknown error'}`
+          : '评审者输出无法解析为 {"verdict":"PASS"|"REJECT","issues":[...]}，已降级放行')
+        break
+      }
+      review.verdict = verdict.verdict
+      review.issues = verdict.issues.slice()
+      if (verdict.verdict === 'PASS') break
+      if (round >= reviewSpec.maxRounds) {
+        exhausted = true
+        break
+      }
+      if (!sessionId) {
+        warnings.push('评审 REJECT 但执行者没有 sessionId，无法自动返工（no session to resume）')
+        break
+      }
+
+      // Rework in the SAME session so the executor keeps the context of what it just wrote.
+      const reworkInput = {
+        ...baseInput,
+        task: buildReworkTask({
+          task,
+          issues: verdict.issues,
+          round: round + 1,
+          maxRounds: reviewSpec.maxRounds,
+          contractFile,
+        }),
+        sessionId,
+      }
+      delete reworkInput.taskFile
+      const reworkJobId = newJobId()
+      if (job && typeof job === 'object') {
+        if (!Array.isArray(job.subJobIds)) job.subJobIds = []
+        job.subJobIds.push(reworkJobId)
+        job.lastEvent = `阶段「${stageName}」评审返工 ${round + 1}/${reviewSpec.maxRounds}（session ${sessionId}）`
+      }
+      let reworkReport = null
+      try {
+        reworkReport = await runWorkerWithFallback(reworkInput, { jobId: reworkJobId, kind: 'single' })
+      } catch (err) {
+        reworkReport = { ok: false, error: String(err && err.message || err) }
+      }
+      try { recordDispatchHistory(reworkInput, reworkReport) } catch {}
+      current = reworkReport && typeof reworkReport === 'object'
+        ? reworkReport
+        : { ok: false, error: '评审返工未返回报告', changed: [], toolCalls: 0 }
+      // A rework round may touch additional files: keep the union so the pipeline report (and the
+      // host's out-of-scope audit) still sees everything the stage wrote across rounds.
+      for (const file of Array.isArray(current.changed) ? current.changed : []) {
+        if (!changedSeen.has(file)) {
+          changedSeen.add(file)
+          changedAll.push(file)
+        }
+      }
+      sessionId = current.sessionId || sessionId
+      if (current.ok !== true) {
+        // Rework (or its re-verification) failed: stop and let the stage fail with a REJECT trail.
+        warnings.push(`评审返工执行失败：${current.error || 'unknown error'}`)
+        break
+      }
+    }
+    if (exhausted) warnings.push(`评审 ${reviewSpec.maxRounds} 轮后仍未通过（issues 未清空）`)
+    const merged = { ...current }
+    if (changedAll.length) merged.changed = changedAll
+    return attachReview(merged, review, warnings, reviewSpec.maxRounds)
+  }
+
   /** `kind: 'single'` stage -> one worker dispatch through the normal fallback path. */
-  async function runPipelineSingleStage({ stage, task, workDir, job } = {}) {
+  async function runPipelineSingleStage({ stage, task, workDir, job, contractFile } = {}) {
+    // The read-only shared contract (pipeline-level or stage-level) travels inside the prompt, so it
+    // survives failover / resume. Idempotent: a task the runner already annotated is left untouched.
+    const effectiveContract = contractFile === undefined || contractFile === null
+      ? stage.contractFile
+      : contractFile
+    const prompt = typeof task === 'string' && task.trim()
+      ? applySharedContract(task, effectiveContract, { workDir })
+      : task
     const input = {
       role: stage.role || stage.name || stage.id,
-      task,
+      task: prompt,
       taskFile: stage.taskFile,
       workDir,
       sessionId: stage.sessionId,
@@ -999,23 +1406,52 @@ export function createWorkerDispatcher(deps = {}) {
     }
     const report = await runWorkerWithFallback(input, { jobId: subJobId, kind: 'single' })
     try { recordDispatchHistory(input, report) } catch {}
-    return report
+    return runStageReviewLoop({
+      stage,
+      task: prompt,
+      workDir,
+      job,
+      baseInput: input,
+      report,
+      contractFile: effectiveContract,
+    })
   }
 
-  /** `kind: 'parallel'` stage -> one parallel batch across the stage's tasks. */
-  async function runPipelineParallelStage({ stage, tasks, workDir, job } = {}) {
+  /**
+   * `kind: 'parallel'` stage -> one parallel batch across the stage's tasks.
+   *
+   * A pipeline-level / stage-level `contractFile` is injected into every branch prompt. A branch
+   * whose own `allowPaths` does not cover the contract file additionally gets the explicit
+   * "writing to it is out of scope" warning, so a busy subagent cannot quietly rewrite the contract
+   * the other branches are supposed to follow.
+   */
+  async function runPipelineParallelStage({ stage, tasks, workDir, job, contractFile } = {}) {
     const stageWorkDir = workDir
+    const effectiveContract = contractFile === undefined || contractFile === null
+      ? stage.contractFile
+      : contractFile
+    const withContract = (prompt, entryWorkDir, allowPaths) => applySharedContract(prompt, effectiveContract, {
+      workDir: entryWorkDir,
+      forbidEdit: contractIsOutOfScope(allowPaths, effectiveContract, entryWorkDir),
+    })
     const rawTasks = (Array.isArray(tasks) ? tasks : []).map((item, index) => {
       const fallbackId = `${stage.id}-${index + 1}`
       if (typeof item === 'string') {
-        return { id: fallbackId, role: fallbackId, task: item, workDir: stageWorkDir }
+        return {
+          id: fallbackId,
+          role: fallbackId,
+          task: withContract(item, stageWorkDir, stage.allowPaths),
+          workDir: stageWorkDir,
+        }
       }
       const entry = item && typeof item === 'object' ? item : {}
+      const entryWorkDir = entry.workDir || stageWorkDir
       return {
         ...entry,
+        task: withContract(entry.task, entryWorkDir, entry.allowPaths !== undefined ? entry.allowPaths : stage.allowPaths),
         id: entry.id || fallbackId,
         role: entry.role || entry.id || fallbackId,
-        workDir: entry.workDir || stageWorkDir,
+        workDir: entryWorkDir,
       }
     })
     const normalized = normalizeParallelTasks(rawTasks, stageWorkDir)
@@ -1027,10 +1463,15 @@ export function createWorkerDispatcher(deps = {}) {
       maxConcurrency: toNonNegativeInt(stage.maxConcurrency, undefined),
       batchJob: job && typeof job === 'object' ? job : undefined,
       isolate: stage.isolate,
+      // Best-of-N travels straight from the stage spec: `mode: 'race'` races the branches,
+      // `allowPaidInRace` is the stage-level acknowledgement of the extra quota.
+      mode: stage.mode,
+      allowPaidInRace: stage.allowPaidInRace,
     })
 
     const changed = []
     const seen = new Set()
+    const cancelledIds = new Set(Array.isArray(summary.cancelledLosers) ? summary.cancelledLosers : [])
     let toolCalls = 0
     const lines = []
     for (const result of summary.results || []) {
@@ -1041,18 +1482,30 @@ export function createWorkerDispatcher(deps = {}) {
         seen.add(file)
         changed.push(file)
       }
-      lines.push(`${result.ok ? '✓' : '✗'} ${result.id || 'task'}${result.ok ? '' : `：${result.error || '失败'}`}`)
+      // ⊘ marks a branch the race stopped on purpose, so the digest is not mistaken for a failure.
+      const mark = result.ok ? '✓' : (cancelledIds.has(result.id) ? '⊘' : '✗')
+      lines.push(`${mark} ${result.id || 'task'}${result.ok ? '' : `：${result.error || '失败'}`}`)
     }
 
-    return {
+    const report = {
       ok: summary.ok,
       final: pipelineSummaryText(lines.join(' | ')),
       changed,
       toolCalls,
       durationMs: summary.totalDurationMs,
-      error: summary.ok ? undefined : `parallel 阶段 ${summary.failed}/${summary.total} 个子任务失败`,
+      error: summary.ok
+        ? undefined
+        : (summary.mode === 'race'
+          ? `parallel 阶段竞争模式无胜出分支：${summary.failed}/${summary.total} 个子任务失败`
+          : `parallel 阶段 ${summary.failed}/${summary.total} 个子任务失败`),
       results: summary.results,
     }
+    if (summary.mode === 'race') {
+      report.mode = 'race'
+      report.winner = summary.winner || null
+      report.cancelledLosers = [...cancelledIds]
+    }
+    return report
   }
 
   /** `kind: 'verify'` stage -> verify commands executed in the HOST process (no worker sandbox). */
@@ -1108,5 +1561,8 @@ export function createWorkerDispatcher(deps = {}) {
     runPipelineSingleStage,
     runPipelineParallelStage,
     runPipelineVerifyStage,
+    // Exposed for unit tests / callers that need to read a reviewer's verdict the same way.
+    reviewVerdictFromText,
+    normalizeReviewSpec,
   }
 }

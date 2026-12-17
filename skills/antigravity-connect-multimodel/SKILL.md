@@ -13,8 +13,8 @@ description: 多模型决策-执行编排。主模型规划/审计/验收，通�
 | 工具 | 用途 | 必填 / 常用参数 |
 | :--- | :--- | :--- |
 | `deepseek_code` | 单任务派单 | `workDir`, `task`, `route`, `model`, `thinkingEffort?`, `contextWindow?`, `sessionId?`, `timeoutMs?`, `stallTimeoutMs?`, `maxToolCalls?`, `verifyCmd?`, `autoFixRounds?`, `async?`, `fallback?`, `autoFallback?`, `dryRun?` |
-| `deepseek_parallel` | 跨通道多模型并发（最多 8） | `defaultWorkDir`, `maxConcurrency?`(默认 4), `isolate?`(`"shared"\|"worktree"`), `async?`, `tasks: [{id, role, route, model, allowPaths, task, thinkingEffort?, contextWindow?, stallTimeoutMs?, maxToolCalls?, verifyCmd?, autoFixRounds?, fallback?, autoFallback?}]` |
-| `multimodel_pipeline` | 后台多阶段自动流水线（实现→验证→审核，最多 12 阶段） | `name?`, `defaultWorkDir?`, `stopOnFailure?`(默认 true), `async?`, `stages: [{id?, name?, kind: "single"\|"parallel"\|"verify", task?, tasks?, verifyCmd?, continueOnFailure?, ...}]`（支持 `{{prev.final}}` / `{{prev.changed}}` / `{{stages.<id>.final}}` 占位符） |
+| `multimodel_parallel` | 跨通道多模型并发（最多 8）；`deepseek_parallel` 为其**兼容别名**（参数/返回完全一致） | `defaultWorkDir`, `maxConcurrency?`(默认 4), `isolate?`(`"shared"\|"worktree"`), `mode?`(`"partition"\|"race"`), `allowPaidInRace?`, `async?`, `tasks: [{id, role, route, model, allowPaths, task, thinkingEffort?, contextWindow?, stallTimeoutMs?, maxToolCalls?, verifyCmd?, autoFixRounds?, fallback?, autoFallback?}]` |
+| `multimodel_pipeline` | 后台多阶段自动流水线（实现→验证→审核，最多 12 阶段；支持 DAG 依赖、条件分支、异构评审） | `name?`, `defaultWorkDir?`, `stopOnFailure?`(默认 true), `async?`, `contractFile?`, `stages: [{id?, name?, kind: "single"\|"parallel"\|"verify", task?, tasks?, verifyCmd?, continueOnFailure?, dependsOn?, when?, reviewBy?, contractFile?, ...}]`（支持 `{{prev.final}}` / `{{prev.changed}}` / `{{stages.<id>.final}}` 占位符） |
 | `multimodel_jobs` | 异步任务进度、分段等待与取结果/中止 | `action: "list"|"status"|"result"|"wait"|"cancel"`, `jobId?`, `waitMs?`(默认 120000) |
 | `multimodel_orchestration` | 读/写【规划 planner / 执行 executor / 审核 reviewer】三角色默认模型与预设 | `action: "get"|"set"|"apply_preset"|"reset_auto"`, `mode?: "auto"|"preset"|"custom"`, `presetId?`(`auto`/`flagship-balanced`/`fast-frugal`/`fullstack-ui`/`zero-cost`), `planner?`/`executor?`/`reviewer?`: `{route, model, thinkingEffort?, contextWindow?} | null` |
 | `deepseek_quota` | 查多账号实时额度 | `force?`(默认 false，15s 缓存) |
@@ -39,10 +39,18 @@ description: 多模型决策-执行编排。主模型规划/审计/验收，通�
 | **中文文档 / 方案 / 独立小模块** | `doubao/5`（豆包 2.1 Pro 工作任务, high） | `doubao/3`（2.1 Turbo 专家） | 中文表达自然、结构化文档与独立中小模块快，走豆包独立套餐池 | 超大仓库上下文（256KB 上限）或高频并发 |
 | **0 积分快活 / 单测 / 试错** | `workbuddy/hy4flash-free`（x0 免费, 960k, high） | `qwenwork/flash`（x0 免费, 1M, low~xhigh） | 0 积分消耗，适合补单测、类型标注、格式化与只读探索 | 复杂架构设计或疑难 Bug |
 
-### 典型跨通道并发组合（`deepseek_parallel`）
+### 典型跨通道并发组合（`multimodel_parallel`）
 - **全栈新功能**：`workbuddy/minimax-m4`（前端 UI 审美与工程落地） + `qwenwork/deepseek-flash`（后端 API 与终端工具） + `workbuddy/step-5`（复杂状态机/安全） + `qwenwork/flash`（单测） + `doubao/5`（文档）。
 - **高风险重构 + 双重把关**：`workbuddy/step-5` 或 `qwenwork/deepseek-flash` 执行改造 → `workbuddy/glm-5.4`（`max`）独立审计边界漏洞。
 - **并发防撞车**：尽量**跨不同通道**分配子代理（避免同通道争抢账号池或限流），`workbuddy` 付费积分为 0 时会自动 `fallback` 到 `qwenwork`/`trae`；**必须**为每个子任务指定互不重叠的 `allowPaths`，回收后先检查 `conflicts`。
+
+### 重型武器渐进式披露（按需升级）
+- 日常 **90%** 任务直接用 `deepseek_code`（单任务）或 `multimodel_parallel`（默认 `partition` 并发分工），不要预先加载重型参数说明。
+- 仅当命中以下三种场景时，先读取 [`references/heavy-modes.md`](references/heavy-modes.md) 再按对应模式派单：
+  1. **疑难赛马**（`race` Best-of-N，必须带 `verifyCmd`，首胜即停）：→ 手册「模式 1」；
+  2. **高风险异构审校**（`reviewBy` 评审闭环，`REJECT` 自动带 `sessionId` 返工，最多 3 轮）：→ 手册「模式 2」；
+  3. **多模块 DAG 串联**（`dependsOn` / `when` 拓扑并发 + 只读 `contractFile` 共享契约）：→ 手册「模式 3」。
+- 未命中上述场景时**不要**给 `multimodel_parallel` / `multimodel_pipeline` 加 `mode`、`dependsOn`、`when`、`reviewBy`、`contractFile` 等重型字段。
 
 ## 3. 执行闭环（严格遵守）
 

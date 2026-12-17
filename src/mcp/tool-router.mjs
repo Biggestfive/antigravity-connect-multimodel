@@ -82,6 +82,84 @@ export function createToolRouter(deps = {}) {
   } = deps
 
   /**
+   * True when a verify command was actually supplied (string, non-empty array, or `{ cmd }` group).
+   * Mirrors the dispatcher helper so the race gate judges exactly what the worker layer would run.
+   */
+  function hasVerifyCommand(verifyCmd) {
+    if (verifyCmd === undefined || verifyCmd === null) return false
+    if (Array.isArray(verifyCmd)) return verifyCmd.length > 0
+    if (typeof verifyCmd === 'string') return verifyCmd.trim() !== ''
+    if (typeof verifyCmd === 'object') return typeof verifyCmd.cmd === 'string' && verifyCmd.cmd.trim() !== ''
+    return false
+  }
+
+  /**
+   * Best-effort credit multiplier lookup for one route/model pair. Reads the already-loaded route
+   * catalogue first and falls back to the full catalog; an unknown model returns null (never a
+   * false rejection) — the hard ban on official paid routes does not depend on this lookup.
+   */
+  function lookupModelMultiplier(route, model) {
+    const routeKey = String(route || '').trim().toLowerCase()
+    const modelId = String(model || '').trim()
+    if (!routeKey || routeKey === 'auto' || !modelId) return null
+    const pick = (models) => {
+      if (!Array.isArray(models)) return null
+      const hit = models.find((m) => m && String(m.id || '') === modelId)
+      if (!hit) return null
+      const raw = typeof hit.multiplier === 'number'
+        ? hit.multiplier
+        : typeof hit.creditMultiplier === 'number' ? hit.creditMultiplier : null
+      return typeof raw === 'number' && Number.isFinite(raw) ? raw : null
+    }
+    try {
+      const routes = typeof listRoutes === 'function' ? listRoutes() : []
+      const entry = Array.isArray(routes)
+        ? routes.find((r) => r && String(r.route || '').toLowerCase() === routeKey)
+        : null
+      const fromRoutes = entry ? pick(entry.models) : null
+      if (fromRoutes !== null) return fromRoutes
+    } catch {}
+    try {
+      if (typeof getRouteCatalog === 'function') {
+        const catalog = getRouteCatalog(routeKey)
+        const fromCatalog = catalog ? pick(catalog.models) : null
+        if (fromCatalog !== null) return fromCatalog
+      }
+    } catch {}
+    return null
+  }
+
+  /**
+   * Best-of-N pre-flight gate. Returns the rejection message, or null when the batch may run.
+   *
+   * 1. A race needs an objective referee: without any verifyCmd nothing can decide which branch won.
+   * 2. Racing costs N attempts, so by default only free / low-multiplier non-official channels may
+   *    take part; official paid routes and creditMultiplier > 1 models need an explicit opt-in.
+   */
+  function raceGuardError(tasks, allowPaidInRace) {
+    const list = Array.isArray(tasks) ? tasks : []
+    if (!list.some((task) => hasVerifyCommand(task && task.verifyCmd))) {
+      return 'race 模式必须提供 verifyCmd 作为客观裁判：请在顶层 verifyCmd 或 tasks[i].verifyCmd 传入宿主侧验证命令（字符串或字符串数组），否则无法判定哪个分支先胜出。'
+    }
+    if (allowPaidInRace === true) return null
+    const blocked = []
+    list.forEach((task, i) => {
+      const routeKey = String((task && task.route) || '').trim().toLowerCase()
+      const label = `tasks[${i}]${task && task.id ? `(${task.id})` : ''}`
+      if (routeKey === 'apikey' || routeKey === 'account') {
+        blocked.push(`${label} 使用官方付费通道 ${routeKey}`)
+        return
+      }
+      const multiplier = lookupModelMultiplier(task && task.route, task && task.model)
+      if (multiplier !== null && multiplier > 1) {
+        blocked.push(`${label} 模型 ${task.model} 倍率 x${multiplier} > 1`)
+      }
+    })
+    if (!blocked.length) return null
+    return `race 模式默认仅允许免费/低倍率非官方通道：${blocked.join('；')}。请改用免费/低倍率通道，或显式传 allowPaidInRace: true 放开（等于同意为 N 路并发付费）。`
+  }
+
+  /**
    * Dispatch one MCP `tools/call`. Never throws for a tool-level failure: every problem comes back
    * as `{ content, isError: true }` so the host renders it as a message, not a protocol error.
    *
@@ -579,7 +657,7 @@ export function createToolRouter(deps = {}) {
         isError: report && report.ok === false,
       }
     }
-    if (name === 'deepseek_parallel') {
+    if (name === 'multimodel_parallel' || name === 'deepseek_parallel') {
       const normalized = normalizeParallelTasks(args.tasks, args.defaultWorkDir)
       if (!normalized.ok) {
         return { content: [{ type: 'text', text: normalized.error || 'tasks must be a non-empty array' }], isError: true }
@@ -600,6 +678,18 @@ export function createToolRouter(deps = {}) {
           for (const [key, value] of Object.entries(inherited)) {
             if (task[key] === undefined) task[key] = value
           }
+        }
+      }
+      // Best-of-N: `mode: 'race'` needs its two hard gates before anything is dispatched. A dry run
+      // only validates inputs/config, so it is let through untouched.
+      const mode = String(args.mode === undefined || args.mode === null ? '' : args.mode).trim().toLowerCase() === 'race'
+        ? 'race'
+        : 'partition'
+      const allowPaidInRace = args.allowPaidInRace === true
+      if (mode === 'race' && args.dryRun !== true) {
+        const raceError = raceGuardError(tasks, allowPaidInRace)
+        if (raceError) {
+          return { content: [{ type: 'text', text: raceError }], isError: true }
         }
       }
       // Same "only an enabled model may be dispatched" gate as deepseek_code, per subagent.
@@ -641,6 +731,8 @@ export function createToolRouter(deps = {}) {
               maxConcurrency: maxConcurrency !== null ? maxConcurrency : undefined,
               batchJob,
               isolate: args.isolate,
+              mode,
+              allowPaidInRace,
             })
             finishJob(batchJobId, summary.ok ? 'done' : 'failed', summary)
           } catch (err) {
@@ -675,6 +767,8 @@ export function createToolRouter(deps = {}) {
         defaultWorkDir: args.defaultWorkDir,
         maxConcurrency: maxConcurrency !== null ? maxConcurrency : undefined,
         isolate: args.isolate,
+        mode,
+        allowPaidInRace,
       })
       return {
         content: [{ type: 'text', text: JSON.stringify(summary, null, 2) }],

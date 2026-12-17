@@ -4,6 +4,7 @@
 PanelModules.define('init', [
   'state-bridge',
   'dispatch',
+  'heavy-modes',
   'usage-viz',
   'accounts',
   'manage-tools',
@@ -42,6 +43,9 @@ PanelModules.define('init', [
   var renderUsageTable = dispatch.renderUsageTable;
   var renderQuotaViz = dispatch.renderQuotaViz;
   var renderRoutePills = dispatch.renderRoutePills;
+  var heavyModes = ctx['heavy-modes'];
+  var initHeavyModes = heavyModes.initHeavyModes;
+  var renderHeavyModes = heavyModes.renderHeavyModes;
   var usageViz = ctx['usage-viz'];
   var renderUsageViz = usageViz.renderUsageViz;
   var accounts = ctx['accounts'];
@@ -103,6 +107,8 @@ PanelModules.define('init', [
   services.register('switchTab', switchTab);
 
   // ---------- event bindings ----------
+  // 重型编排模式（赛马 / 审校闭环 / 多模块 DAG）：默认 single，不改动原有派单流程。
+  initHeavyModes();
   Array.prototype.forEach.call(document.querySelectorAll('.tab[data-tab]'), function (btn) {
     btn.addEventListener('click', function () { switchTab(btn.getAttribute('data-tab')); });
   });
@@ -135,6 +141,7 @@ PanelModules.define('init', [
 
   $('topRefreshBtn').addEventListener('click', function () {
     refreshModels();
+    renderHeavyModes();
     refreshQuota(true).then(function () { renderUsageViz(); }, function () {});
     refreshJobs();
     loadSavedState();
@@ -295,6 +302,7 @@ PanelModules.define('init', [
       setConn('ok', '已连接');
       await loadSavedState();
       await refreshModels();
+      renderHeavyModes();
       loadOrchestration();
       refreshQuota(false).then(function () { renderUsageViz(); }, function () {});
       refreshJobs();
@@ -302,6 +310,7 @@ PanelModules.define('init', [
       setConn('err', '未连接');
       setStatus('与宿主连通失败：' + err.message, 'err');
       renderRoutePills();
+      renderHeavyModes();
       renderOrchestration();
     }
   }

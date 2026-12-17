@@ -113,6 +113,31 @@ const GUARD_IDS = [
   'stall-timeout-sec-input',
 ]
 
+// Ids of the progressive-disclosure heavy orchestration box (default single = 日常单兵).
+const HEAVY_IDS = [
+  'heavy-modes-box',
+  'heavyModePills',
+  'heavyModePanel',
+  'heavyRacePane',
+  'heavyRaceLanes',
+  'heavyRaceJudge',
+  'heavyAllowPaid',
+  'heavyReviewPane',
+  'heavyReviewRoute',
+  'heavyReviewModel',
+  'heavyReviewEffort',
+  'heavyReviewRounds',
+  'heavyDagPane',
+  'heavyContractFile',
+  'heavyDagPresetFanout',
+  'heavyDagPresetCleanup',
+  'heavyDagTopology',
+  'heavyModeSummary',
+  'heavyModePreview',
+  'heavyCopyBtn',
+  'heavySyncBtn',
+]
+
 console.log('panel-loader self-check')
 console.log('  root: ' + ROOT)
 
@@ -197,6 +222,51 @@ check('dispatch module wires the v1.9 guards and badges', () => {
   assert(code.includes('Object.assign(args, readDispatchGuards())'), 'guards are not merged into the deepseek_code args')
 })
 
+check('assembled HTML carries the heavy-mode DOM ids', () => {
+  const missing = HEAVY_IDS.filter((id) => !html.includes('id="' + id + '"'))
+  assert(missing.length === 0, 'missing heavy-mode ids: ' + missing.join(', '))
+  // 4 选 1 模式分段条：日常单兵默认选中，其余三个重型模式按需展开。
+  for (const mode of ['single', 'race', 'review', 'dag']) {
+    assert(html.includes('data-mode="' + mode + '"'), 'heavyModePills is missing data-mode="' + mode + '"')
+  }
+  const singleBtn = /<button[^>]*data-mode="single"[^>]*>/.exec(html)
+  assert(singleBtn, 'heavyModePills has no single button')
+  assert(/aria-checked="true"/.test(singleBtn[0]), 'single must be the default checked heavy mode')
+  // 渐进式披露：配置区默认 hidden，single 模式下不渲染任何重型配置。
+  assert(/id="heavyModePanel"[^>]*\shidden/.test(html), 'heavyModePanel must default to hidden')
+  // 位置：#dispatch-guards-box 下方、composer-feedback 上方。
+  const guardsAt = html.indexOf('id="dispatch-guards-box"')
+  const heavyAt = html.indexOf('id="heavy-modes-box"')
+  const feedbackAt = html.indexOf('class="composer-feedback"')
+  assert(guardsAt >= 0 && heavyAt > guardsAt, 'heavy-modes-box must sit below dispatch-guards-box')
+  assert(feedbackAt > heavyAt, 'heavy-modes-box must sit above composer-feedback')
+})
+
+check('heavy-modes module renders race / review / dag and never breaks single', () => {
+  const file = listing.modules.find((m) => m.name === '02c-heavy-modes.js')
+  assert(file, 'missing js module 02c-heavy-modes.js')
+  const code = fs.readFileSync(path.join(JS_DIR, file.name), 'utf8')
+  assert(/PanelModules\.define\s*\(\s*(['"])heavy-modes\1/.test(code), '02c-heavy-modes.js does not define "heavy-modes"')
+  // 结构化派单指令必须落在真实工具上。
+  assert(code.includes('multimodel_parallel'), 'heavy-modes does not build a multimodel_parallel call')
+  assert(code.includes('multimodel_pipeline'), 'heavy-modes does not build a multimodel_pipeline call')
+  for (const token of ["mode: 'race'", 'reviewBy', 'dependsOn', 'contractFile', 'allowPaidInRace', 'promptPreview']) {
+    assert(code.includes(token), file.name + ' does not wire ' + token)
+  }
+  // single 模式：配置区保持 hidden，不接管 dispatch 的派单与护栏流程。
+  assert(code.includes("h.mode === 'single'"), 'heavy-modes does not special-case the single mode')
+  assert(!/deepseek_code/.test(code), 'heavy-modes must not touch the deepseek_code dispatch flow')
+})
+
+check('init declares heavy-modes and mounts it', () => {
+  const file = listing.modules.find((m) => m.name === '08-init.js')
+  assert(file, 'missing js module 08-init.js')
+  const code = fs.readFileSync(path.join(JS_DIR, file.name), 'utf8')
+  assert(/'heavy-modes'/.test(code), 'init does not declare the heavy-modes dependency')
+  assert(code.includes('initHeavyModes'), 'init never mounts the heavy-modes panel')
+  assert(code.includes('renderHeavyModes'), 'init never refreshes the heavy-modes panel')
+})
+
 check('every split file stays under ' + MAX_MODULE_LINES + ' lines', () => {
   const all = [listing.shell, listing.styles, ...listing.modules]
   const tooBig = all.filter((f) => f.lines > MAX_MODULE_LINES)
@@ -220,10 +290,11 @@ check('all 01~08 JS modules use PanelModules.define(...)', () => {
   }
 })
 
-check('the 02b / 03b helper modules are declared through PanelModules.define(...)', () => {
+check('the 02b / 02c / 03b helper modules are declared through PanelModules.define(...)', () => {
   const re = /PanelModules\.define\s*\(\s*(['"])(.*?)\1\s*,\s*\[([^\]]*)\]/
   const expected = {
     '02b-usage-viz.js': { name: 'usage-viz', deps: ['state-bridge', 'dispatch'] },
+    '02c-heavy-modes.js': { name: 'heavy-modes', deps: ['state-bridge', 'dispatch'] },
     '03b-checkin-feedback.js': { name: 'checkin-feedback', deps: ['state-bridge'] },
   }
   for (const [fileName, want] of Object.entries(expected)) {

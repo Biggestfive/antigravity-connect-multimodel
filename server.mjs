@@ -1534,6 +1534,9 @@ const {
   createWorktreeForTask,
   syncAndCleanupWorktree,
   attributeParallelChanges,
+  // Race mode (Best-of-N) hands the losing sub-jobs to the server's deep cancellation, so a lost
+  // branch stops immediately instead of burning quota next to the winner.
+  cancelJobDeep,
   quotaDeltaOf,
 })
 

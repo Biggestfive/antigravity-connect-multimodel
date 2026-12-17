@@ -965,12 +965,18 @@ function cleanupTaskBranch(repoDir, branchName, headSha, result) {
  * share the same git config (they do — a worktree uses the repo's config), so
  * keep `core.autocrlf` and friends consistent if you compare content yourself.
  *
+ * `skipSync: true` throws the worktree away WITHOUT copying anything back. It
+ * exists for Best-of-N race mode: only the winning branch may write to the real
+ * workspace, so every losing branch is cleaned with `skipSync` and can never
+ * pollute the main checkout. All file lists stay empty in that case.
+ *
  * @param {object} options
  * @param {string} options.repoDir
  * @param {string} options.worktreeDir
  * @param {string[]} [options.allowPaths] empty/absent = no restriction
  * @param {string} [options.branchName] optional branch to clean up
  * @param {string} [options.baseCommit] creation commit; read from the marker when omitted
+ * @param {boolean} [options.skipSync] skip collect+apply (discard changes), cleanup only
  * @returns {{
  *   repoDir: string, worktreeDir: string,
  *   syncedFiles: string[], copiedFiles: string[], deletedFiles: string[],
@@ -980,7 +986,7 @@ function cleanupTaskBranch(repoDir, branchName, headSha, result) {
  *   errors: string[], branchDeleted: boolean, cleaned: boolean,
  * }}
  */
-export function syncAndCleanupWorktree({ repoDir, worktreeDir, allowPaths, branchName, baseCommit } = {}) {
+export function syncAndCleanupWorktree({ repoDir, worktreeDir, allowPaths, branchName, baseCommit, skipSync = false } = {}) {
   const repo = resolveExistingDir(repoDir, 'repoDir')
   const wt = resolveExistingDir(worktreeDir, 'worktreeDir')
 
@@ -1011,17 +1017,22 @@ export function syncAndCleanupWorktree({ repoDir, worktreeDir, allowPaths, branc
     const headRes = runGit(wt, ['rev-parse', '--verify', 'HEAD'])
     if (headRes.status === 0) headSha = headRes.text.trim()
 
-    const changes = collectWorktreeChanges({ worktreeDir: wt, baseCommit })
-    const resolvedBaseCommit = resolveBaseCommit({ worktreeDir: wt, baseCommit })
-    applyWorktreeChanges({
-      repoDir: repo, worktreeDir: wt, allowPaths, changes,
-      baseCommit: resolvedBaseCommit, result,
-    })
+    // Discard mode (race loser): never read or touch the main workspace.
+    if (!skipSync) {
+      const changes = collectWorktreeChanges({ worktreeDir: wt, baseCommit })
+      const resolvedBaseCommit = resolveBaseCommit({ worktreeDir: wt, baseCommit })
+      applyWorktreeChanges({
+        repoDir: repo, worktreeDir: wt, allowPaths, changes,
+        baseCommit: resolvedBaseCommit, result,
+      })
+    }
   } catch (err) {
     result.errors.push(asString(err && err.message || err))
   } finally {
     try {
-      result.cleaned = cleanupWorktree(repo, wt, { branchName, headSha, result })
+      // In discard mode the worktree tip holds work nobody asked to keep, so the optional
+      // throwaway-branch cleanup is disabled too (an empty `headSha` makes it a no-op).
+      result.cleaned = cleanupWorktree(repo, wt, { branchName, headSha: skipSync ? '' : headSha, result })
     } catch (err) {
       result.errors.push(asString(err && err.message || err))
       result.cleaned = false
