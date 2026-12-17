@@ -152,6 +152,30 @@ PanelModules.define('init', [
     if (state.activeTab === 'manage') checkConnectors();
     showToast('已刷新全部数据', 'ok');
   });
+  // 重启：优先整页 reload（DOM 与脚本全部回到初始态）；宿主 iframe 拦截或静默忽略 reload 时，
+  // 退回 connect() 做一次全量重连刷新，避免按钮看起来毫无反应。
+  var restartFallbackTimer = 0;
+  if ($('topRestartBtn')) {
+    $('topRestartBtn').addEventListener('click', function () {
+      clearLoginOAuthPolling();
+      clearQwenworkOAuthPolling();
+      setConn('warn', '重启中…');
+      showToast('正在重启侧边栏…', 'ok');
+      if (restartFallbackTimer) { clearTimeout(restartFallbackTimer); restartFallbackTimer = 0; }
+      try {
+        window.location.reload();
+      } catch (err) {
+        // reload 被宿主直接禁止：立即退回全量重连。
+        connect();
+        return;
+      }
+      // 300ms 后仍停在当前页面，说明 reload 被静默忽略 → 全量重连刷新兜底。
+      restartFallbackTimer = setTimeout(function () {
+        restartFallbackTimer = 0;
+        connect();
+      }, 300);
+    });
+  }
   $('model').addEventListener('change', function () {
     renderModelChips(modelById(state.selectedRoute, $('model').value));
     renderContextAndEffort();

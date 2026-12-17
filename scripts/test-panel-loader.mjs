@@ -377,6 +377,26 @@ check('init declares usage-viz and binds the check-in probe button', () => {
   assert(code.includes('renderUsageViz'), 'init never refreshes the usage visualization')
 })
 
+check('topbar exposes the restart button and init wires it', () => {
+  assert(html.includes('id="topRestartBtn"'), 'assembled HTML is missing #topRestartBtn')
+  const btn = /<button[^>]*id="topRestartBtn"[^>]*>/.exec(html)
+  assert(btn, '#topRestartBtn is not a <button> element')
+  assert(btn[0].includes('btn btn--ghost btn--icon'), '#topRestartBtn must reuse the topbar icon button classes')
+  assert(/title="重启侧边栏并重连"/.test(btn[0]), '#topRestartBtn is missing the title attribute')
+  assert(/aria-label="重启侧边栏并重连"/.test(btn[0]), '#topRestartBtn is missing the aria-label attribute')
+  const after = html.indexOf('id="topRefreshBtn"')
+  const at = html.indexOf('id="topRestartBtn"')
+  assert(after >= 0 && at > after, '#topRestartBtn must sit next to #topRefreshBtn')
+
+  const file = listing.modules.find((m) => m.name === '08-init.js')
+  assert(file, 'missing js module 08-init.js')
+  const code = fs.readFileSync(path.join(JS_DIR, file.name), 'utf8')
+  assert(code.includes("$('topRestartBtn').addEventListener('click'"), 'init does not bind #topRestartBtn')
+  for (const token of ['clearLoginOAuthPolling()', 'clearQwenworkOAuthPolling()', "setConn('warn', '重启中…')", "showToast('正在重启侧边栏…', 'ok')", 'window.location.reload()', 'connect()']) {
+    assert(code.includes(token), 'init restart handler does not call ' + token)
+  }
+})
+
 check('inspectPanelModules reports a valid dependency graph', () => {
   const info = inspectPanelModules({ panelDir: PANEL_DIR })
   assert(info.ok === true, 'inspectPanelModules ok !== true')
