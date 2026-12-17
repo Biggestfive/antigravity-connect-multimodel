@@ -410,24 +410,24 @@ const ORCHESTRATION_PRESETS = [
     id: 'flagship-balanced',
     name: '旗舰均衡',
     description:
-      '规划用 Step-5（视觉多模态 + 复杂架构），执行用 deepseek-flash（x0.1 高性价比长程 Agent），审核用 GLM-5.4 max 严格复核。',
+      '规划用 Step-5（12.01 正式版，视觉多模态 + 复杂架构，Token 剪枝 -53%），执行用 deepseek-flash（12.14 V4.1-Flash 并行工具调用，x0.1 高性价比长程 Agent），审核用 GLM-5.4 max（11.23 Loop Transformer 循环推演）严格复核。三者同走 qwenwork 通道，规避未启用通道。',
     badge: '推荐',
     mode: 'preset',
     roles: {
-      planner: { route: 'workbuddy', model: 'step-5', thinkingEffort: 'high' },
+      planner: { route: 'qwenwork', model: 'step-5', thinkingEffort: 'high' },
       executor: { route: 'qwenwork', model: 'deepseek-flash', thinkingEffort: 'high' },
-      reviewer: { route: 'workbuddy', model: 'glm-5.4', thinkingEffort: 'max' },
+      reviewer: { route: 'qwenwork', model: 'glm-5.4', thinkingEffort: 'max' },
     },
   },
   {
     id: 'fast-frugal',
     name: '极速省积分',
     description:
-      '全程走低倍率 Flash 档：规划与审核用 qwenwork/deepseek-flash，执行用 trae/deepseek-v4.1-flash（x0.06，350k）。',
+      '全程走低倍率 Flash 档：规划用 Ling-3.1-Flash（7:1 混合线性注意力，1M 上下文，x0.1），执行用 trae/deepseek-v4.1-flash（x0.06，350k），审核用 qwenwork/deepseek-flash（x0.1，1M）。',
     badge: '省积分',
     mode: 'preset',
     roles: {
-      planner: { route: 'qwenwork', model: 'deepseek-flash', thinkingEffort: 'high' },
+      planner: { route: 'qwenwork', model: 'ling-3.1-flash', thinkingEffort: 'high' },
       executor: { route: 'trae', model: 'deepseek-v4.1-flash', thinkingEffort: 'high' },
       reviewer: { route: 'qwenwork', model: 'deepseek-flash', thinkingEffort: 'high' },
     },
@@ -436,13 +436,26 @@ const ORCHESTRATION_PRESETS = [
     id: 'fullstack-ui',
     name: '全栈前端',
     description:
-      '规划交给 MiniMax-M4 把握 UI 审美与多文件前端落地，执行用 deepseek-flash 写后端/终端，审核用 GLM-5.4 max 把关。',
+      '规划交给 MiniMax-M4（12.03 正式版，UI 审美 + 原生多模态，x0.35）把握多文件前端落地，执行用 qwenwork/deepseek-flash（x0.1，1M）写后端/终端，审核用 qwenwork/glm-5.4 max 把关。',
     badge: '前端',
     mode: 'preset',
     roles: {
       planner: { route: 'workbuddy', model: 'minimax-m4', thinkingEffort: 'high' },
       executor: { route: 'qwenwork', model: 'deepseek-flash', thinkingEffort: 'high' },
-      reviewer: { route: 'workbuddy', model: 'glm-5.4', thinkingEffort: 'max' },
+      reviewer: { route: 'qwenwork', model: 'glm-5.4', thinkingEffort: 'max' },
+    },
+  },
+  {
+    id: 'deep-repo',
+    name: '整仓深水区',
+    description:
+      '规划用 Kimi K3.1 Pro（10.24 2.8–3T MoE + 1M 跨文件整仓理解，走 workbuddy x0.97 避开 x2.4），执行用 deepseek-flash（x0.1），审核用 GLM-5.4 max。',
+    badge: '深水区',
+    mode: 'preset',
+    roles: {
+      planner: { route: 'workbuddy', model: 'kimi-k3.1-pro', thinkingEffort: 'high' },
+      executor: { route: 'qwenwork', model: 'deepseek-flash', thinkingEffort: 'high' },
+      reviewer: { route: 'qwenwork', model: 'glm-5.4', thinkingEffort: 'max' },
     },
   },
   {

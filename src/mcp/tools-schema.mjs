@@ -165,7 +165,7 @@ export function createTools({
     {
       name: 'multimodel_orchestration',
       description:
-        '读取或设定【规划架构 planner / 编码执行 executor / 审核复核 reviewer】三个阶段的默认模型、思考强度与上下文窗口，或切换内置预设（flagship-balanced / fast-frugal / fullstack-ui / zero-cost），或设为 auto 交由大模型自主编排。设定会持久化到插件数据；deepseek_code / deepseek_parallel 不会自动套用，需由主模型按这里的设定显式传 route/model。',
+        '读取或设定【规划架构 planner / 编码执行 executor / 审核复核 reviewer】三个阶段的默认模型、思考强度与上下文窗口，或切换内置预设（flagship-balanced 旗舰均衡 / fast-frugal 极速省积分 / fullstack-ui 全栈前端 / deep-repo 整仓深水区 / zero-cost 零积分免费），或设为 auto 交由大模型自主编排。设定会持久化到插件数据；deepseek_code / deepseek_parallel 不会自动套用，需由主模型按这里的设定显式传 route/model。',
       inputSchema: {
         type: 'object',
         properties: {
