@@ -54,9 +54,10 @@ import {
   workbuddyVaultAccountId,
   writeWorkbuddyVaultEntry,
 } from '../src/accounts/connector-auth.mjs'
-// Plugin-owned JSON stores protect token fields with Windows DPAPI before hitting the disk. The
-// connector reads them back through `unprotectSecretFields`; tests that read the raw file directly
-// must do the same, otherwise a `dpapi:v1:` envelope is compared against the plaintext expectation.
+// Shared connector stores (.trae-auth.cn.json / .workbuddy-pool.cn.json / .workbuddy-accounts.json)
+// are written in the upstream PLAINTEXT format: the external dsh-connect-* connectors read these
+// files directly and cannot decrypt a `dpapi:v1:` envelope. Only the plugin-owned .qwenwork-pool.json
+// protects its tokens, so that one is read back through `unprotectSecret` when checking raw bytes.
 import { unprotectSecret } from '../src/accounts/secret-store.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
@@ -82,6 +83,14 @@ function cleanup(dir) {
 function writeJson(file, document) {
   fs.mkdirSync(path.dirname(file), { recursive: true })
   fs.writeFileSync(file, JSON.stringify(document, null, 2) + '\n', 'utf8')
+}
+
+// A token in a shared connector file must be byte-for-byte plaintext — a `dpapi:v1:` envelope here
+// would make the external connector see an empty/signed-out account. This assertion fails on any
+// accidental encryption of a field the external connector needs to read.
+function plainSecret(actual, expected, label) {
+  assert(typeof actual === 'string' && actual === expected,
+    label + ': expected raw plaintext ' + JSON.stringify(expected) + ', got ' + JSON.stringify(actual))
 }
 
 // ---------- shared fixtures ----------
@@ -482,7 +491,7 @@ async function testTraeCredentialDedupe() {
     const saved1 = resultOf(run1, 2)
     assert(saved1.isError === false, 'the first Trae credential import did not error: ' + textOf(saved1))
     assert(saved1.structuredContent.accountCount === 1, 'the first import reports 1 account (got ' + saved1.structuredContent.accountCount + ')')
-    assert(unprotectSecret(readTraeFile().credentials[0].accessToken) === firstToken, 'the first token is on disk')
+    plainSecret(readTraeFile().credentials[0].accessToken, firstToken, 'the first token is on disk as plaintext (connector-readable)')
 
     const run2 = await importTrae({
       accessToken: secondToken, userId: '90002', accountName: 'trae-dup-account',
@@ -496,8 +505,8 @@ async function testTraeCredentialDedupe() {
       'a refreshed token for the same userId stays ONE account (got ' + saved2.structuredContent.accountCount + ')')
     const afterRefresh = readTraeFile()
     assert(afterRefresh.credentials.length === 1, 'the file holds exactly one credential row: ' + JSON.stringify(afterRefresh.credentials))
-    assert(unprotectSecret(afterRefresh.credentials[0].accessToken) === secondToken, 'the newest accessToken replaced the previous one')
-    assert(!afterRefresh.credentials.some((c) => unprotectSecret(c.accessToken) === firstToken), 'the superseded token is gone')
+    plainSecret(afterRefresh.credentials[0].accessToken, secondToken, 'the newest accessToken replaced the previous one')
+    assert(!afterRefresh.credentials.some((c) => c.accessToken === firstToken), 'the superseded token is gone')
     assert(afterRefresh.credentials[0].userId === '90002', 'the surviving row still names its userId')
     ok('a token refresh for the same userId updates its row instead of appending a duplicate account')
 
@@ -553,8 +562,8 @@ async function testTraeCredentialDedupe() {
     assert(written.credentials.length === 2, 'the rewritten file holds two rows: ' + JSON.stringify(written.credentials))
     const dupRow = written.credentials.find((c) => c.userId === '90002') || null
     assert(dupRow, 'the refreshed account kept its row')
-    assert(unprotectSecret(dupRow.accessToken) === legacyNew, 'the row with the later expiresAtMs won (got ' + dupRow.accessToken + ')')
-    assert(!written.credentials.some((c) => unprotectSecret(c.accessToken) === legacyOld), 'the stale duplicate row is gone')
+    plainSecret(dupRow.accessToken, legacyNew, 'the row with the later expiresAtMs won')
+    assert(!written.credentials.some((c) => c.accessToken === legacyOld), 'the stale duplicate row is gone')
     assert(written.credentials.every((c) => c.accessToken), 'no token-less row was written')
     assert(saved3.structuredContent.backupFile && fs.existsSync(saved3.structuredContent.backupFile),
       'the pre-dedupe file was backed up before the atomic rewrite')
@@ -751,7 +760,7 @@ async function testServerStdio() {
     assert(sync.structuredContent.credentialFile === traeFile, 'sync returns the credential file it wrote')
     const traeDoc = JSON.parse(fs.readFileSync(traeFile, 'utf8'))
     assert(Array.isArray(traeDoc.credentials) && traeDoc.credentials.length === 1, 'one credential persisted')
-    assert(unprotectSecret(traeDoc.credentials[0].accessToken) === token, 'the decrypted token was persisted')
+    plainSecret(traeDoc.credentials[0].accessToken, token, 'the decrypted token was persisted as plaintext (connector-readable)')
     assert(traeDoc.credentials[0].accountName === 'trae-coupled-user', 'the account name was persisted')
     assert(traeDoc.credentials[0].host === 'https://api.trae.cn', 'the host was persisted')
     ok('neon_dsh_state accountsSyncDesktop decrypted storage.json and wrote the credential file')
@@ -767,8 +776,8 @@ async function testServerStdio() {
     const accountsDoc = JSON.parse(fs.readFileSync(accountsFile, 'utf8'))
     const row = (accountsDoc.accounts || []).find((item) => item.accountId === 'wb_test123')
     assert(row, 'the account record is stored')
-    assert(unprotectSecret(row.accessToken) === account.accessToken, 'accessToken preserved')
-    assert(unprotectSecret(row.refreshToken) === account.refreshToken, 'refreshToken preserved')
+    plainSecret(row.accessToken, account.accessToken, 'accessToken preserved in plaintext')
+    plainSecret(row.refreshToken, account.refreshToken, 'refreshToken preserved in plaintext')
     assert(row.uid === 'uid-test-1', 'uid preserved')
     assert(row.nickname === '测试账号', 'nickname preserved')
     assert(row.uin === '123456', 'uin preserved')
@@ -797,7 +806,7 @@ async function testServerStdio() {
     const againDoc = JSON.parse(fs.readFileSync(accountsFile, 'utf8'))
     assert(againDoc.accounts.length === 1, 're-import updates the existing record')
     assert(againDoc.accounts[0].nickname === '重命名账号', 're-import refreshed the nickname')
-    assert(unprotectSecret(againDoc.accounts[0].accessToken) === account.accessToken, 're-import kept the token')
+    plainSecret(againDoc.accounts[0].accessToken, account.accessToken, 're-import kept the token in plaintext')
     assert(againDoc.accounts[0].uid === 'uid-test-1', 're-import kept the uid')
     ok('a repeated import updates the same record instead of duplicating it')
 
@@ -2381,6 +2390,15 @@ async function testQwenworkPool() {
     const legacyRow = poolAfterTwo.accounts.find((row) => row.accountId === 'acct-legacy')
     assert(legacyRow.payload.token === 'legacy-token', 'the archived account keeps its own token')
     assert(legacyRow.remaining === null && legacyRow.siteId === 'cn', 'the archived row keeps its site and an unknown quota')
+    // The QwenWork pool is the one fully plugin-owned store: it opts into DPAPI protection, so a
+    // raw read may see a dpapi:v1: envelope. unprotectSecret must recover the original token and
+    // must also pass historical plaintext through unchanged.
+    const rawPoolDoc = JSON.parse(fs.readFileSync(poolFileA, 'utf8').replace(/^\uFEFF/, ''))
+    const rawArchivedToken = rawPoolDoc.accounts.find((row) => row.accountId === 'acct-legacy').payload.token
+    assert(unprotectSecret(rawArchivedToken) === 'legacy-token',
+      'the plugin-owned .qwenwork-pool.json token round-trips through unprotectSecret')
+    assert(unprotectSecret('legacy-plaintext-token') === 'legacy-plaintext-token',
+      'unprotectSecret keeps a historical plaintext pool token readable')
     const credAfterTwo = yamlMod.parse(fs.readFileSync(credFileA, 'utf8'))
     assert(credAfterTwo.records['llm-qwenwork/cn'].payload.token === 'token-two',
       'the credentials slot holds the NEW account')

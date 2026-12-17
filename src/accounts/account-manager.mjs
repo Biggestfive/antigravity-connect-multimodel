@@ -71,7 +71,6 @@ import {
 } from './connector-auth.mjs'
 import {
   hardenFilePermissions,
-  protectSecretFields,
   unprotectSecretFields,
 } from './secret-store.mjs'
 import { clearRouteCooldown } from '../routes/health-cooldown.mjs'
@@ -543,11 +542,11 @@ export function createAccountManager(deps = {}) {
       }
     }
     const tmp = `${file}.tmp-${process.pid}-${Date.now()}`
-    // This is a plugin-owned JSON store (never .credentials.yaml / .env): protect the token
-    // fields before they hit the disk. On a host without DPAPI the values stay plaintext and a
-    // structured warning is emitted, so the connector keeps working with its legacy format.
-    const persisted = protectSecretFields(data)
-    fs.writeFileSync(tmp, JSON.stringify(persisted, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 })
+    // Shared connector store (.workbuddy-pool.cn.json / .trae-auth.cn.json /
+    // .workbuddy-accounts.json). The external dsh-connect-* connectors read these files directly
+    // and cannot decrypt a dpapi:v1: envelope, so keep tokens in the upstream plaintext format.
+    // Privacy is enforced by the owner-only ACL below, not by encrypting the field values.
+    fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 })
     hardenFilePermissions(tmp)
     fs.renameSync(tmp, file)
     return backupFile

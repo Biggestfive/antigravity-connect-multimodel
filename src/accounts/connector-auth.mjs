@@ -1173,12 +1173,14 @@ export function writeQwenworkPool({ dshHome, pool } = {}) {
     })
   }
   const updatedAt = new Date().toISOString()
+  // `.qwenwork-pool.json` is the only fully plugin-owned account pool: no external connector
+  // reads it, so its tokens are the one set that may be DPAPI-protected on disk.
   writeJsonDocumentFile(poolFile, {
     version: QWENWORK_POOL_VERSION,
     updatedAt,
     rotation,
     accounts,
-  })
+  }, 0o600, { encryptSecrets: true })
   return { ok: true, poolFile, accountCount: accounts.length, updatedAt }
 }
 
@@ -2253,15 +2255,28 @@ function readJsonDocumentFile(file) {
 
 /**
  * Write a plugin-owned JSON document atomically (tmp + rename), owner-only, creating its
- * directory. Sensitive fields are protected with DPAPI before hitting the disk; on a host
- * without DPAPI they stay plaintext and a structured warning is emitted.
+ * directory.
+ *
+ * By default the document is written VERBATIM. Only callers that pass
+ * `{ encryptSecrets: true }` have their sensitive fields protected with DPAPI first; on a host
+ * without DPAPI those values stay plaintext and a structured warning is emitted. This opt-in is
+ * deliberate: most of these files (`.trae-auth.cn.json`, `.workbuddy-pool.cn.json`,
+ * `.workbuddy-accounts.json`, `workbuddy-vault`, check-in state files) are read by the external
+ * `dsh-connect-*` connectors, which cannot decrypt a `dpapi:v1:` envelope and would see every
+ * account as signed out. The one fully plugin-private store that opts in is `.qwenwork-pool.json`.
+ *
+ * @param {string} file
+ * @param {object} document
+ * @param {number} [mode] file mode (POSIX); ACLs are always hardened via hardenFilePermissions
+ * @param {{ encryptSecrets?: boolean }} [opts]
  */
-function writeJsonDocumentFile(file, document, mode = 0o600) {
+function writeJsonDocumentFile(file, document, mode = 0o600, opts = {}) {
   const target = String(file || '').trim()
   if (!target) throw new Error('writeJsonDocumentFile: file is required')
   fs.mkdirSync(path.dirname(target), { recursive: true, mode: 0o700 })
   const tmp = `${target}.${process.pid}-${Date.now()}.tmp`
-  fs.writeFileSync(tmp, `${JSON.stringify(protectSecretFields(document), null, 2)}\n`, { encoding: 'utf8', mode })
+  const persisted = opts && opts.encryptSecrets === true ? protectSecretFields(document) : document
+  fs.writeFileSync(tmp, `${JSON.stringify(persisted, null, 2)}\n`, { encoding: 'utf8', mode })
   hardenFilePermissions(tmp, { mode })
   fs.renameSync(tmp, target)
   return target
