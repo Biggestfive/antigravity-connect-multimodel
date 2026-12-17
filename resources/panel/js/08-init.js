@@ -152,29 +152,11 @@ PanelModules.define('init', [
     if (state.activeTab === 'manage') checkConnectors();
     showToast('已刷新全部数据', 'ok');
   });
-  // 重启：优先整页 reload（DOM 与脚本全部回到初始态）；宿主 iframe 拦截或静默忽略 reload 时，
-  // 退回 connect() 做一次全量重连刷新，避免按钮看起来毫无反应。
-  var restartFallbackTimer = 0;
+  // 重启：MCP Apps 侧边栏运行在宿主管理的 srcdoc / 沙箱 iframe 里，location.reload() 会让 iframe
+  // 失联/白屏（且重复 ui/initialize 握手失败还会中断后续状态拉取），因此改为原位软重启：
+  // 清理轮询 → 尽力重握手 → 重新拉取全部状态并回到派单页，全程不离开当前文档。
   if ($('topRestartBtn')) {
-    $('topRestartBtn').addEventListener('click', function () {
-      clearLoginOAuthPolling();
-      clearQwenworkOAuthPolling();
-      setConn('warn', '重启中…');
-      showToast('正在重启侧边栏…', 'ok');
-      if (restartFallbackTimer) { clearTimeout(restartFallbackTimer); restartFallbackTimer = 0; }
-      try {
-        window.location.reload();
-      } catch (err) {
-        // reload 被宿主直接禁止：立即退回全量重连。
-        connect();
-        return;
-      }
-      // 300ms 后仍停在当前页面，说明 reload 被静默忽略 → 全量重连刷新兜底。
-      restartFallbackTimer = setTimeout(function () {
-        restartFallbackTimer = 0;
-        connect();
-      }, 300);
-    });
+    $('topRestartBtn').addEventListener('click', restartPanel);
   }
   $('model').addEventListener('change', function () {
     renderModelChips(modelById(state.selectedRoute, $('model').value));
@@ -317,6 +299,43 @@ PanelModules.define('init', [
     throw lastErr || new Error('ui/initialize failed');
   }
 
+  // 原位软重启：不 reload 文档，只把可重建的运行时状态、模型列表、额度与任务列表重新拉一遍。
+  async function restartPanel() {
+    var btn = $('topRestartBtn');
+    if (btn) btn.disabled = true;
+    try {
+      clearLoginOAuthPolling();
+      clearQwenworkOAuthPolling();
+      state.running = false;
+      setStatus('', '');
+      setConn('warn', '重连中…');
+      showToast('正在重连并重置面板…', 'ok');
+      // 宿主可能拒绝重复 ui/initialize 握手：失败也不能中断后续的状态拉取。
+      try {
+        var init = await initHandshake();
+        if (init && init.hostContext) applyHostContext(init.hostContext);
+        applyHostCapabilities(init && init.hostCapabilities);
+        rpcNotify('ui/notifications/initialized', {});
+      } catch (_e) {}
+      await loadSavedState();
+      await refreshModels();
+      renderHeavyModes();
+      loadOrchestration();
+      refreshQuota(true).then(function () { renderUsageViz(); }, function () {});
+      refreshJobs();
+      switchTab('dispatch');
+      state.connected = true;
+      setConn('ok', '已连接');
+      showToast('侧边栏已重连恢复', 'ok');
+    } catch (err) {
+      state.connected = false;
+      setConn('err', '未连接');
+      setStatus('重连失败：' + err.message, 'err');
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
   async function connect() {
     renderQuota(null);
     try {
@@ -354,6 +373,7 @@ PanelModules.define('init', [
   return {
     switchTab: switchTab,
     connect: connect,
+    restartPanel: restartPanel,
     initHandshake: initHandshake,
     initScrollMasks: initScrollMasks,
     scheduleScrollMasks: scheduleScrollMasks,

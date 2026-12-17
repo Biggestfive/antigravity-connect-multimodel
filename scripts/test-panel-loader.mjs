@@ -392,7 +392,18 @@ check('topbar exposes the restart button and init wires it', () => {
   assert(file, 'missing js module 08-init.js')
   const code = fs.readFileSync(path.join(JS_DIR, file.name), 'utf8')
   assert(code.includes("$('topRestartBtn').addEventListener('click'"), 'init does not bind #topRestartBtn')
-  for (const token of ['clearLoginOAuthPolling()', 'clearQwenworkOAuthPolling()', "setConn('warn', '重启中…')", "showToast('正在重启侧边栏…', 'ok')", 'window.location.reload()', 'connect()']) {
+  // 软重启：MCP Apps 侧边栏运行在宿主管理的 srcdoc / 沙箱 iframe 中，整页 reload 会让 iframe
+  // 失联白屏，所以重启只做原位重连刷新，任何地方都不得再调用 window.location.reload()。
+  assert(code.includes('restartPanel'), 'init does not implement restartPanel()')
+  assert(/async function restartPanel\s*\(/.test(code), 'restartPanel is not an async function')
+  assert(!code.includes('window.location.reload('), 'init must not call window.location.reload(')
+  for (const token of [
+    'clearLoginOAuthPolling()',
+    'clearQwenworkOAuthPolling()',
+    'loadSavedState()',
+    'refreshModels()',
+    "switchTab('dispatch')",
+  ]) {
     assert(code.includes(token), 'init restart handler does not call ' + token)
   }
 })
