@@ -144,11 +144,15 @@ function staticChecks() {
   }
   check(src.includes('watchdog.recordActivity('), 'stdout/stderr 与 status file 进度喂给 watchdog')
 
-  const classifyBody = functionBodyOf(src, 'classifyFailoverError')
+  // The failover classifier was extracted to a zero-dependency module. Scan BOTH files so the
+  // assertion follows the function to its new home instead of locking it to server.mjs's layout.
+  const failoverSrc = fs.readFileSync(path.join(pluginRoot, 'src', 'worker', 'failover-classifier.mjs'), 'utf8')
+  const classifyBody = functionBodyOf(src, 'classifyFailoverError') || functionBodyOf(failoverSrc, 'classifyFailoverError')
   check(
     classifyBody.includes("return 'stall_timeout'") && /stall_timeout/i.test(classifyBody),
-    'classifyFailoverError（按函数名定位）识别 stall_timeout 并进入故障切换',
+    'classifyFailoverError（server.mjs + failover-classifier.mjs 跨文件定位）识别 stall_timeout 并进入故障切换',
   )
+  check(src.includes("from './src/worker/failover-classifier.mjs'"), 'server.mjs 引入 failover-classifier.mjs 并继续调用分类器')
 
   // -- host verification --
   check(runWorkerWithFallbackBody.includes('runVerifyAndAutoFix({'), 'runWorkerWithFallback 调用 runVerifyAndAutoFix')

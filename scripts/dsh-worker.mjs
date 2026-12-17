@@ -36,6 +36,7 @@ const VALUE_KEYS = new Set([
   'workdir', 'task', 'taskfile', 'sessionid', 'route', 'desktophome', 'model',
   'thinkingeffort', 'overlayfile', 'statusfile', 'dshroot', 'routesdir', 'logdir', 'dshbin',
   'timeoutms', 'softdeadlinems', 'graceextensionms', 'stalltimeoutms', 'maxtoolcalls',
+  'allowpaths',
 ])
 const BOOL_KEYS = new Set(['nocontract', 'dryrun', 'help', 'h'])
 
@@ -46,6 +47,7 @@ const RUN_DSH_WORKER_OPTION_KEYS = [
   'statusFile', 'overlayFile', 'desktopHome', 'dshHome', 'dshRoot', 'routesDir', 'dataDir',
   'logDir', 'dshBin', 'timeoutMs', 'softDeadlineMs', 'graceExtensionMs', 'stallTimeoutMs',
   'maxToolCalls', 'noContract', 'dryRun',
+  'allowPaths',
 ]
 
 // Structured options -> CLI-style lowercase keys, so the shared runner can read
@@ -55,6 +57,20 @@ function normalizeRunOptions(options = {}) {
   const out = {}
   for (const key of RUN_DSH_WORKER_OPTION_KEYS) {
     if (src[key] !== undefined && src[key] !== null) out[key.toLowerCase()] = src[key]
+  }
+  // `--allow-paths a,b` / `-AllowPaths a,b` normalizes to a real string array
+  // (also accept a JSON array string from callers that already have one).
+  const rawAllow = out.allowpaths
+  if (Array.isArray(rawAllow)) {
+    out.allowpaths = rawAllow.map((v) => String(v || '').trim()).filter(Boolean)
+  } else if (rawAllow !== undefined && rawAllow !== null && String(rawAllow).trim() !== '') {
+    const text = String(rawAllow).trim()
+    let parsed = null
+    if (text.startsWith('[')) {
+      try { parsed = JSON.parse(text) } catch { /* not JSON: treat as a list */ }
+    }
+    out.allowpaths = (Array.isArray(parsed) ? parsed : text.split(/[,;]/))
+      .map((v) => String(v || '').trim()).filter(Boolean)
   }
   return out
 }
@@ -376,6 +392,23 @@ function runGit(gitArgs, cwd) {
   }
 }
 
+// A pathspec must be a relative path without `..` escapes and without git
+// magic prefix characters before we hand it to `git status -- ...`.
+function normalizeAllowPathSpecs(value) {
+  if (!Array.isArray(value)) return []
+  const out = []
+  for (const raw of value) {
+    const entry = String(raw || '').trim().replace(/\\/g, '/').replace(/^\.\//, '')
+    if (!entry) continue
+    if (/^:/.test(entry)) continue
+    const segments = entry.split('/')
+    if (segments.some((seg) => seg === '..')) continue
+    if (path.isAbsolute(entry) || /^[A-Za-z]:/.test(entry)) continue
+    if (!out.includes(entry)) out.push(entry)
+  }
+  return out
+}
+
 function relativeFromStatusLine(line) {
   if (!line || line.length < 4) return ''
   let rel = line.slice(3).trim()
@@ -384,9 +417,14 @@ function relativeFromStatusLine(line) {
   return rel.replace(/^"|"$/g, '')
 }
 
-function gitStatusMap(root) {
+// When `allowPaths` is a valid non-empty string array, restrict the scan to
+// those pathspecs. An empty/absent scope keeps the original full-repo behavior.
+function gitStatusMap(root, allowPaths) {
   const map = new Map()
-  const out = runGit(['status', '--porcelain'], root)
+  const specs = normalizeAllowPathSpecs(allowPaths)
+  const args = ['status', '--porcelain']
+  if (specs.length > 0) args.push('--', ...specs)
+  const out = runGit(args, root)
   if (!out) return map
   for (const line of out.split(/\r?\n/)) {
     if (!line || line.length < 4) continue
@@ -595,6 +633,9 @@ export async function runDshWorker(options = {}, hooks = {}) {
   const statusFile = args.statusfile ? path.resolve(String(args.statusfile)) : ''
   const noContract = Boolean(args.nocontract)
   const dryRun = Boolean(args.dryrun)
+  // Optional scope hint for the git baseline/after diff. Only meaningful in a
+  // real run (dryRun skips git entirely); an empty scope keeps full-repo behavior.
+  const allowPaths = normalizeAllowPathSpecs(args.allowpaths)
 
   const desktopHome = path.resolve(String(
     args.desktophome || envObj.NEON_DSH_DESKTOP_HOME || path.join(os.homedir(), '.dsh'),
@@ -941,7 +982,7 @@ export async function runDshWorker(options = {}, hooks = {}) {
   // ---------- git baseline ----------
   const startedMs = Date.now()
   const isGit = Boolean(runGit(['rev-parse', '--is-inside-work-tree'], workDir))
-  const beforeMap = isGit ? gitStatusMap(workDir) : new Map()
+  const beforeMap = isGit ? gitStatusMap(workDir, allowPaths) : new Map()
 
   const stamp = formatStamp(new Date()) + '-' + process.pid
   const eventsFile = path.join(logDir, stamp + '.jsonl')
@@ -1136,7 +1177,7 @@ export async function runDshWorker(options = {}, hooks = {}) {
     const changed = []
     let diffStat = null
     if (isGit) {
-      const afterMap = gitStatusMap(workDir)
+      const afterMap = gitStatusMap(workDir, allowPaths)
       for (const key of afterMap.keys()) {
         if (!beforeMap.has(key) || beforeMap.get(key) !== afterMap.get(key)) changed.push(key)
       }
@@ -1155,7 +1196,20 @@ export async function runDshWorker(options = {}, hooks = {}) {
     }
 
     const partialWorkRecovered = changed.length > 0
-    const killClass = control.killSource === 'watchdog' ? classifyWatchdogKill(control.killReason) : ''
+    // Align with the server.mjs legacy spawn watchdog outcome so the dispatcher,
+    // job-store badges and timeout/resume logic can consume either path unchanged:
+    //   killed / killReason / killClass / stallDetected / budgetExceeded.
+    // A kill can originate from the worker's own watchdog, an external signal or
+    // the host AbortSignal; every one of them counts as a kill for the report.
+    const watchdogKilled = Boolean(
+      (watchdogState && watchdogState.killed)
+      || control.killReason
+      || control.interrupted,
+    )
+    const killReason = control.killReason || (watchdogState && watchdogState.killReason) || null
+    // Unknown / signal reasons stay unclassified (null) exactly like the legacy
+    // spawn path, where classifyWatchdogKill() returns '' for anything else.
+    const killClass = classifyWatchdogKill(killReason) || ''
 
     return {
       ok: exitCode === 0 && !control.interrupted,
@@ -1178,9 +1232,11 @@ export async function runDshWorker(options = {}, hooks = {}) {
       // ---------- watchdog / interruption diagnostics ----------
       interrupted: control.interrupted,
       interruptSignal: control.interruptSignal,
-      killed: control.killSource === 'watchdog',
-      killReason: control.killReason,
+      killed: watchdogKilled,
+      killReason,
       killClass: killClass || null,
+      stallDetected: killClass === 'stall_timeout',
+      budgetExceeded: killClass === 'budget_exceeded',
       // Work already on disk survived the interruption; the caller can keep it
       // instead of treating the run as "nothing happened".
       partialWorkRecovered,

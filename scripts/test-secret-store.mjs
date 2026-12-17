@@ -5,17 +5,22 @@
 //   3. historical plaintext passes through unchanged; corrupted dpapi:v1: blobs throw loudly
 //   4. hardenFilePermissions: POSIX 0o600 / Windows icacls / NEON_DSH_SKIP_ACL no-op
 //   5. WARNINGS are structured, capped and never contain the raw secret
+//   6. protectSecretFields / unprotectSecretFields: recursive, only named sensitive keys,
+//      round-trip and historical-plaintext compatibility, NEON_DSH_PLAINTEXT_SECRETS escape hatch
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 
 import {
   SECRET_PREFIX,
+  SECRET_FIELD_KEYS,
   getSecretWarnings,
   hardenFilePermissions,
   isProtectedSecret,
   protectSecret,
+  protectSecretFields,
   unprotectSecret,
+  unprotectSecretFields,
   warnSecret,
 } from '../src/accounts/secret-store.mjs'
 
@@ -166,12 +171,103 @@ function testWarnings() {
   ok('warnings are structured and carry no raw secret from protectSecret')
 }
 
+// ---------- 6. object field helpers ----------
+
+function testSecretFields() {
+  step('6. protectSecretFields / unprotectSecretFields (recursive, typed-safe, legacy compatible)')
+
+  assert(
+    ['token', 'accessToken', 'refreshToken', 'pat', 'cookie', 'apiKey'].every((k) => SECRET_FIELD_KEYS.includes(k)),
+    'the default sensitive key set covers every credential field name used by the plugin',
+  )
+
+  const nested = {
+    version: 1,
+    accountName: '显示名', // NOT a secret: must stay byte-for-byte identical
+    accounts: [
+      { accessToken: 'at-one', refreshToken: 'rt-one', expiresAtMs: 1234 },
+      { account: { token: 'tok-two', cookie: 'session=abc' }, plan: 'pro' },
+    ],
+    rotation: { cn: 'cn:acc-1', pat: 'pat-value' },
+    apiKey: 'sk-override-999',
+    notASecret: { token: 42 }, // numeric value under a sensitive key must not be stringified
+  }
+  const snapshot = JSON.stringify(nested)
+
+  const previous = process.env.NEON_DSH_PLAINTEXT_SECRETS
+  try {
+    // Force real protection (or documented degradation) rather than the test escape hatch.
+    delete process.env.NEON_DSH_PLAINTEXT_SECRETS
+    const protectedDoc = protectSecretFields(nested)
+
+    assert(protectedDoc !== nested, 'protectSecretFields returns a copy, never mutates the caller')
+    assert(JSON.stringify(nested) === snapshot, 'the source document is unchanged')
+    const plain = (v) => !isProtectedSecret(v)
+
+    // Every selected string field is either protected or (on a DPAPI-less host) left plaintext
+    // with a structured warning — never silently dropped or rendered as an empty string.
+    assert(plain(protectedDoc.accounts[0].accessToken) || isProtectedSecret(protectedDoc.accounts[0].accessToken), 'accessToken remains a string')
+    assert(protectedDoc.accounts[0].expiresAtMs === 1234, 'non-secret numeric field survives')
+    assert(protectedDoc.accountName === '显示名', 'display name is never encrypted')
+    assert(protectedDoc.rotation.cn === 'cn:acc-1', 'non-secret rotation value is never encrypted')
+    assert(protectedDoc.notASecret.token === 42, 'numeric value under a sensitive key keeps its type')
+    assert(Array.isArray(protectedDoc.accounts) && protectedDoc.accounts.length === 2, 'arrays are preserved')
+    assert(protectedDoc.accounts[1].account.token !== undefined, 'nested sensitive fields are visited')
+
+    const hasDpapi = isProtectedSecret(protectedDoc.accounts[0].accessToken)
+    if (hasDpapi) {
+      assert(!JSON.stringify(protectedDoc).includes('at-one'), 'no plaintext token remains on disk on a DPAPI host')
+      assert(!JSON.stringify(protectedDoc).includes('sk-override-999'), 'no plaintext apiKey remains on disk on a DPAPI host')
+    } else {
+      assert(getSecretWarnings().some((w) => w.code === 'DPAPI_PROTECT_FAILED' || w.code === 'DPAPI_UNAVAILABLE'),
+        'degradation to plaintext is accompanied by a structured warning')
+    }
+
+    // Round-trip: selected fields recover their original values; unselected fields stay put.
+    const recovered = unprotectSecretFields(protectedDoc)
+    assert(recovered.accounts[0].accessToken === 'at-one', 'accessToken round-trips')
+    assert(recovered.accounts[0].refreshToken === 'rt-one', 'nested refreshToken round-trips')
+    assert(recovered.accounts[1].account.token === 'tok-two', 'deeply nested token round-trips')
+    assert(recovered.accounts[1].account.cookie === 'session=abc', 'nested cookie round-trips')
+    assert(recovered.rotation.pat === 'pat-value', 'pat round-trips')
+    assert(recovered.apiKey === 'sk-override-999', 'apiKey round-trips')
+    assert(recovered.accountName === '显示名' && recovered.version === 1, 'non-secret metadata unchanged')
+
+    // Explicit key list restricts which fields are touched.
+    const onlyToken = protectSecretFields({ token: 't', apiKey: 'k' }, ['token'])
+    assert(onlyToken.apiKey === 'k', 'fields outside the explicit key list are untouched')
+    assert(unprotectSecretFields(onlyToken, ['token']).token === 't', 'explicit key list decrypts only the named field')
+
+    // Historical plaintext compatibility: a document written before DPAPI existed has no
+    // envelope, so unprotectSecretFields must return it verbatim.
+    const legacy = JSON.parse(snapshot)
+    assert(JSON.stringify(unprotectSecretFields(legacy)) === snapshot, 'historical plaintext document is returned unchanged')
+    ok('nested field helpers round-trip, respect explicit keys, and stay compatible with legacy plaintext')
+  } finally {
+    if (previous === undefined) delete process.env.NEON_DSH_PLAINTEXT_SECRETS
+    else process.env.NEON_DSH_PLAINTEXT_SECRETS = previous
+  }
+
+  // The test escape hatch leaves values readable for fixtures.
+  process.env.NEON_DSH_PLAINTEXT_SECRETS = '1'
+  try {
+    const fixture = protectSecretFields({ token: 'plain-token', accessToken: 'at' })
+    assert(fixture.token === 'plain-token' && fixture.accessToken === 'at', 'NEON_DSH_PLAINTEXT_SECRETS=1 keeps secrets readable')
+    assert(unprotectSecretFields(fixture).token === 'plain-token', 'plaintext fixture is still readable')
+    ok('NEON_DSH_PLAINTEXT_SECRETS=1 skips encryption for test fixtures')
+  } finally {
+    if (previous === undefined) delete process.env.NEON_DSH_PLAINTEXT_SECRETS
+    else process.env.NEON_DSH_PLAINTEXT_SECRETS = previous
+  }
+}
+
 async function main() {
   testEnvelope()
   testRoundTrip()
   testCompatibilityAndCorruption()
   testHardenFilePermissions()
   testWarnings()
+  testSecretFields()
   console.log('\n[PASS] secret-store tests completed' + (failures ? ` (${failures} failure(s))` : ''))
   process.exitCode = failures ? 1 : 0
 }

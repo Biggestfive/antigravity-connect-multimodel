@@ -103,9 +103,11 @@ export function createConnectorUpdater(deps = {}) {
         if (fs.existsSync(pkgJson)) {
           installed = true
           location = dir.startsWith(__dirname) ? 'plugin' : 'desktop'
-          try { currentVersion = JSON.parse(fs.readFileSync(pkgJson, 'utf8')).version || null } catch {}
+          // A partially written / corrupt package.json is not fatal for a version check: keep
+          // the connector listed as installed without a resolved current version.
+          try { currentVersion = JSON.parse(fs.readFileSync(pkgJson, 'utf8')).version || null } catch { /* unreadable package.json: leave currentVersion null */ }
         }
-      } catch {}
+      } catch { /* package dir vanished mid-scan: treat as not installed */ }
       let latestVersion = null
       let checkError = null
       try {
@@ -384,7 +386,7 @@ export function createConnectorUpdater(deps = {}) {
       if (trimmed) {
         try { parsed = JSON.parse(trimmed) } catch {
           const idx = trimmed.indexOf('{')
-          if (idx >= 0) { try { parsed = JSON.parse(trimmed.slice(idx)) } catch {} }
+          if (idx >= 0) { try { parsed = JSON.parse(trimmed.slice(idx)) } catch { /* trailing log noise after JSON: keep parsed null */ } }
         }
       }
       if (parsed && typeof parsed === 'object') {

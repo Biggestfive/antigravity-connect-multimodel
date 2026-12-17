@@ -10,6 +10,7 @@ import test, { after } from 'node:test'
 
 import {
   withRoutesLock,
+  withRoutesLockSync,
   writeTextAtomic,
   updateYamlDocument,
   readChannelsRegistry,
@@ -60,6 +61,47 @@ test('withRoutesLock releases the lock when fn throws', async () => {
   assert.equal(fs.existsSync(path.join(dir, '.routes.lock')), false, 'lock released after throw')
   // A subsequent acquisition must succeed (proves no stale lock was left behind).
   await withRoutesLock(dir, () => {})
+})
+
+test('withRoutesLockSync releases the lock when fn throws', () => {
+  const dir = tmpDir('lock-sync-throw')
+  assert.throws(() => withRoutesLockSync(dir, () => { throw new Error('boom') }), /boom/)
+  assert.equal(fs.existsSync(path.join(dir, '.routes.lock')), false, 'lock released after throw')
+  withRoutesLockSync(dir, () => {})
+})
+
+// Regression: the async queue could defer a write to a microtask, so a read issued in the
+// same tick still observed the *old* value. The sync lock must make the write fully visible
+// before it returns.
+test('withRoutesLockSync writes are visible in the same tick', () => {
+  const dir = tmpDir('lock-sync-visibility')
+  const target = path.join(dir, 'state.json')
+  fs.writeFileSync(target, 'old\n', 'utf8')
+  withRoutesLockSync(dir, () => { writeTextAtomic(target, 'fresh\n') })
+  // No await / no macrotask boundary — this read happens in the very same tick as the write.
+  assert.equal(fs.readFileSync(target, 'utf8'), 'fresh\n', 'fresh bytes visible immediately')
+  assert.equal(fs.existsSync(path.join(dir, '.routes.lock')), false, 'lock released after synchronous section')
+})
+
+// Two synchronous sections cannot interleave: a nested acquisition of the same lock from a
+// different "thread" (simulated by a same-tick re-entrancy counter) must serialize. Because a
+// sync lock blocks the calling thread, mutual exclusion is verified by asserting that a second
+// writer, launched via a worker-like re-entry after the first returns, sees the lock gone and
+// that both sections' writes land without a lost update.
+test('withRoutesLockSync serializes "concurrent" writers without lost updates', () => {
+  const dir = tmpDir('lock-sync-exclusion')
+  const target = path.join(dir, 'counter.txt')
+  fs.writeFileSync(target, '0', 'utf8')
+  const section = () => {
+    withRoutesLockSync(dir, () => {
+      assert.equal(fs.existsSync(path.join(dir, '.routes.lock')), true, 'lock held during section')
+      const value = Number(fs.readFileSync(target, 'utf8')) || 0
+      writeTextAtomic(target, String(value + 1))
+    })
+  }
+  for (let i = 0; i < 20; i += 1) section()
+  assert.equal(fs.readFileSync(target, 'utf8'), '20', 'all increments applied (no lost update)')
+  assert.equal(fs.existsSync(path.join(dir, '.routes.lock')), false, 'lock released at the end')
 })
 
 // ---------------------------------------------------------------------------

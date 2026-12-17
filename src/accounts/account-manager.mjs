@@ -66,7 +66,11 @@ import {
   workbuddyOAuthStart,
   writeWorkbuddyVaultEntry,
 } from './connector-auth.mjs'
-import { hardenFilePermissions } from './secret-store.mjs'
+import {
+  hardenFilePermissions,
+  protectSecretFields,
+  unprotectSecretFields,
+} from './secret-store.mjs'
 import { clearRouteCooldown } from '../routes/health-cooldown.mjs'
 import { firstNumber } from '../quota/quota-service.mjs'
 
@@ -136,6 +140,11 @@ export function createAccountManager(deps = {}) {
   } = deps
 
   // ---------- channel accounts ----------
+
+  /** Single-line error string for structured warnings (never a token). */
+  function messageOf(error) {
+    return String((error && error.message) || error || 'unknown error')
+  }
 
   function maskSecret(value) {
     const s = String(value || '')
@@ -264,7 +273,16 @@ export function createAccountManager(deps = {}) {
         for (const c of candidates) {
           const t = String(c || '').trim()
           if (!t.startsWith('{') && !t.startsWith('[')) continue
-          try { parsed = JSON.parse(t); break } catch {}
+          try {
+            parsed = JSON.parse(t)
+            break
+          } catch (error) {
+            // A non-JSON stdout line is normal (progress logs); a partial JSON line is not a
+            // credential, so skip it with a structured warning instead of swallowing it bare.
+            if (error && error instanceof SyntaxError && /^\{|\[/.test(t)) {
+              console.warn(`[account-manager] 忽略无法解析的 CLI 输出行: ${messageOf(error)}`)
+            }
+          }
         }
         resolve({ ok: code === 0, exitCode: code, json: parsed, stdout: out, stderr: err })
       })
@@ -495,7 +513,10 @@ export function createAccountManager(deps = {}) {
     try {
       if (!fs.existsSync(file)) return null
       const parsed = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''))
-      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null
+      // Transparently recover DPAPI-protected token fields. Historical plaintext rows pass
+      // through unchanged, so a pool written by an older build stays readable.
+      return unprotectSecretFields(parsed)
     } catch (error) {
       if (!(error && (error.code === 'ENOENT' || error.code === 'ENOTDIR'))) {
         console.warn(`[account-manager] 读取凭据文件 ${file} 失败: ${String(error && error.message || error)}`)
@@ -519,7 +540,11 @@ export function createAccountManager(deps = {}) {
       }
     }
     const tmp = `${file}.tmp-${process.pid}-${Date.now()}`
-    fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 })
+    // This is a plugin-owned JSON store (never .credentials.yaml / .env): protect the token
+    // fields before they hit the disk. On a host without DPAPI the values stay plaintext and a
+    // structured warning is emitted, so the connector keeps working with its legacy format.
+    const persisted = protectSecretFields(data)
+    fs.writeFileSync(tmp, JSON.stringify(persisted, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 })
     hardenFilePermissions(tmp)
     fs.renameSync(tmp, file)
     return backupFile
@@ -1551,6 +1576,17 @@ export function createAccountManager(deps = {}) {
 
   let AUTO_CHECKIN_RUNNING = false
 
+  /** Structured, non-fatal warning for the background scheduler (never leaks a token). */
+  function warnScheduler(code, message, error) {
+    console.warn(`[account-manager] ${JSON.stringify({
+      level: 'warn',
+      code,
+      message,
+      ...(error === null || error === undefined ? {} : { error: messageOf(error) }),
+      at: new Date().toISOString(),
+    })}`)
+  }
+
   /**
    * One scheduler tick: claim whatever is still outstanding today.
    *
@@ -1563,7 +1599,9 @@ export function createAccountManager(deps = {}) {
     let prefs = {}
     try {
       prefs = readPanelState().prefs || {}
-    } catch {}
+    } catch (error) {
+      warnScheduler('CHECKIN_PANEL_STATE_UNREADABLE', '读取面板状态失败，自动签到按启用态继续', error)
+    }
     if (prefs.autoCheckinEnabled === false) return null
     let status
     try {
@@ -1592,7 +1630,9 @@ export function createAccountManager(deps = {}) {
       if (typeof firstAttempt.unref === 'function') firstAttempt.unref()
       const heartbeat = setInterval(() => { autoCheckinTick().catch(() => {}) }, CHECKIN_SWEEP_INTERVAL_MS)
       if (typeof heartbeat.unref === 'function') heartbeat.unref()
-    } catch {}
+    } catch (error) {
+      warnScheduler('CHECKIN_SCHEDULE_FAILED', '注册自动签到定时器失败', error)
+    }
   }
 
   scheduleAutoCheckin()

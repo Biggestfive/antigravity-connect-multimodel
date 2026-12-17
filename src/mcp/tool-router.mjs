@@ -98,6 +98,22 @@ export function createToolRouter(deps = {}) {
     runParallelTasks,
   } = deps
 
+  // Non-fatal degraded-path warning. The host injects `warnPath`; standalone unit tests may omit
+  // it, in which case the warning is still made observable on stderr instead of vanishing.
+  const reportWarn = (context, err) => {
+    if (typeof warnPath === 'function') { warnPath(context, err); return }
+    try {
+      process.stderr.write(`[tool-router] ${JSON.stringify({
+        event: 'path-warning', context,
+        message: String((err && err.message) || err || ''),
+        at: new Date().toISOString(),
+      })}\n`)
+    } catch (writeError) {
+      // stderr closed during shutdown; the failure is deliberately noted, not swallowed.
+      void writeError
+    }
+  }
+
   /**
    * True when a verify command was actually supplied (string, non-empty array, or a
    * `{ argv: [...] }` / `{ cmd: [...] }` parameterized command). Mirrors the dispatcher helper so
@@ -140,14 +156,20 @@ export function createToolRouter(deps = {}) {
         : null
       const fromRoutes = entry ? pick(entry.models) : null
       if (fromRoutes !== null) return fromRoutes
-    } catch {}
+    } catch (err) {
+      // Route catalogue lookup degraded; fall through to the model manager catalogue.
+      reportWarn('lookupModelMultiplier.listRoutes', err)
+    }
     try {
       if (typeof getRouteCatalog === 'function') {
         const catalog = getRouteCatalog(routeKey)
         const fromCatalog = catalog ? pick(catalog.models) : null
         if (fromCatalog !== null) return fromCatalog
       }
-    } catch {}
+    } catch (err) {
+      // Model-manager catalogue lookup degraded; no multiplier can be determined.
+      reportWarn('lookupModelMultiplier.getRouteCatalog', err)
+    }
     return null
   }
 
@@ -892,10 +914,10 @@ export function createToolRouter(deps = {}) {
               model: input.model || null,
               cancelled: false,
             }
-            try { recordDispatchHistory(input, errorReport) } catch {}
-            try { storeJobResult(jobId, errorReport) } catch {}
+            try { recordDispatchHistory(input, errorReport) } catch (err) { reportWarn('asyncDispatch.recordHistory', err) }
+            try { storeJobResult(jobId, errorReport) } catch (err) { reportWarn('asyncDispatch.storeResult', err) }
             if (ACTIVE_JOBS.has(jobId)) {
-              try { finishJob(jobId, 'failed', errorReport) } catch {}
+              try { finishJob(jobId, 'failed', errorReport) } catch (err) { reportWarn('asyncDispatch.finishJob', err) }
             }
           }
         })()

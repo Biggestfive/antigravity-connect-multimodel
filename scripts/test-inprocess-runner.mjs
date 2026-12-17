@@ -17,7 +17,12 @@ import path from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { runDshWorker } from '../scripts/dsh-worker.mjs'
-import { runWorkerInProcess, shouldUseInProcessWorker } from '../src/worker/inprocess-runner.mjs'
+import {
+  runWorkerInProcess,
+  shouldUseInProcessWorker,
+  normalizeWorkerWatchdogReport,
+  buildOptions,
+} from '../src/worker/inprocess-runner.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const pluginRoot = path.resolve(__dirname, '..')
@@ -173,6 +178,62 @@ await test('6. dryRun 跳过 git status（报告无 changed/diffStat）', async 
   const report = await runDshWorker(baseOptions(), {})
   assert(report.changed === undefined, 'dryRun 不计算 changed')
   assert(report.diffStat === undefined, 'dryRun 不计算 diffStat')
+})
+
+await test('7. runWorkerInProcess 报告含标准化 watchdog 字段（与 legacy spawn 一致）', async () => {
+  const report = await runWorkerInProcess(baseOptions(), { timeoutMs: 0 })
+  assert(report && typeof report === 'object', '报告是对象')
+  for (const key of ['killed', 'stallDetected', 'budgetExceeded']) {
+    assert(typeof report[key] === 'boolean', `${key} 是 boolean（实际 ${typeof report[key]}）`)
+  }
+  assert(Object.prototype.hasOwnProperty.call(report, 'killReason'), '含 killReason 字段')
+  assert(Object.prototype.hasOwnProperty.call(report, 'killClass'), '含 killClass 字段')
+  assert(report.killed === false, '正常 dryRun 未被 kill')
+  assert(report.stallDetected === false, '正常 dryRun 未检测到 stall')
+  assert(report.budgetExceeded === false, '正常 dryRun 未超预算')
+})
+
+await test('8. normalizeWorkerWatchdogReport 按 killClass 推导 stall/budget 标志', async () => {
+  const base = normalizeWorkerWatchdogReport({ ok: false })
+  assert(base.killed === false && base.killReason === null && base.killClass === null, '空报告补齐默认字段')
+  assert(base.stallDetected === false && base.budgetExceeded === false, '空报告标志为 false')
+
+  const stall = normalizeWorkerWatchdogReport({ killReason: 'stall_timeout' })
+  assert(stall.killed === true, '有 killReason 即 killed')
+  assert(stall.killClass === 'stall_timeout', 'stall_timeout 分类正确')
+  assert(stall.stallDetected === true && stall.budgetExceeded === false, 'stallDetected=true / budgetExceeded=false')
+
+  const budget = normalizeWorkerWatchdogReport({ killReason: 'max_tool_calls' })
+  assert(budget.killClass === 'budget_exceeded', 'max_tool_calls 分类正确')
+  assert(budget.budgetExceeded === true && budget.stallDetected === false, 'budgetExceeded=true / stallDetected=false')
+
+  const preserved = normalizeWorkerWatchdogReport({ killed: false, killReason: 'hard_timeout', killClass: 'timeout', stallDetected: true, budgetExceeded: true })
+  assert(preserved.killed === false && preserved.stallDetected === true, '已有字段不被覆盖')
+})
+
+await test('9. allowPaths 透传：inprocess-runner 规范化后交给 worker', async () => {
+  const mapped = buildOptions({ allowPaths: ['src/worker/', 'scripts/dsh-worker.mjs'] }, {})
+  assert(Array.isArray(mapped.allowPaths) && mapped.allowPaths.length === 2, '数组形式 allowPaths 被转发')
+  const mappedJson = buildOptions({ allowPaths: '["src/worker/", "scripts/dsh-worker.mjs"]' }, {})
+  assert(Array.isArray(mappedJson.allowPaths) && mappedJson.allowPaths.length === 2, 'JSON 字符串 allowPaths 被规范化为数组')
+  const mappedCsv = buildOptions({}, { allowPaths: 'src/worker/,scripts/dsh-worker.mjs' })
+  assert(Array.isArray(mappedCsv.allowPaths) && mappedCsv.allowPaths.length === 2, '逗号分隔 allowPaths 被规范化为数组')
+
+  const report = await runWorkerInProcess(
+    baseOptions({ allowPaths: ['src/worker/', 'scripts/dsh-worker.mjs'] }),
+    {},
+  )
+  // dryRun 报告本身不含 allowPaths（worker 仅在真实 git 比较时使用），
+  // 但透传不得导致失败，且标准化字段仍齐全。
+  assert(report.ok === true, 'allowPaths 不影响 dryRun 成功')
+  assert(typeof report.killed === 'boolean', 'watchdog 字段仍标准化')
+
+  // JSON 字符串 / 逗号分隔数组也接受。
+  const jsonReport = await runWorkerInProcess(
+    baseOptions({ allowPaths: '["src/worker/", "scripts/dsh-worker.mjs"]' }),
+    {},
+  )
+  assert(jsonReport.ok === true, 'JSON 字符串形式的 allowPaths 可接受')
 })
 
 // ---------- summary ----------

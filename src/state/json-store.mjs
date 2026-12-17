@@ -456,3 +456,92 @@ export async function withFileLock(lockPath, fn, options = {}) {
     releaseLock(target, ownedBody)
   }
 }
+
+/**
+ * Synchronous cross-process file lock — the blocking twin of `withFileLock()`.
+ *
+ * Some callers (the route model manager, MCP tools and provider store) expose a strictly
+ * synchronous API and cannot `await` the async lock. Queueing their writes behind a promise
+ * meant a read issued in the same tick still saw the *old* bytes, and a process that exited
+ * before the microtask queue drained could lose the write entirely. This variant blocks the
+ * calling thread instead: the critical section runs to completion before the function returns,
+ * so the next read (even in the same tick) observes the fresh value and nothing is deferred.
+ *
+ * Acquisition still uses `fs.openSync(lockPath, 'wx')` (atomic O_CREAT|O_EXCL on every
+ * platform); contention is handled with `Atomics.wait` on a shared 4-byte buffer so the
+ * waiting thread sleeps instead of spinning. Stale locks (dead owner / expired timestamp) are
+ * reclaimed through the same `reclaimStaleLock()` helper as the async variant, and the lock is
+ * always released in `finally`, including when `fn` throws.
+ *
+ * @template T
+ * @param {string} lockPath
+ * @param {() => T} fn synchronous critical section
+ * @param {object} [options]
+ * @param {number} [options.timeoutMs=5000] give up (throw `ELOCKTIMEOUT`) after this long
+ * @param {number} [options.staleMs=30000] age after which an abandoned lock is reclaimed
+ * @param {number} [options.retryMs=15] sleep interval while the lock is held elsewhere
+ * @returns {T} whatever `fn` returns
+ * @throws {Error & { code: string, lockPath: string }} `ELOCKTIMEOUT` on deadline
+ */
+export function withFileLockSync(lockPath, fn, options = {}) {
+  if (typeof fn !== 'function') {
+    throw new TypeError('withFileLockSync(): fn must be a function')
+  }
+  const target = resolveTargetPath(lockPath, 'withFileLockSync')
+  const {
+    timeoutMs = 5000,
+    staleMs = 30000,
+    retryMs = 15,
+  } = options || {}
+  const limit = Number.isFinite(Number(timeoutMs)) ? Math.max(0, Number(timeoutMs)) : 5000
+  const stale = Number.isFinite(Number(staleMs)) ? Math.max(0, Number(staleMs)) : 30000
+  const pollMs = Number.isFinite(Number(retryMs)) ? Math.max(1, Number(retryMs)) : 15
+
+  fs.mkdirSync(path.dirname(target), { recursive: true })
+  const ownedBody = JSON.stringify({
+    pid: process.pid,
+    ts: Date.now(),
+    token: `${process.pid}-${Date.now().toString(36)}-${randomSuffix(4)}`,
+  })
+  const deadline = Date.now() + limit
+
+  for (;;) {
+    let fd
+    let created = false
+    try {
+      fd = fs.openSync(target, 'wx', 0o600)
+      created = true
+      try {
+        fs.writeFileSync(fd, ownedBody, 'utf8')
+      } finally {
+        try { fs.closeSync(fd) } catch { /* rename/read still works without it */ }
+      }
+      break
+    } catch (err) {
+      if (fd !== undefined) { try { fs.closeSync(fd) } catch { /* not ours */ } }
+      if (created) { try { fs.unlinkSync(target) } catch { /* already gone */ } }
+      if (!err || err.code !== 'EEXIST') {
+        // Missing parent, permission problem, read-only volume: not a contention case.
+        throw err
+      }
+      if (reclaimStaleLock(target, stale)) continue
+      if (Date.now() >= deadline) {
+        const timeoutErr = new Error(
+          `withFileLockSync(): timed out after ${limit}ms waiting for lock ${target}`,
+        )
+        timeoutErr.code = LOCK_TIMEOUT_CODE
+        timeoutErr.lockPath = target
+        timeoutErr.timeoutMs = limit
+        throw timeoutErr
+      }
+      // Block this thread until the next poll instead of busy-spinning.
+      sleepSync(Math.min(pollMs, Math.max(1, deadline - Date.now())))
+    }
+  }
+
+  try {
+    return fn()
+  } finally {
+    releaseLock(target, ownedBody)
+  }
+}

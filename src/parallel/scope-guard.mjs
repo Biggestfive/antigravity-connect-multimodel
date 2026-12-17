@@ -416,13 +416,26 @@ function runGit(cwd, args, { timeout = GIT_TIMEOUT_MS, env } = {}) {
     return { status: res.status, stdout, text: stdout.toString('utf8'), stderr }
   } finally {
     if (outFd !== null) {
-      try { fs.closeSync(outFd) } catch {}
+      try { fs.closeSync(outFd) } catch (err) { noteCleanupFailure('close stdout fd', err) }
     }
     if (errFd !== null) {
-      try { fs.closeSync(errFd) } catch {}
+      try { fs.closeSync(errFd) } catch (err) { noteCleanupFailure('close stderr fd', err) }
     }
-    try { fs.rmSync(outDir, { recursive: true, force: true }) } catch {}
+    try { fs.rmSync(outDir, { recursive: true, force: true }) } catch (err) { noteCleanupFailure('remove git io temp dir', err) }
   }
+}
+
+// Best-effort cleanup helpers. A failure here must never break the primary
+// worktree/git operation, but it is recorded on `lastCleanupError` so callers
+// and tests can inspect why a cleanup did not complete instead of losing the
+// reason in an empty catch block.
+let lastCleanupError = null
+function noteCleanupFailure(what, err) {
+  lastCleanupError = { what, code: (err && err.code) || 'CLEANUP_FAILED', message: asString(err && err.message || err) }
+}
+/** @returns {{what: string, code: string, message: string}|null} last best-effort cleanup failure */
+export function getLastCleanupError() {
+  return lastCleanupError
 }
 
 function gitOrThrow(cwd, args, what) {
@@ -449,7 +462,9 @@ function resolveExistingDir(dir, label) {
   if (!raw) throw makeArgError(`${label} 缺失（${label} is required）`)
   const abs = path.resolve(raw)
   let stat = null
-  try { stat = fs.statSync(abs) } catch {}
+  // The directory may be missing or unreadable; both are reported as an
+  // INVALID_ARGS below with the resolved path attached.
+  try { stat = fs.statSync(abs) } catch (err) { noteCleanupFailure(`stat ${label}`, err) }
   if (!stat) throw makeArgError(`${label} 不存在或不可访问（${label} is not accessible）：${abs}`)
   if (!stat.isDirectory()) throw makeArgError(`${label} 不是目录（${label} is not a directory）：${abs}`)
   return abs
@@ -587,7 +602,8 @@ export function createWorktreeForTask({ repoDir, taskId } = {}) {
   try {
     gitOrThrow(repo, ['worktree', 'add', '--detach', worktreeDir, 'HEAD'], '创建 git worktree')
   } catch (err) {
-    try { fs.rmSync(holder, { recursive: true, force: true }) } catch {}
+    // Roll back the holder directory if git refused to register the worktree.
+    try { fs.rmSync(holder, { recursive: true, force: true }) } catch (cleanupErr) { noteCleanupFailure('rollback worktree holder', cleanupErr) }
     // A half-registered worktree would show up in `git worktree list` forever.
     runGit(repo, ['worktree', 'prune'])
     throw err
@@ -750,7 +766,8 @@ function mergeConcurrentWorktreeChange({ repoDir, worktreeDir, dest, rel, baseCo
     // Restore both content and executable bits; the real index was never touched.
     fs.writeFileSync(dest, originalBytes)
     if (!IS_WINDOWS) {
-      try { fs.chmodSync(dest, original.mode & 0o777) } catch {}
+      // Executable-bit restore is best effort (e.g. read-only filesystems).
+      try { fs.chmodSync(dest, original.mode & 0o777) } catch (err) { noteCleanupFailure('restore original mode', err) }
     }
     return {
       merged: false,
@@ -761,12 +778,15 @@ function mergeConcurrentWorktreeChange({ repoDir, worktreeDir, dest, rel, baseCo
       try {
         fs.writeFileSync(dest, originalBytes)
         if (!IS_WINDOWS) fs.chmodSync(dest, original.mode & 0o777)
-      } catch {}
+      } catch (err) {
+        noteCleanupFailure('restore dest after failed merge', err)
+        result.errors.push(`${rel}：恢复原文件失败（failed to restore original file）：${asString(err && err.message || err)}`)
+      }
     }
     result.errors.push(`${rel}：三方合并失败（three-way merge failed）：${asString(err && err.message || err)}`)
     return { merged: false, reason: asString(err && err.message || err) }
   } finally {
-    try { fs.rmSync(ioDir, { recursive: true, force: true }) } catch {}
+    try { fs.rmSync(ioDir, { recursive: true, force: true }) } catch (err) { noteCleanupFailure('remove merge io temp dir', err) }
   }
 }
 
@@ -860,7 +880,8 @@ function applyWorktreeChanges({ repoDir, worktreeDir, allowPaths, changes, baseC
       fs.mkdirSync(path.dirname(dest), { recursive: true })
       fs.copyFileSync(src, dest)
       if (!IS_WINDOWS) {
-        try { fs.chmodSync(dest, srcStat.mode & 0o777) } catch {}
+        // Mode propagation is best effort; file content was already copied.
+        try { fs.chmodSync(dest, srcStat.mode & 0o777) } catch (err) { noteCleanupFailure('apply source mode', err) }
       }
       result.copiedFiles.push(rel)
       applied.add(rel)
@@ -916,7 +937,8 @@ function cleanupWorktree(repoDir, worktreeDir, { branchName, headSha, result }) 
 
   const holder = path.dirname(wtRoot)
   if (managed && path.basename(holder).startsWith(WORKTREE_PREFIX)) {
-    try { fs.rmSync(holder, { recursive: true, force: true }) } catch {}
+    // The holder is a managed temp dir; a failed rm leaves only an inert directory.
+    try { fs.rmSync(holder, { recursive: true, force: true }) } catch (err) { noteCleanupFailure('remove worktree holder', err) }
   }
 
   // Optional branch cleanup. We create detached worktrees, so normally there is

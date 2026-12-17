@@ -283,6 +283,116 @@ function findEntryBlock(lines, id) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// YAML AST fallback for entry extraction.
+//
+// The line-oriented findEntryBlock() above is intentionally strict (it only accepts a
+// `- id: <id>` line) because that keeps comments, indentation and key order byte-for-byte.
+// A desktop `cordis.patch.yml`, however, may express its connector as a flow-style mapping
+// (`- { id: dsh-connect-x, name: file:///... }`) or with an unusual indentation/quoting that
+// the regex misses. In that case `yaml.parseDocument` still understands the structure. These
+// helpers locate the entry in the AST, render a faithful block-style `- id:` line list from
+// the original source slice, and let the rest of the pipeline work unchanged.
+// ---------------------------------------------------------------------------
+
+// Locate an entry (top-level or nested under any `- insert:` / key) by id in a parsed YAML
+// Document. The root is usually a YAMLMap whose `.items` are Pair objects, so walk values
+// as well as sequence items rather than assuming a top-level sequence.
+function findEntryNodeAst(doc, id) {
+  if (!doc || !yamlApi || typeof yamlApi.isMap !== 'function') return null
+  const wanted = String(id).trim()
+  const matches = (node) => yamlApi.isMap(node) && String(node.get('id') ?? '').trim() === wanted
+  const seen = new Set()
+  const walk = (node) => {
+    if (!node || typeof node !== 'object' || seen.has(node)) return null
+    seen.add(node)
+    if (matches(node)) return node
+    if (yamlApi.isMap(node)) {
+      // YAMLMap items are { key, value } pairs; descend into each value.
+      for (const pair of node.items || []) {
+        const found = walk(pair && pair.value !== undefined ? pair.value : pair)
+        if (found) return found
+      }
+    } else if (Array.isArray(node.items)) {
+      // YAMLSeq items are the sequence elements themselves.
+      for (const item of node.items) {
+        const found = walk(item)
+        if (found) return found
+      }
+    }
+    return null
+  }
+  return walk(doc.contents)
+}
+
+// From an AST map node, render a block-style `- id:` entry by reusing the original source
+// slice (so nested `name:` / `config:` formatting and comments survive). When the node came
+// from a flow mapping, `range` covers only the inline text, so we fall back to a compact
+// block rendering built from the node's own keys.
+function astEntryToBlockLines(node, sourceText) {
+  if (!node) return null
+  const range = node.range
+  const src = Array.isArray(range) && typeof sourceText === 'string'
+    ? sourceText.slice(range[0], range[2])
+    : ''
+  const hasIdLine = /(^|\n)[ \t]*-\s*id:/.test(src)
+  if (hasIdLine) {
+    // The first line inside the slice starts right after the `- ` marker; reconstruct it.
+    const lines = src.split(/\r?\n/)
+    const first = String(lines[0] || '').trimStart()
+    lines[0] = '- id:' + (first.startsWith('id:') ? first.slice(3) : (first ? ' ' + first : ''))
+    while (lines.length > 1 && lines[lines.length - 1].trim() === '') lines.pop()
+    return lines
+  }
+  // Flow mapping (e.g. `{ id: x, name: 'file:///...' }`): emit a minimal block entry with
+  // every scalar key; nested maps/sequences are rendered via the node's own toString().
+  const out = ['- id: ' + String(node.get('id') ?? '')]
+  for (const key of node.items || []) {
+    const k = String(key.key && key.key.value !== undefined ? key.key.value : key.key)
+    if (k === 'id') continue
+    const val = key.value
+    if (val && typeof val.toJSON === 'function') {
+      const plain = val.toJSON()
+      if (plain !== null && typeof plain === 'object') {
+        out.push('  ' + k + ': ' + yamlStringifyInline(plain))
+        continue
+      }
+    }
+    const rendered = val && typeof val.value !== 'undefined' ? String(val.value) : ''
+    out.push('  ' + k + ': ' + yamlSingleQuote(String(rendered)))
+  }
+  return out
+}
+
+// Deterministic inline (flow) rendering of a plain value for the AST fallback.
+function yamlStringifyInline(value) {
+  return JSON.stringify(value).replace(/,/g, ', ').replace(/"/g, "'")
+}
+
+// Try the AST fallback for `findEntryBlock`: returns the same shape as findEntryBlock when
+// the strict line matcher failed, otherwise null so the caller keeps the byte-exact path.
+function findEntryBlockAstFallback(text, id, pluginId) {
+  if (!yamlApi || typeof yamlApi.parseDocument !== 'function') return null
+  let doc
+  try {
+    doc = yamlApi.parseDocument(text)
+  } catch {
+    return null
+  }
+  if (doc && Array.isArray(doc.errors) && doc.errors.length > 0) return null
+  const node = findEntryNodeAst(doc, pluginId) || findEntryNodeAst(doc, id)
+  if (!node) return null
+  const lines = astEntryToBlockLines(node, text)
+  if (!lines || !lines.length) return null
+  return {
+    start: -1,
+    end: -1,
+    indent: 0,
+    wrappedInInsert: false,
+    lines,
+  }
+}
+
 function getTailLines(lines, from) {
   if (from >= lines.length) return []
   let start = from
@@ -552,7 +662,12 @@ function runSync(args) {
       const pluginPackage = channel.pluginPackage ? String(channel.pluginPackage) : pluginId
       const routeName = String(channel.route || '')
 
-      const block = findEntryBlock(srcLines, pluginId)
+      let block = findEntryBlock(srcLines, pluginId)
+      if (!block) {
+        // Flow-style / specially formatted entries are invisible to the line matcher but
+        // still parse cleanly as YAML; recover them through the AST before giving up.
+        block = findEntryBlockAstFallback(readTextFile(desktopPatch), pluginId, pluginId)
+      }
       if (!block) {
         skipped.push({ route: routeName, reason: 'Entry not found in desktop patch: ' + pluginId })
         continue
@@ -732,7 +847,10 @@ function runSync(args) {
     }
     const entryId = pluginId || pluginPackage
     const layout = getRouteLayout(oldLines, entryId)
-    const existingBlock = entryId ? findEntryBlock(oldLines, entryId) : null
+    let existingBlock = entryId ? findEntryBlock(oldLines, entryId) : null
+    if (!existingBlock && entryId) {
+      existingBlock = findEntryBlockAstFallback(oldText, entryId, entryId)
+    }
 
     let blockLines = freshBlock
     let stalePath = null

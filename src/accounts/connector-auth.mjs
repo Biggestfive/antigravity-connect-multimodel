@@ -15,7 +15,11 @@ import os from 'node:os'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 
-import { hardenFilePermissions } from './secret-store.mjs'
+import {
+  hardenFilePermissions,
+  protectSecretFields,
+  unprotectSecretFields,
+} from './secret-store.mjs'
 
 /** CN billing base; matches the upstream `CN_BILLING_BASE`. */
 export const CN_BILLING_BASE = 'https://www.codebuddy.cn'
@@ -98,7 +102,17 @@ async function readJson(response) {
     const text = await response.text()
     const parsed = JSON.parse(text)
     if (isPlainObject(parsed)) return parsed
-  } catch {}
+  } catch (error) {
+    // A non-JSON body is a normal upstream answer for some endpoints; the caller decides
+    // severity. Surface the parse failure in a structured warning instead of swallowing it.
+    console.warn(`[connector-auth] ${JSON.stringify({
+      level: 'warn',
+      code: 'UPSTREAM_JSON_PARSE_FAILED',
+      message: '上游响应不是合法 JSON',
+      error: messageOf(error),
+      at: new Date().toISOString(),
+    })}`)
+  }
   return undefined
 }
 
@@ -107,7 +121,16 @@ function timeoutSignal(ms = FETCH_TIMEOUT_MS) {
     if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
       return AbortSignal.timeout(ms)
     }
-  } catch {}
+  } catch (error) {
+    // Older runtimes lack AbortSignal.timeout: a structured warning replaces the bare catch.
+    console.warn(`[connector-auth] ${JSON.stringify({
+      level: 'warn',
+      code: 'ABORT_SIGNAL_TIMEOUT_UNAVAILABLE',
+      message: '运行时不支持 AbortSignal.timeout，请求将不设超时信号',
+      error: messageOf(error),
+      at: new Date().toISOString(),
+    })}`)
+  }
   return undefined
 }
 
@@ -346,7 +369,18 @@ async function collectAccount({ base, region }, accessToken, tokenData, doFetch)
       if (!hasIdentity(candidate)) continue
       profile = candidate
       break
-    } catch {}
+    } catch (error) {
+      // One profile endpoint may fail while the other still works: keep trying, but record the
+      // failure so an operator can see why an identity had to come from the JWT fallback.
+      console.warn(`[connector-auth] ${JSON.stringify({
+        level: 'warn',
+        code: 'WORKBUDDY_PROFILE_FETCH_FAILED',
+        message: '获取 WorkBuddy 账号资料失败，尝试下一个端点',
+        path: profilePath,
+        error: messageOf(error),
+        at: new Date().toISOString(),
+      })}`)
+    }
   }
 
   const jwt = jwtIdentityOf(accessToken)
@@ -846,7 +880,17 @@ export async function qwenworkDevicePoll({ loginId, fetchImpl, onCredential } = 
   if (response.status === 404) {
     try {
       if (response.body && typeof response.body.cancel === 'function') await response.body.cancel()
-    } catch {}
+    } catch (error) {
+      // Cancelling an already-consumed body is best-effort; a structured warning replaces the
+      // bare catch so a real stream bug is visible in the MCP stderr log.
+      console.warn(`[connector-auth] ${JSON.stringify({
+        level: 'warn',
+        code: 'RESPONSE_BODY_CANCEL_FAILED',
+        message: '取消上游响应体失败（不影响本次轮询结果）',
+        error: messageOf(error),
+        at: new Date().toISOString(),
+      })}`)
+    }
     return { ok: true, done: false, siteId: session.siteId }
   }
   if (response.status !== 200) {
@@ -1524,6 +1568,9 @@ export function writeWorkbuddyVaultEntry({ dshHome, region = DEFAULT_REGION, acc
   const file = path.join(vaultDir, `${accountId}.json`)
   // tmp + rename: a reader (the connector, a `dsh` dispatch) never sees a half-written file.
   const tmp = `${file}.${process.pid}-${Date.now()}.tmp`
+  // NOTE: this vault is scanned by the external `dsh-connect-workbuddy` connector, which cannot
+  // parse dpapi:v1: envelopes. It therefore stays in the upstream plaintext format and is only
+  // hardened by ACL; DPAPI protection is applied to the plugin-owned pool stores instead.
   fs.writeFileSync(tmp, `${JSON.stringify(document, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 })
   hardenFilePermissions(tmp)
   fs.renameSync(tmp, file)
@@ -2185,25 +2232,36 @@ export async function traeSyncDesktop({ onImport, platform = process.platform, h
 // of them: the account named by the file's `rotation` record. Switching accounts is therefore
 // a rewrite of that record — no re-login, no token exchange, nothing to invalidate.
 
-/** Read a JSON document from disk; null for a missing / unreadable / non-object file. */
+/**
+ * Read a plugin-owned JSON document from disk; null for a missing / unreadable / non-object file.
+ *
+ * Sensitive fields (token/accessToken/refreshToken/pat/cookie/apiKey) are transparently
+ * unprotected. A historical plaintext value passes through unchanged; a corrupt dpapi:v1: value
+ * throws an explicit error (never silently returned as an empty token). The dsh-shared
+ * `.credentials.yaml` / `.env` files never go through this helper.
+ */
 function readJsonDocumentFile(file) {
   const target = String(file || '').trim()
   if (!target) return null
   try {
     const parsed = JSON.parse(fs.readFileSync(target, 'utf8').replace(/^\uFEFF/, ''))
-    return isPlainObject(parsed) ? parsed : null
+    return isPlainObject(parsed) ? unprotectSecretFields(parsed) : null
   } catch {
     return null
   }
 }
 
-/** Write a JSON document atomically (tmp + rename), owner-only, creating its directory. */
+/**
+ * Write a plugin-owned JSON document atomically (tmp + rename), owner-only, creating its
+ * directory. Sensitive fields are protected with DPAPI before hitting the disk; on a host
+ * without DPAPI they stay plaintext and a structured warning is emitted.
+ */
 function writeJsonDocumentFile(file, document, mode = 0o600) {
   const target = String(file || '').trim()
   if (!target) throw new Error('writeJsonDocumentFile: file is required')
   fs.mkdirSync(path.dirname(target), { recursive: true, mode: 0o700 })
   const tmp = `${target}.${process.pid}-${Date.now()}.tmp`
-  fs.writeFileSync(tmp, `${JSON.stringify(document, null, 2)}\n`, { encoding: 'utf8', mode })
+  fs.writeFileSync(tmp, `${JSON.stringify(protectSecretFields(document), null, 2)}\n`, { encoding: 'utf8', mode })
   hardenFilePermissions(tmp, { mode })
   fs.renameSync(tmp, target)
   return target

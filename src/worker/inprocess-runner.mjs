@@ -22,6 +22,7 @@
 
 import path from 'node:path'
 import { runDshWorker } from '../../scripts/dsh-worker.mjs'
+import { classifyWatchdogKill } from './watchdog.mjs'
 
 const SPAWN_FLAG = 'NEON_DSH_SPAWN_WORKER'
 
@@ -58,7 +59,7 @@ export function shouldUseInProcessWorker(envObj = process.env) {
  * Map the server's worker input + context onto `runDshWorker` options.
  * Explicit values in `ctx` always win over ambient `process.env`.
  */
-function buildOptions(input, ctx) {
+export function buildOptions(input, ctx) {
   const inp = (input && typeof input === 'object') ? input : {}
   const c = (ctx && typeof ctx === 'object') ? ctx : {}
   const first = (...values) => {
@@ -85,6 +86,23 @@ function buildOptions(input, ctx) {
   assign('overlayFile', resolveIfNeeded(first(inp.overlayFile, c.overlayFile)))
   assign('noContract', first(inp.noContract, c.noContract))
   assign('dryRun', first(inp.dryRun, c.dryRun))
+  // Optional scan scope. Accept a string array (or a JSON/comma string from
+  // MCP-style callers) and forward it so the worker can limit `git status`.
+  const rawAllow = first(inp.allowPaths, c.allowPaths)
+  if (rawAllow !== undefined) {
+    let allowPaths = rawAllow
+    if (typeof allowPaths === 'string') {
+      const text = allowPaths.trim()
+      if (text.startsWith('[')) {
+        try { allowPaths = JSON.parse(text) } catch { allowPaths = text.split(/[,;]/) }
+      } else {
+        allowPaths = text.split(/[,;]/)
+      }
+    }
+    if (Array.isArray(allowPaths)) {
+      assign('allowPaths', allowPaths.map((v) => String(v || '').trim()).filter(Boolean))
+    }
+  }
 
   // Path wiring: server.mjs resolves these once at startup; pass them through
   // so the worker does not have to guess (and never rewrites process.env).
@@ -106,6 +124,38 @@ function buildOptions(input, ctx) {
   }
 
   return options
+}
+
+/**
+ * Guarantee the worker report carries the same watchdog outcome fields as the
+ * server.mjs legacy spawn path:
+ *   killed (boolean), killReason, killClass, stallDetected, budgetExceeded.
+ *
+ * `runDshWorker()` supplies these on a real run; dryRun returns early without
+ * them, and a defensive adapter must not assume every worker version does.
+ * Existing truthy values are preserved (the worker is authoritative); only
+ * missing fields are filled in.
+ *
+ * @param {object} report
+ * @returns {object}
+ */
+export function normalizeWorkerWatchdogReport(report) {
+  const out = (report && typeof report === 'object') ? report : {}
+  const watchdogState = (out.watchdog && typeof out.watchdog === 'object') ? out.watchdog : null
+  const killed = Boolean(
+    out.killed
+    || (watchdogState && watchdogState.killed)
+    || out.killReason
+    || out.interrupted,
+  )
+  const killReason = out.killReason || (watchdogState && watchdogState.killReason) || null
+  const killClass = out.killClass || classifyWatchdogKill(killReason) || null
+  if (out.killed === undefined) out.killed = killed
+  if (out.killReason === undefined) out.killReason = killReason
+  if (out.killClass === undefined) out.killClass = killClass
+  if (out.stallDetected === undefined) out.stallDetected = Boolean(killClass === 'stall_timeout')
+  if (out.budgetExceeded === undefined) out.budgetExceeded = Boolean(killClass === 'budget_exceeded')
+  return out
 }
 
 /**
@@ -154,6 +204,7 @@ export async function runWorkerInProcess(input = {}, ctx = {}) {
         : (typeof (input || {}).onProgress === 'function' ? input.onProgress : undefined),
     }
     return await runDshWorker(buildOptions(input, c), hooks)
+      .then(normalizeWorkerWatchdogReport)
   } finally {
     if (timer !== null) clearTimeout(timer)
     for (const [source, fn] of listeners) {
@@ -162,4 +213,4 @@ export async function runWorkerInProcess(input = {}, ctx = {}) {
   }
 }
 
-export default { runWorkerInProcess, shouldUseInProcessWorker }
+export default { runWorkerInProcess, shouldUseInProcessWorker, normalizeWorkerWatchdogReport }

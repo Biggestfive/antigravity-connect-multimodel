@@ -9,6 +9,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import {
   withFileLock,
+  withFileLockSync,
   writeJsonAtomic,
   readJsonSafe,
 } from '../state/json-store.mjs'
@@ -43,6 +44,23 @@ function sleepSync(ms) {
 export function withRoutesLock(routesDir, fn, options = {}) {
   const lockPath = path.join(path.resolve(String(routesDir || '.')), ROUTES_LOCK_NAME)
   return withFileLock(lockPath, fn, options)
+}
+
+/**
+ * Synchronous twin of `withRoutesLock()` for callers that cannot await (the route model
+ * manager, MCP tools, provider store). Runs `fn` to completion while holding
+ * `<routesDir>/.routes.lock`, so a read issued in the same tick as the write observes the
+ * fresh bytes and no write is deferred to a microtask that might never run before exit.
+ * The lock is always released, including when `fn` throws.
+ *
+ * @param {string} routesDir
+ * @param {() => any} fn synchronous critical section
+ * @param {object} [options] forwarded to withFileLockSync
+ * @returns {any} whatever `fn` returns
+ */
+export function withRoutesLockSync(routesDir, fn, options = {}) {
+  const lockPath = path.join(path.resolve(String(routesDir || '.')), ROUTES_LOCK_NAME)
+  return withFileLockSync(lockPath, fn, options)
 }
 
 /**

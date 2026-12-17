@@ -58,7 +58,25 @@ export function createWorkerDispatcher(deps = {}) {
     // Race mode stops the losing branches through the host job store; absent in unit tests that
     // only exercise partition mode, so every call site re-checks it is a function.
     cancelJobDeep,
+    // Structured warning sink from server.mjs; unit tests may omit it, so local calls guard it.
+    warnPath,
   } = deps
+
+  // Non-fatal degraded-path warning. Falls back to stderr when the host did not inject a sink
+  // (standalone unit tests), so a swallowed failure is always observable.
+  const reportWarn = (context, err) => {
+    if (typeof warnPath === 'function') { warnPath(context, err); return }
+    try {
+      process.stderr.write(`[dispatcher] ${JSON.stringify({
+        event: 'path-warning', context,
+        message: String((err && err.message) || err || ''),
+        at: new Date().toISOString(),
+      })}\n`)
+    } catch (writeError) {
+      // stderr closed during shutdown; nothing more we can do. Keep the catch non-empty.
+      void writeError
+    }
+  }
 
   // ---------- per-dispatch overlay (context window) ----------
 
@@ -510,7 +528,12 @@ export function createWorkerDispatcher(deps = {}) {
       if (typeof v === 'string') { parts.push(v); return }
       if (typeof v === 'number' || typeof v === 'boolean') { parts.push(String(v)); return }
       if (Array.isArray(v)) { for (const x of v) push(x); return }
-      if (typeof v === 'object') { try { parts.push(JSON.stringify(v)) } catch {} }
+      if (typeof v === 'object') {
+        try { parts.push(JSON.stringify(v)) } catch (error) {
+          // Circular / non-serialisable detail carries no usable text; skip it rather than lose the whole digest.
+          void error
+        }
+      }
     }
     push(report.error)
     push(report.errors)
@@ -727,7 +750,10 @@ export function createWorkerDispatcher(deps = {}) {
     try {
       const whole = asObject(JSON.parse(trimmed))
       if (whole) return whole
-    } catch {}
+    } catch (error) {
+      // Strategy 1 missed: stdout carries noise around the report; fall through to line scanning.
+      void error
+    }
 
     // 2) bottom-up over '{' line starts: the rightmost document that parses wins, so trailing
     //    garbage/partial lines are skipped and a pretty-printed report still beats older noise.
@@ -749,12 +775,18 @@ export function createWorkerDispatcher(deps = {}) {
       try {
         const parsed = asObject(JSON.parse(newlineAt >= 0 ? slice.slice(0, newlineAt) : slice))
         if (parsed) return parsed
-      } catch {}
+      } catch (error) {
+        // Not a complete single-line JSON document at this brace; try the remaining stdout below.
+        void error
+      }
       // (b) the rest of stdout, for a pretty-printed report from an older worker build
       try {
         const parsed = asObject(JSON.parse(slice))
         if (parsed) return parsed
-      } catch {}
+      } catch (error) {
+        // Partial / multi-line report at this brace; continue scanning earlier brace starts.
+        void error
+      }
     }
 
     // 3) last resort: JSON glued behind a same-line prefix ("... { \"ok\": true }")
@@ -763,7 +795,10 @@ export function createWorkerDispatcher(deps = {}) {
       try {
         const parsed = asObject(JSON.parse(normalized.slice(firstBrace)))
         if (parsed) return parsed
-      } catch {}
+      } catch (error) {
+        // Last resort also failed (glued prefix was noise); no recoverable report in stdout.
+        void error
+      }
     }
     return null
   }
@@ -1356,7 +1391,7 @@ export function createWorkerDispatcher(deps = {}) {
       } catch (err) {
         reworkReport = { ok: false, error: String(err && err.message || err) }
       }
-      try { recordDispatchHistory(reworkInput, reworkReport) } catch {}
+      try { recordDispatchHistory(reworkInput, reworkReport) } catch (err) { reportWarn('runStageReviewLoop.recordReworkHistory', err) }
       current = reworkReport && typeof reworkReport === 'object'
         ? reworkReport
         : { ok: false, error: '评审返工未返回报告', changed: [], toolCalls: 0 }
@@ -1424,7 +1459,7 @@ export function createWorkerDispatcher(deps = {}) {
       job.lastEvent = `阶段「${stage.name}」派单 ${input.route || 'auto'}/${input.model || 'default'}`
     }
     const report = await runWorkerWithFallback(input, { jobId: subJobId, kind: 'single' })
-    try { recordDispatchHistory(input, report) } catch {}
+    try { recordDispatchHistory(input, report) } catch (err) { reportWarn('runPipelineSingleStage.recordHistory', err) }
     return runStageReviewLoop({
       stage,
       task: prompt,

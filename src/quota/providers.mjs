@@ -456,7 +456,12 @@ export function createQuotaProviders(deps = {}) {
             liveSource = 'cli'
           }
         }
-      } catch {}
+      } catch (err) {
+        // The connector CLI is only a fallback data source; a spawn/parse failure
+        // is non-fatal. Record it alongside the other quota probe errors so the
+        // panel can explain why no live CLI answer was available.
+        fetchErrors.push({ source: 'workbuddy-cli', error: String((err && err.message) || err) })
+      }
     }
 
     const liveRows = Array.isArray(live) ? live : []

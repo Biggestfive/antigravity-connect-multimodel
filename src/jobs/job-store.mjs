@@ -6,6 +6,26 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { spawn } from 'node:child_process'
 
+// Best-effort failures (process kill, persistence, cleanup, observer callbacks)
+// must never break job execution, but they should not disappear silently. Keep a
+// bounded, inspectable trail so a caller can explain why a file was not pruned
+// or why a status-file removal failed.
+const BEST_EFFORT_ERROR_LIMIT = 50
+const bestEffortErrors = []
+function noteBestEffortError(scope, err) {
+  bestEffortErrors.push({
+    scope,
+    code: (err && err.code) || 'BEST_EFFORT_FAILED',
+    message: String((err && err.message) || err),
+    at: new Date().toISOString(),
+  })
+  if (bestEffortErrors.length > BEST_EFFORT_ERROR_LIMIT) bestEffortErrors.shift()
+}
+/** @returns {Array<{scope: string, code: string, message: string, at: string}>} recent best-effort failures */
+export function getBestEffortErrors() {
+  return bestEffortErrors.slice()
+}
+
 /**
  * Generate a compact, collision-resistant job id.
  * @returns {string}
@@ -31,9 +51,12 @@ function defaultKillProcessTree(child) {
     try {
       spawn('taskkill', ['/T', '/F', '/PID', String(child.pid)], { windowsHide: true, stdio: 'ignore' })
       return
-    } catch {}
+    } catch (err) {
+      // taskkill may be unavailable / denied; fall through to child.kill().
+      noteBestEffortError('taskkill', err)
+    }
   }
-  try { child.kill() } catch {}
+  try { child.kill() } catch (err) { noteBestEffortError('child.kill', err) }
 }
 
 /** Check whether a PID is still alive. */
@@ -191,7 +214,8 @@ export function createJobStore({
       ? payload
       : { done: true, jobId: key, report: JOB_RESULTS.has(key) ? JOB_RESULTS.get(key) : null }
     for (const fn of [...set]) {
-      try { fn(body) } catch {}
+      // A misbehaving waiter must not prevent the other waiters from settling.
+      try { fn(body) } catch (err) { noteBestEffortError('jobWaiter', err) }
     }
   }
 
@@ -248,7 +272,8 @@ export function createJobStore({
       fs.writeFileSync(tmp, JSON.stringify(payload, null, 2), 'utf8')
       fs.renameSync(tmp, target)
     } catch {
-      try { fs.unlinkSync(tmp) } catch {}
+      // The temp file may already be gone; keep the original write error as the outcome.
+      try { fs.unlinkSync(tmp) } catch (err) { noteBestEffortError('unlinkJobTemp', err) }
       return false
     }
     prunePersistedFiles()
@@ -267,12 +292,15 @@ export function createJobStore({
       try {
         const st = fs.statSync(path.join(jobsDir, name))
         withTime.push({ name, mtimeMs: st.mtimeMs })
-      } catch {}
+      } catch (err) {
+        // A file that vanished mid-prune cannot be dated; skip it.
+        noteBestEffortError('statPersistedJob', err)
+      }
     }
     withTime.sort((a, b) => a.mtimeMs - b.mtimeMs)
     const excess = withTime.length - limitPersisted
     for (let i = 0; i < excess; i++) {
-      try { fs.unlinkSync(path.join(jobsDir, withTime[i].name)) } catch {}
+      try { fs.unlinkSync(path.join(jobsDir, withTime[i].name)) } catch (err) { noteBestEffortError('prunePersistedFile', err) }
     }
   }
 
@@ -301,7 +329,10 @@ export function createJobStore({
     const snapshot = publicJob(job)
     RECENT_JOBS.unshift(snapshot)
     if (RECENT_JOBS.length > limitRecent) RECENT_JOBS.length = limitRecent
-    if (job.statusFile) { try { fs.unlinkSync(job.statusFile) } catch {} }
+    if (job.statusFile) {
+      // The live status file is a cache; failing to remove it does not change the job result.
+      try { fs.unlinkSync(job.statusFile) } catch (err) { noteBestEffortError('unlinkStatusFile', err) }
+    }
     // Best-effort persistence of the finished snapshot alongside its report.
     persistJob(job, finalReport)
     notifyJobWaiters(jobId, {
@@ -396,7 +427,7 @@ export function createJobStore({
         for (const subId of job.subJobIds) {
           const sub = ACTIVE_JOBS.get(subId)
           if (sub && sub.status === 'running') {
-            try { cancelJob(subId, killProcessTree) } catch {}
+            try { cancelJob(subId, killProcessTree) } catch (err) { noteBestEffortError('cancelSubJob', err) }
           }
         }
       }
@@ -405,7 +436,7 @@ export function createJobStore({
     job.cancelled = true
     job.status = 'cancelled'
     job.lastEvent = '已请求中止任务'
-    try { killer(job.child) } catch {}
+    try { killer(job.child) } catch (err) { noteBestEffortError('killProcessTree', err) }
     return { ok: true, jobId: key, status: 'cancelled', job: publicJob(job) }
   }
 
@@ -438,7 +469,10 @@ export function createJobStore({
           savedAt: doc.savedAt || null,
           savedMs: Number.isNaN(savedMs) ? 0 : savedMs,
         })
-      } catch {}
+      } catch (err) {
+        // One corrupt/legacy job file must not abort restoring the remaining jobs.
+        noteBestEffortError('restoreJobFile', err)
+      }
     }
     records.sort((a, b) => b.savedMs - a.savedMs)
 

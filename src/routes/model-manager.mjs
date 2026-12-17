@@ -26,34 +26,16 @@ import path from 'node:path'
 
 import { normalizeCustomApi } from '../custom-api/scanner.mjs'
 import {
-  withRoutesLock,
+  withRoutesLockSync,
   writeTextAtomic,
 } from './route-store.mjs'
 
-// withFileLock is async, but this manager's public write APIs are synchronous (server.mjs,
-// tool-router.mjs and provider-store.mjs call them without awaiting). Serialize writes in a
-// FIFO: each write runs synchronously inside the lock callback; concurrent callers queue their
-// write thunks behind it and the queue drains in later microtasks. This preserves the sync
-// return contract while still guaranteeing the lock is held for every write and release.
-const writeQueue = []
-let queueDraining = false
-
-function drainWriteQueue() {
-  if (queueDraining || writeQueue.length === 0) return
-  queueDraining = true
-  const job = writeQueue.shift()
-  withRoutesLock(job.routesDir, job.fn, job.options)
-    .catch((err) => { if (typeof job.onError === 'function') job.onError(err) })
-    .finally(() => {
-      queueDraining = false
-      drainWriteQueue()
-    })
-}
-
-function queueWrite(routesDir, fn, options) {
-  writeQueue.push({ routesDir, fn, options })
-  drainWriteQueue()
-}
+// This manager's public write APIs are synchronous (server.mjs, tool-router.mjs and
+// provider-store.mjs call them without awaiting). Every write therefore runs *inside* the
+// synchronous routes lock and completes before the function returns: a caller reading in the
+// same tick sees the fresh bytes, and a process that exits right after the call can never
+// lose a write that was queued behind a microtask that never drained. The lock is released
+// in a finally block even when the critical section throws.
 
 /**
  * Build the route model manager surface. `deps` carries the server-scope config and helpers
@@ -135,7 +117,7 @@ export function createRouteModelManager(deps = {}) {
 
   function writeChannelsFileAtomic(doc) {
     const text = JSON.stringify(doc, null, 2) + '\n'
-    queueWrite(ROUTES_DIR, () => writeTextAtomic(CHANNELS_FILE, text))
+    withRoutesLockSync(ROUTES_DIR, () => writeTextAtomic(CHANNELS_FILE, text))
     return text
   }
 
@@ -215,7 +197,7 @@ export function createRouteModelManager(deps = {}) {
       const entry = findRouteEntryAst(doc, pluginId)
       if (!entry) return false
       entry.setIn(['config', 'generation', 'contextWindowTier'], target.contextWindow)
-      queueWrite(ROUTES_DIR, () => writeTextAtomic(file, doc.toString()))
+      withRoutesLockSync(ROUTES_DIR, () => writeTextAtomic(file, doc.toString()))
       return true
     } catch { return false }
   }
@@ -458,7 +440,7 @@ export function createRouteModelManager(deps = {}) {
       cleanIds = current && Array.isArray(current.items) ? current.items.map((n) => n && n.value).filter(Boolean) : []
     }
     const appliedSettings = applyYmlModelSettings(doc, region, settings)
-    queueWrite(ROUTES_DIR, () => writeTextAtomic(file, doc.toString()))
+    withRoutesLockSync(ROUTES_DIR, () => writeTextAtomic(file, doc.toString()))
     return {
       ok: true,
       route: key,

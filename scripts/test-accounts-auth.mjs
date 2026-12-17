@@ -51,6 +51,10 @@ import {
   workbuddyVaultAccountId,
   writeWorkbuddyVaultEntry,
 } from '../src/accounts/connector-auth.mjs'
+// Plugin-owned JSON stores protect token fields with Windows DPAPI before hitting the disk. The
+// connector reads them back through `unprotectSecretFields`; tests that read the raw file directly
+// must do the same, otherwise a `dpapi:v1:` envelope is compared against the plaintext expectation.
+import { unprotectSecret } from '../src/accounts/secret-store.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const pluginRoot = path.resolve(__dirname, '..')
@@ -475,7 +479,7 @@ async function testTraeCredentialDedupe() {
     const saved1 = resultOf(run1, 2)
     assert(saved1.isError === false, 'the first Trae credential import did not error: ' + textOf(saved1))
     assert(saved1.structuredContent.accountCount === 1, 'the first import reports 1 account (got ' + saved1.structuredContent.accountCount + ')')
-    assert(readTraeFile().credentials[0].accessToken === firstToken, 'the first token is on disk')
+    assert(unprotectSecret(readTraeFile().credentials[0].accessToken) === firstToken, 'the first token is on disk')
 
     const run2 = await importTrae({
       accessToken: secondToken, userId: '90002', accountName: 'trae-dup-account',
@@ -489,8 +493,8 @@ async function testTraeCredentialDedupe() {
       'a refreshed token for the same userId stays ONE account (got ' + saved2.structuredContent.accountCount + ')')
     const afterRefresh = readTraeFile()
     assert(afterRefresh.credentials.length === 1, 'the file holds exactly one credential row: ' + JSON.stringify(afterRefresh.credentials))
-    assert(afterRefresh.credentials[0].accessToken === secondToken, 'the newest accessToken replaced the previous one')
-    assert(!afterRefresh.credentials.some((c) => c.accessToken === firstToken), 'the superseded token is gone')
+    assert(unprotectSecret(afterRefresh.credentials[0].accessToken) === secondToken, 'the newest accessToken replaced the previous one')
+    assert(!afterRefresh.credentials.some((c) => unprotectSecret(c.accessToken) === firstToken), 'the superseded token is gone')
     assert(afterRefresh.credentials[0].userId === '90002', 'the surviving row still names its userId')
     ok('a token refresh for the same userId updates its row instead of appending a duplicate account')
 
@@ -546,8 +550,8 @@ async function testTraeCredentialDedupe() {
     assert(written.credentials.length === 2, 'the rewritten file holds two rows: ' + JSON.stringify(written.credentials))
     const dupRow = written.credentials.find((c) => c.userId === '90002') || null
     assert(dupRow, 'the refreshed account kept its row')
-    assert(dupRow.accessToken === legacyNew, 'the row with the later expiresAtMs won (got ' + dupRow.accessToken + ')')
-    assert(!written.credentials.some((c) => c.accessToken === legacyOld), 'the stale duplicate row is gone')
+    assert(unprotectSecret(dupRow.accessToken) === legacyNew, 'the row with the later expiresAtMs won (got ' + dupRow.accessToken + ')')
+    assert(!written.credentials.some((c) => unprotectSecret(c.accessToken) === legacyOld), 'the stale duplicate row is gone')
     assert(written.credentials.every((c) => c.accessToken), 'no token-less row was written')
     assert(saved3.structuredContent.backupFile && fs.existsSync(saved3.structuredContent.backupFile),
       'the pre-dedupe file was backed up before the atomic rewrite')
@@ -744,7 +748,7 @@ async function testServerStdio() {
     assert(sync.structuredContent.credentialFile === traeFile, 'sync returns the credential file it wrote')
     const traeDoc = JSON.parse(fs.readFileSync(traeFile, 'utf8'))
     assert(Array.isArray(traeDoc.credentials) && traeDoc.credentials.length === 1, 'one credential persisted')
-    assert(traeDoc.credentials[0].accessToken === token, 'the decrypted token was persisted')
+    assert(unprotectSecret(traeDoc.credentials[0].accessToken) === token, 'the decrypted token was persisted')
     assert(traeDoc.credentials[0].accountName === 'trae-coupled-user', 'the account name was persisted')
     assert(traeDoc.credentials[0].host === 'https://api.trae.cn', 'the host was persisted')
     ok('neon_dsh_state accountsSyncDesktop decrypted storage.json and wrote the credential file')
@@ -760,8 +764,8 @@ async function testServerStdio() {
     const accountsDoc = JSON.parse(fs.readFileSync(accountsFile, 'utf8'))
     const row = (accountsDoc.accounts || []).find((item) => item.accountId === 'wb_test123')
     assert(row, 'the account record is stored')
-    assert(row.accessToken === account.accessToken, 'accessToken preserved')
-    assert(row.refreshToken === account.refreshToken, 'refreshToken preserved')
+    assert(unprotectSecret(row.accessToken) === account.accessToken, 'accessToken preserved')
+    assert(unprotectSecret(row.refreshToken) === account.refreshToken, 'refreshToken preserved')
     assert(row.uid === 'uid-test-1', 'uid preserved')
     assert(row.nickname === '测试账号', 'nickname preserved')
     assert(row.uin === '123456', 'uin preserved')
@@ -790,7 +794,7 @@ async function testServerStdio() {
     const againDoc = JSON.parse(fs.readFileSync(accountsFile, 'utf8'))
     assert(againDoc.accounts.length === 1, 're-import updates the existing record')
     assert(againDoc.accounts[0].nickname === '重命名账号', 're-import refreshed the nickname')
-    assert(againDoc.accounts[0].accessToken === account.accessToken, 're-import kept the token')
+    assert(unprotectSecret(againDoc.accounts[0].accessToken) === account.accessToken, 're-import kept the token')
     assert(againDoc.accounts[0].uid === 'uid-test-1', 're-import kept the uid')
     ok('a repeated import updates the same record instead of duplicating it')
 

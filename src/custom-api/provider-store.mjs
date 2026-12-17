@@ -31,6 +31,7 @@ import {
   scanCustomProviderModels,
   trimTrailingSlash,
 } from './scanner.mjs'
+import { unprotectSecret } from '../accounts/secret-store.mjs'
 
 /**
  * Build the custom (third-party) provider store.
@@ -180,10 +181,10 @@ export function createCustomProviderStore(deps = {}) {
     const envName = String((channel && channel.apiKeyEnv) || '').trim()
     if (!envName) return { name: '', value: null, source: null }
     const fromProcess = typeof process.env[envName] === 'string' ? String(process.env[envName]).trim() : ''
-    if (fromProcess) return { name: envName, value: fromProcess, source: 'env' }
+    if (fromProcess) return { name: envName, value: unprotectSecret(fromProcess), source: 'env' }
     const envFile = path.join(effectiveDshHome(), '.env')
     const fromFile = readEnvFileValue(envFile, envName)
-    if (fromFile) return { name: envName, value: fromFile, source: envFile }
+    if (fromFile) return { name: envName, value: unprotectSecret(fromFile), source: envFile }
     return { name: envName, value: null, source: null }
   }
 
@@ -529,7 +530,18 @@ export function createCustomProviderStore(deps = {}) {
       try {
         fs.unlinkSync(routeFile)
         removedRouteFile = routeFile
-      } catch {}
+      } catch (error) {
+        // The backup exists even when the unlink is refused (locked file / sandbox). Surface a
+        // structured stderr warning instead of silently reporting the route file as removed.
+        console.warn(`[provider-store] ${JSON.stringify({
+          level: 'warn',
+          code: 'CUSTOM_ROUTE_UNLINK_FAILED',
+          message: '删除自定义通道路由文件失败（备份已保留）',
+          path: routeFile,
+          error: String((error && error.message) || error || 'unknown error'),
+          at: new Date().toISOString(),
+        })}`)
+      }
     }
     return {
       ok: true,

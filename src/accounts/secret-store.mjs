@@ -23,6 +23,24 @@ import os from 'node:os'
 /** Prefix stored in front of every DPAPI-protected value. */
 export const SECRET_PREFIX = 'dpapi:v1:'
 
+/**
+ * Sensitive field names protected by {@link protectSecretFields} / {@link unprotectSecretFields}.
+ *
+ * Only these keys are transformed: display metadata (accountName, uid, host, expiry, …) stays
+ * human-readable on disk so the panel and the connectors can keep indexing the JSON documents.
+ * `apiKey` is included for the plugin-owned custom-api channel records; a value written to the
+ * shared `.env` / `.credentials.yaml` files is NEVER passed through these helpers (the external
+ * dsh CLI cannot parse our envelope).
+ */
+export const SECRET_FIELD_KEYS = Object.freeze([
+  'token', 'accessToken', 'refreshToken', 'pat', 'cookie', 'apiKey',
+])
+
+/** Test-only escape hatch: leave secret fields in plaintext instead of calling DPAPI. */
+function plaintextSecretsRequested() {
+  return String(process.env.NEON_DSH_PLAINTEXT_SECRETS || '').trim() === '1'
+}
+
 const MAX_WARNINGS = 64
 const WARNINGS = []
 const WARNED_ONCE = new Set()
@@ -53,7 +71,18 @@ export function warnSecret(code, message, details) {
     WARNED_ONCE.add(code)
     try {
       process.stderr.write(`[secret-dpapi] ${JSON.stringify(warning)}\n`)
-    } catch {}
+    } catch (error) {
+      // stderr may be a closed pipe (MCP client went away). The warning is already in WARNINGS;
+      // record the transport failure there too, WITHOUT recursing through warnSecret().
+      WARNINGS.push({
+        level: 'warn',
+        code: 'STDERR_WRITE_FAILED',
+        message: '无法向 stderr 输出结构化告警（已保留在内存缓冲区）',
+        details: { originalCode: code, error: messageOf(error) },
+        at: new Date().toISOString(),
+      })
+      if (WARNINGS.length > MAX_WARNINGS) WARNINGS.shift()
+    }
   }
   return warning
 }
@@ -207,6 +236,68 @@ export function unprotectSecret(value) {
   return result.stdout.toString('utf8')
 }
 
+/** true for a JSON object that is safe to copy field-by-field. */
+function isPlainObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value) && !Buffer.isBuffer(value)
+}
+
+/**
+ * Recursively transform the values of the named sensitive keys in `obj`, leaving every other
+ * field (and the input itself) untouched. Arrays and nested objects are copied, not mutated.
+ *
+ * @param {*} obj any JSON value
+ * @param {string[]} keys field names whose string values must be transformed
+ * @param {(value: string) => string} transform protectSecret or unprotectSecret
+ * @returns {*} a structurally equal value with only the selected strings transformed
+ */
+function mapSecretFields(obj, keys, transform) {
+  if (Array.isArray(obj)) return obj.map((item) => mapSecretFields(item, keys, transform))
+  if (!isPlainObject(obj)) return obj
+  const selected = new Set(keys)
+  const out = {}
+  for (const [key, value] of Object.entries(obj)) {
+    // Only string values carry an envelope. Numbers / objects under a sensitive key are left
+    // verbatim so no type is silently changed by a protect/unprotect round-trip.
+    out[key] = selected.has(key) && typeof value === 'string'
+      ? transform(value)
+      : mapSecretFields(value, keys, transform)
+  }
+  return out
+}
+
+/**
+ * Protect sensitive fields in a plugin-owned JSON document before it is written to disk.
+ *
+ * `NEON_DSH_PLAINTEXT_SECRETS=1` skips DPAPI entirely (tests / fixtures keep readable JSON);
+ * already-protected values pass through unchanged via {@link protectSecret}'s idempotency.
+ * Values without the envelope that cannot be encrypted (no DPAPI on this host) stay plaintext
+ * and emit the usual structured warning — never an exception.
+ *
+ * @param {object} obj
+ * @param {string[]} [keys] defaults to {@link SECRET_FIELD_KEYS}
+ * @returns {object} a copy with the selected fields protected
+ */
+export function protectSecretFields(obj, keys = SECRET_FIELD_KEYS) {
+  if (plaintextSecretsRequested()) return obj
+  return mapSecretFields(obj, keys, protectSecret)
+}
+
+/**
+ * Transparently unprotect sensitive fields of a plugin-owned JSON document read from disk.
+ *
+ * Historical plaintext values (no envelope) are returned unchanged, so a file written before
+ * DPAPI was introduced stays readable. A value WITH our envelope that is corrupt or belongs to
+ * another Windows user throws an explicit error: it is never handed back as a usable token and
+ * never silently downgraded to an empty string.
+ *
+ * @param {object} obj
+ * @param {string[]} [keys] defaults to {@link SECRET_FIELD_KEYS}
+ * @returns {object} a copy with the selected fields decrypted
+ */
+export function unprotectSecretFields(obj, keys = SECRET_FIELD_KEYS) {
+  return mapSecretFields(obj, keys, unprotectSecret)
+}
+
 /**
  * Converge a credential file to owner-only access.
  *
@@ -243,12 +334,18 @@ export function hardenFilePermissions(filePath, { mode = 0o600, platform = proce
   }
 
   let username = ''
+  let userInfoError = null
   try {
     username = String(os.userInfo().username || '').trim()
-  } catch {}
+  } catch (error) {
+    userInfoError = error
+  }
   if (!username) username = String(process.env.USERNAME || process.env.USER || '').trim()
   if (!username) {
-    const warning = warnSecret('ACL_USER_UNKNOWN', '无法确定当前 Windows 用户，跳过 ACL 收敛', { path: target })
+    const warning = warnSecret('ACL_USER_UNKNOWN', '无法确定当前 Windows 用户，跳过 ACL 收敛', {
+      path: target,
+      ...userInfoError === null ? {} : { error: messageOf(userInfoError) },
+    })
     return { ok: false, target, method: 'icacls', error: warning.message }
   }
   const domain = String(process.env.USERDOMAIN || '').trim()
