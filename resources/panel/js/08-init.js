@@ -41,6 +41,7 @@ PanelModules.define('init', [
   var refreshQuota = dispatch.refreshQuota;
   var renderHistory = dispatch.renderHistory;
   var renderUsageTable = dispatch.renderUsageTable;
+  var renderQuota = dispatch.renderQuota;
   var renderQuotaViz = dispatch.renderQuotaViz;
   var renderRoutePills = dispatch.renderRoutePills;
   var heavyModes = ctx['heavy-modes'];
@@ -66,6 +67,7 @@ PanelModules.define('init', [
   var scanCustomModels = customApi.scanCustomModels;
   var saveCustomProvider = customApi.saveCustomProvider;
   var addCpManualModel = customApi.addCpManualModel;
+  var addMgrManualModel = customApi.addMgrManualModel;
   var renderCpModelList = customApi.renderCpModelList;
   var orch = ctx['connectors-orchestration'];
   var checkConnectors = orch.checkConnectors;
