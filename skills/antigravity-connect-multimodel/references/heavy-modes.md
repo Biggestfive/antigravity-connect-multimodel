@@ -22,7 +22,7 @@
       "verifyCmd": "npm test",
       "tasks": [
         { "id": "a", "role": "候选 A", "route": "workbuddy", "model": "hy4flash-free", "task": "修复 flaky 测试，改动限于 src/" },
-        { "id": "b", "role": "候选 B", "route": "trae", "model": "mimo-v2.6-flash", "task": "修复 flaky 测试，改动限于 src/" }
+        { "id": "b", "role": "候选 B", "route": "trae", "model": "deepseek-v4.1-flash", "task": "修复 flaky 测试，改动限于 src/" }
       ]
     }
   }
@@ -55,7 +55,7 @@
           "thinkingEffort": "max",
           "verifyCmd": "npm test",
           "autoFixRounds": 2,
-          "reviewBy": { "route": "workbuddy", "model": "glm-5.4", "thinkingEffort": "max", "maxRounds": 3 }
+          "reviewBy": { "route": "qwenwork", "model": "glm-5.4", "thinkingEffort": "max", "maxRounds": 3 }
         }
       ]
     }
@@ -81,7 +81,7 @@
       "async": true,
       "contractFile": "docs/api-contract.md",
       "stages": [
-        { "id": "plan", "kind": "single", "task": "只读遵循 docs/api-contract.md，拆解任务并确认前后端分工", "route": "workbuddy", "model": "glm-5.4", "thinkingEffort": "high" },
+        { "id": "plan", "kind": "single", "task": "只读遵循 docs/api-contract.md，拆解任务并确认前后端分工", "route": "qwenwork", "model": "glm-5.4", "thinkingEffort": "high" },
         { "id": "api", "kind": "single", "task": "按只读契约实现后端", "dependsOn": ["plan"], "route": "qwenwork", "model": "deepseek-flash", "allowPaths": ["server/", "docs/api-contract.md"] },
         { "id": "ui", "kind": "single", "task": "按只读契约实现前端", "dependsOn": ["plan"], "route": "workbuddy", "model": "minimax-m4", "allowPaths": ["web/", "docs/api-contract.md"] },
         { "id": "e2e", "kind": "verify", "task": "端到端验收", "verifyCmd": "npm test", "dependsOn": ["api", "ui"] },
