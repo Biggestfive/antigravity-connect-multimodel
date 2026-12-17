@@ -931,6 +931,7 @@ const ACCOUNT_MANAGER = createAccountManager({
   doubaoRemainingAmount,
   apikeyCnyBalance,
   saveQwenworkCredentialPayload,
+  routesDir: ROUTES_DIR,
 })
 const {
   maskSecret,

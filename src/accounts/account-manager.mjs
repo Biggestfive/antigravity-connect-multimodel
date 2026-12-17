@@ -139,6 +139,7 @@ export function createAccountManager(deps = {}) {
     doubaoRemainingAmount,
     apikeyCnyBalance,
     saveQwenworkCredentialPayload,
+    routesDir,
   } = deps
 
   // ---------- channel accounts ----------
@@ -1841,7 +1842,7 @@ export function createAccountManager(deps = {}) {
         result = removeWorkbuddyAccount({ dshHome: ensureEffectiveDshHome(), accountId: id })
       } else if (key === 'trae') {
         if (!uid && !id) return { ok: false, action: 'removeAccount', route: key, error: 'userId 或 accountId 至少提供一个（先用 deepseek_accounts action=list 查看 Trae 账号）' }
-        result = removeTraeAccount({ dshHome: ensureEffectiveDshHome(), userId: uid, accountId: id })
+        result = removeTraeAccount({ dshHome: ensureEffectiveDshHome(), routesDir, userId: uid, accountId: id })
       } else {
         if (!id) return { ok: false, action: 'removeAccount', route: key, error: 'accountId is required（先用 deepseek_accounts action=list 查看千问办公账号）' }
         result = await removeQwenworkAccount({ dshHome: ensureEffectiveDshHome(), siteId: site, accountId: id })

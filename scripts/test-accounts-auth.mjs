@@ -2831,6 +2831,44 @@ async function testAccountRemoval() {
     assert(notFound.isError === false && notFound.structuredContent.ok === true && notFound.structuredContent.removed === false,
       'removing a nonexistent account is a clean no-op: ' + JSON.stringify(notFound.structuredContent))
     ok('removeAccount is wired over stdio with readable validation errors')
+
+    // -- e) removing the active Trae account advances trae.yml accounts.cn + memberAccountIds --
+    const ymlRoot = path.join(root, 'trae-yml-home')
+    const ymlRoutes = path.join(ymlRoot, 'routes')
+    fs.mkdirSync(ymlRoutes, { recursive: true })
+    const ymlTraeFile = path.join(ymlRoutes, 'trae.yml')
+    const traeIdA = idOf(userA, 'trae-remove-a1')
+    const traeIdB = idOf(userB, 'trae-remove-b')
+    const bareA = traeIdA.replace(/^trae_/, '')
+    const bareB = traeIdB.replace(/^trae_/, '')
+    fs.writeFileSync(ymlTraeFile, [
+      '- id: dsh-connect-trae',
+      '  config:',
+      '    accounts:',
+      `      cn: ${traeIdA}`,
+      '    regions:',
+      '      cn:',
+      '        pool:',
+      '          memberAccountIds:',
+      `            - ${traeIdA}`,
+      `            - ${traeIdB}`,
+      '',
+    ].join('\n'), 'utf8')
+    const ymlHome = path.join(ymlRoot, 'dsh-home')
+    fs.mkdirSync(ymlHome, { recursive: true })
+    writeJson(path.join(ymlHome, '.trae-auth.cn.json'), { version: 1, credentials: [rowA1, rowB] })
+    const ymlRemoved = removeTraeAccount({ dshHome: ymlHome, routesDir: ymlRoutes, userId: userA })
+    assert(ymlRemoved.ok === true && ymlRemoved.removed === true && ymlRemoved.routesFile === ymlTraeFile,
+      'Trae removal reports the synced trae.yml: ' + JSON.stringify(ymlRemoved))
+    const ymlDoc = yamlMod.parse(fs.readFileSync(ymlTraeFile, 'utf8'))
+    const ymlEntry = Array.isArray(ymlDoc) ? ymlDoc[0] : (ymlDoc[0] && ymlDoc[0].insert && ymlDoc[0].insert[0])
+    const ymlCfg = ymlEntry && ymlEntry.config
+    const activeCn = String(ymlCfg.accounts.cn || '').replace(/^trae_/, '')
+    assert(activeCn === bareB, 'accounts.cn advanced to the surviving bare id: ' + JSON.stringify(ymlCfg.accounts))
+    const members = ymlCfg.regions.cn.pool.memberAccountIds
+    assert(!members.some((id) => String(id) === traeIdA || String(id) === bareA), 'the removed account is gone from memberAccountIds')
+    assert(members.some((id) => String(id) === traeIdB || String(id) === bareB), 'the surviving account remains in memberAccountIds')
+    ok('removing the active Trae account advances trae.yml accounts.cn and memberAccountIds')
   } finally {
     cleanup(root)
   }

@@ -20,6 +20,7 @@ import {
   protectSecretFields,
   unprotectSecretFields,
 } from './secret-store.mjs'
+import { updateYamlDocument, withRoutesLockSync } from '../routes/route-store.mjs'
 
 /** CN billing base; matches the upstream `CN_BILLING_BASE`. */
 export const CN_BILLING_BASE = 'https://www.codebuddy.cn'
@@ -3937,6 +3938,119 @@ function cleanTraeCheckinState(home, removedIds, removedCount) {
 }
 
 /**
+ * Keep `<routesDir>/trae.yml` in sync after credentials are removed: the `dsh-connect-trae`
+ * entry's per-edition pool (`config.regions.<edition>.pool.memberAccountIds`) and the active
+ * account (`config.accounts.<edition>`) must never point at an account that no longer exists.
+ * Returns true when the YAML was actually changed (missing file / entry is a silent no-op).
+ */
+function syncTraeRoutesAfterRemoval(routesDir, remainingRows, removedBareIds) {
+  if (!routesDir) return false
+  const traeYmlFile = path.join(routesDir, 'trae.yml')
+  if (!fs.existsSync(traeYmlFile)) return false
+
+  // Bare ids of the accounts that survived the removal, grouped by edition. Stored rows may be
+  // keyed by `accountId` (`trae_<24hex>`) or carry no accountId at all — derive the latter.
+  const validByEdition = new Map()
+  for (const row of remainingRows) {
+    if (!isPlainObject(row)) continue
+    const edition = typeof row.edition === 'string' && row.edition.trim() !== '' ? row.edition.trim() : 'cn'
+    const stored = vaultString(row.accountId)
+    const derived = traeAccountIdOfStoredRow(row)
+    const bare = (stored || derived || '').replace(/^trae_/, '')
+    if (!/^[0-9a-fA-F]{24}$/.test(bare) || removedBareIds.has(bare)) continue
+    if (!validByEdition.has(edition)) validByEdition.set(edition, [])
+    validByEdition.get(edition).push(bare)
+  }
+
+  const nodeValue = (node) => {
+    if (node && typeof node === 'object' && 'value' in node) return node.value
+    return node
+  }
+  const isBareId = (value) => {
+    const bare = vaultString(nodeValue(value))?.replace(/^trae_/, '') || ''
+    return /^[0-9a-fA-F]{24}$/.test(bare)
+  }
+
+  try {
+    return withRoutesLockSync(routesDir, () => updateYamlDocument(traeYmlFile, (doc) => {
+      const contents = doc.contents
+      if (!contents || !Array.isArray(contents.items)) return false
+      const match = (node) => node && typeof node.get === 'function'
+        && /(^|-)dsh-connect-trae$/.test(String(node.get('id') || ''))
+      let entry = null
+      for (const item of contents.items) {
+        if (!item || typeof item.get !== 'function') continue
+        if (match(item)) { entry = item; break }
+        const insert = item.get('insert', true)
+        if (insert && Array.isArray(insert.items)) {
+          entry = insert.items.find(match) || null
+          if (entry) break
+        } else if (insert && match(insert)) {
+          entry = insert
+          break
+        }
+      }
+      if (!entry) return false
+
+      const config = entry.get('config', true)
+      if (!config || typeof config.get !== 'function') return false
+      const regions = config.get('regions', true)
+      if (!regions || typeof regions.get !== 'function') return false
+      let changed = false
+
+      // For every edition present in the pool, keep only surviving bare ids (plus any id that
+      // was never removed, so hand-maintained entries are preserved).
+      for (const pair of regions.items) {
+        if (!pair) continue
+        const edition = String(pair.key && pair.key.value !== undefined ? pair.key.value : pair.key || '')
+        const region = pair.value
+        if (!region || typeof region.get !== 'function') continue
+        const pool = region.get('pool', true)
+        if (!pool || typeof pool.get !== 'function') continue
+        const members = pool.get('memberAccountIds', true)
+        if (!members || !Array.isArray(members.items)) continue
+        const valid = validByEdition.get(edition) || []
+        const nextIds = []
+        for (const member of members.items) {
+          const raw = member && member.value
+          const bare = isBareId(raw) ? String(raw).replace(/^trae_/, '') : ''
+          if (bare && removedBareIds.has(bare)) continue
+          if (bare) { if (!nextIds.includes(bare)) nextIds.push(bare) }
+          else if (raw !== undefined && raw !== null) nextIds.push(raw)
+        }
+        for (const bare of valid) {
+          if (!nextIds.some((id) => isBareId(id) && String(id).replace(/^trae_/, '') === bare)) nextIds.push(bare)
+        }
+        if (JSON.stringify(nextIds) !== JSON.stringify(members.items.map((n) => n && n.value))) {
+          while (members.items.length) members.delete(0)
+          for (const id of nextIds) members.add(doc.createNode(id))
+          changed = true
+        }
+      }
+
+      // Advance the active account when it was removed; clear the key when nothing is left.
+      const accounts = config.get('accounts', true)
+      if (accounts && typeof accounts.get === 'function') {
+        for (const edition of validByEdition.keys()) {
+          const current = nodeValue(accounts.get(edition, true))
+          const currentBare = isBareId(current) ? String(current).replace(/^trae_/, '') : ''
+          if (!currentBare || !removedBareIds.has(currentBare)) continue
+          const valid = validByEdition.get(edition) || []
+          if (valid.length) accounts.set(edition, doc.createNode(valid[0]))
+          else accounts.delete(edition)
+          changed = true
+        }
+      }
+
+      return changed ? undefined : false
+    })).changed
+  } catch (err) {
+    console.warn(`[connector-auth] 同步 ${traeYmlFile} 失败: ${messageOf(err)}`)
+    return false
+  }
+}
+
+/**
  * Remove one (or several duplicated) Trae accounts from `<dshHome>/.trae-auth.cn.json`.
  *
  * A row matches when its `userId` equals `userId` OR its stored / derived account id equals
@@ -3945,12 +4059,12 @@ function cleanTraeCheckinState(home, removedIds, removedCount) {
  * are also dropped from `.trae-auto-checkin.cn.json` so the daily sweep cannot count an account
  * that no longer exists as "already checked in".
  *
- * @param {{ dshHome?: string, userId?: string, accountId?: string }} [options]
+ * @param {{ dshHome?: string, routesDir?: string, userId?: string, accountId?: string }} [options]
  * @returns {{ ok: boolean, removed: boolean, userId: string|null, accountId: string|null,
  *   remainingCount: number, credentialFile?: string, removedAccountIds?: string[],
  *   stateFile?: string|null, error?: string }}
  */
-export function removeTraeAccount({ dshHome, userId, accountId } = {}) {
+export function removeTraeAccount({ dshHome, routesDir, userId, accountId } = {}) {
   const home = removalHome(dshHome)
   const wantedUserId = removalId(userId)
   const wantedAccountId = removalId(accountId)
@@ -3996,11 +4110,20 @@ export function removeTraeAccount({ dshHome, userId, accountId } = {}) {
 
   const remaining = rows.filter((_, index) => !matched.has(index))
   let stateFile = null
+  let routesFile = null
   if (matched.size) {
     document.credentials = remaining
     document.updatedAt = new Date().toISOString()
     writeJsonDocumentFile(credentialFile, document)
     stateFile = cleanTraeCheckinState(home, removedIds, removedIds.size)
+    if (routesDir) {
+      const removedBareIds = new Set(
+        [...removedIds].map((id) => String(id).replace(/^trae_/, '')).filter((id) => /^[0-9a-fA-F]{24}$/.test(id)),
+      )
+      if (removedBareIds.size && syncTraeRoutesAfterRemoval(routesDir, remaining, removedBareIds)) {
+        routesFile = path.join(routesDir, 'trae.yml')
+      }
+    }
   }
 
   return {
@@ -4012,6 +4135,7 @@ export function removeTraeAccount({ dshHome, userId, accountId } = {}) {
     credentialFile,
     removedAccountIds: [...removedIds],
     stateFile,
+    routesFile,
   }
 }
 
