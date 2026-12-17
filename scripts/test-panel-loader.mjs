@@ -363,9 +363,20 @@ check('accounts module renders the all-account overview and wires account remova
   const file = listing.modules.find((m) => m.name === '03-accounts.js')
   assert(file, 'missing js module 03-accounts.js')
   const code = fs.readFileSync(path.join(JS_DIR, file.name), 'utf8')
-  // The overview section must exist and be rendered from renderAccountSection().
+  // 全部账号总览现在是独立的顶层卡片 #allAccountsSection，由 renderAllAccountsCard() 填充。
   assert(code.includes('id="allAccountsOverview"'), file.name + ' does not render #allAccountsOverview')
+  assert(/function\s+renderAllAccountsCard\s*\(/.test(code), file.name + ' does not define renderAllAccountsCard()')
+  assert(/\$\('allAccountsSection'\)/.test(code), file.name + ' does not target #allAccountsSection')
   assert(/renderAllAccountsOverview\(\)/.test(code), file.name + ' does not call renderAllAccountsOverview()')
+  // renderAccountSection() 不得再把总览拼进单通道卡片（两处结构必须隔离）。
+  const sectionStart = code.indexOf('function renderAccountSection()')
+  assert(sectionStart >= 0, file.name + ' does not define renderAccountSection()')
+  const sectionBody = code.slice(sectionStart)
+  assert(!/bd\s*\+=\s*renderAllAccountsOverview\(\)/.test(sectionBody),
+    file.name + ' still concatenates the all-account overview into #accountSection')
+  // 同步刷新：单通道账号刷新链路必须同时更新独立总览。
+  assert(/renderAllAccountsCard\(\)/.test(sectionBody),
+    file.name + ' renderAccountSection() does not refresh the standalone overview')
   // All six non-custom-api channels must be present in the overview.
   for (const route of ['workbuddy', 'qwenwork', 'trae', 'doubao', 'apikey', 'account']) {
     assert(code.includes("'" + route + "'"), file.name + ' overview is missing route ' + route)
@@ -389,6 +400,22 @@ check('accounts module renders the all-account overview and wires account remova
   for (const token of ['.acct-overview', '.tag--err', '.btn--danger']) {
     assert(styles.includes(token), 'styles.css is missing ' + token)
   }
+})
+
+check('standalone all-account card sits above the channel picker in shell.html', () => {
+  const shell = fs.readFileSync(path.join(PANEL_DIR, 'shell.html'), 'utf8')
+  assert(/<div[^>]*class="card"[^>]*id="allAccountsSection"[^>]*>/.test(shell),
+    'shell.html has no standalone <div class="card" id="allAccountsSection">')
+  assert(html.includes('id="allAccountsSection"'), 'assembled HTML is missing #allAccountsSection')
+  const cardAt = shell.indexOf('id="allAccountsSection"')
+  const pickerAt = shell.indexOf('id="mgrRoutePills"')
+  assert(cardAt >= 0 && pickerAt > cardAt,
+    '#allAccountsSection must sit above the #mgrRoutePills channel picker')
+  const accountAt = shell.indexOf('id="accountSection"')
+  assert(accountAt > pickerAt, '#accountSection must sit below the channel picker')
+  // shell.html 中的总览卡片必须是空容器，内容全部由 JS 注入。
+  const cardTag = /<div[^>]*id="allAccountsSection"[^>]*>([\s\S]*?)<\/div>/.exec(shell)
+  assert(cardTag && cardTag[1].trim() === '', '#allAccountsSection must be an empty container in shell.html')
 })
 
 check('checkin-feedback parses the backend check-in fields', () => {

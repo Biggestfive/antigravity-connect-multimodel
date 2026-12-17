@@ -44,6 +44,7 @@ PanelModules.define('accounts', ['state-bridge', 'dispatch', 'manage-tools', 'mo
   function ensureManageLoaded() {
     if (!state.routes.length) {
       renderMgrRoutePills();
+      renderAllAccountsCard();
       setMgrUnavailable('未检测到可用通道，请先点「同步桌面配置」', '不支持');
       return;
     }
@@ -51,7 +52,10 @@ PanelModules.define('accounts', ['state-bridge', 'dispatch', 'manage-tools', 'mo
       state.mgrRoute = state.selectedRoute || state.routes[0].route;
     }
     renderMgrRoutePills();
-    Promise.all([loadAccounts(), loadCustomProviders()]).then(renderAccountSection);
+    Promise.all([loadAccounts(), loadCustomProviders()]).then(function () {
+      renderAllAccountsCard();
+      renderAccountSection();
+    });
     loadCheckinStatus();
     loadManagedModels(state.mgrRoute);
   }
@@ -73,7 +77,10 @@ PanelModules.define('accounts', ['state-bridge', 'dispatch', 'manage-tools', 'mo
         clearLoginOAuthPolling();
         state.mgrRoute = r.route;
         renderMgrRoutePills();
-        ensureCustomProvider(r.route).then(renderAccountSection);
+        ensureCustomProvider(r.route).then(function () {
+          renderAllAccountsCard();
+          renderAccountSection();
+        });
         loadManagedModels(r.route);
       });
       wrap.appendChild(b);
@@ -310,6 +317,7 @@ PanelModules.define('accounts', ['state-bridge', 'dispatch', 'manage-tools', 'mo
       try {
         await loadCheckinStatus();
         await loadAccounts();
+        renderAllAccountsCard();
         renderAccountSection();
         await refreshQuota(true);
       } catch (refreshErr) {
@@ -413,6 +421,48 @@ PanelModules.define('accounts', ['state-bridge', 'dispatch', 'manage-tools', 'mo
       '</section>';
   }
 
+  // 全部账号总览现在是通道切换区之上的独立卡片：这里负责它的表头、刷新按钮、
+  // 以及总览行内的「切换 / 移除」事件。单通道卡片 #accountSection 不再重复渲染总览。
+  function renderAllAccountsCard() {
+    var card = $('allAccountsSection');
+    if (!card) return;
+    card.innerHTML = '<div class="card-hd"><h2 class="card-title">全部账号总览</h2><span class="sp"></span>' +
+      '<button class="btn btn--ghost btn--xs" type="button" id="allAcctRefreshBtn">刷新</button></div>' +
+      '<div class="card-bd">' + renderAllAccountsOverview() + '</div>';
+
+    var refBtn = $('allAcctRefreshBtn');
+    if (refBtn) refBtn.addEventListener('click', function () {
+      Promise.all([loadAccounts(), loadCheckinStatus()]).then(function () {
+        renderAccountSection();
+        showToast('全部账号总览已刷新', 'ok');
+      });
+    });
+    Array.prototype.forEach.call(card.querySelectorAll('[data-qw-switch-site]'), function (btn) {
+      btn.addEventListener('click', async function () {
+        if (btn.disabled) return;
+        btn.disabled = true;
+        try {
+          await callAccountsTool('qwenwork_switch', 'qwenworkSwitchAccount', {
+            siteId: btn.getAttribute('data-qw-switch-site'),
+            accountId: btn.getAttribute('data-qw-switch-id'),
+          });
+          showToast('千问办公账号切换成功', 'ok');
+          await loadAccounts();
+          renderAllAccountsCard();
+          renderAccountSection();
+          refreshQuota(true);
+        } catch (err) {
+          showToast('账号切换失败：' + ((err && err.message) || String(err)), 'err');
+        } finally {
+          if (document.body.contains(btn)) btn.disabled = false;
+        }
+      });
+    });
+    Array.prototype.forEach.call(card.querySelectorAll('[data-acct-remove-route]'), function (btn) {
+      btn.addEventListener('click', function () { handleRemoveAccount(btn); });
+    });
+  }
+
   // 受限 webview 里 window.confirm 常被拦截，所以用按钮原地的两段式确认。
   function handleRemoveAccount(btn) {
     if (!btn || btn.disabled) return;
@@ -444,6 +494,7 @@ PanelModules.define('accounts', ['state-bridge', 'dispatch', 'manage-tools', 'mo
       return loadAccounts()
         .then(function () { return loadCheckinStatus(); })
         .then(function () {
+          renderAllAccountsCard();
           renderAccountSection();
           return refreshQuota(true);
         })
@@ -464,6 +515,8 @@ PanelModules.define('accounts', ['state-bridge', 'dispatch', 'manage-tools', 'mo
   function renderAccountSection() {
     clearLoginOAuthPolling();
     clearQwenworkOAuthPolling();
+    // 任何单通道账号刷新都同步顶层总览，避免两处状态漂移。
+    renderAllAccountsCard();
     var card = $('accountSection');
     var route = state.mgrRoute;
     var info = (state.accounts && state.accounts[route]) || null;
@@ -475,8 +528,6 @@ PanelModules.define('accounts', ['state-bridge', 'dispatch', 'manage-tools', 'mo
     if (state.accountsError) {
       bd += '<div class="callout callout--err login-guide"><span>账号状态读取失败：' + esc(state.accountsError) + '。可点「刷新」重试。</span></div>';
     }
-
-    if (!isCustom) bd += renderAllAccountsOverview();
 
     if (isCustom) {
       var cpInfo = state.customProviders[route] || null;
