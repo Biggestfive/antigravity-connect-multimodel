@@ -3,6 +3,37 @@
 本文件记录 **Antigravity Connect MultiModel** 的重要变更。
 版本遵循 [语义化版本](https://semver.org/lang/zh-CN/)，章节格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [1.10.0] - 2026-12-17
+
+本版本聚焦**高并发架构加固、凭据安全边界与可维护性治理**：引入进程级并发闸门与统一重试总预算、跨进程同步文件锁与 YAML AST 路由编辑、Windows DPAPI 凭据加密、冷却/配额磁盘持久化、两跳同进程执行器、面板零依赖预构建，以及 Best-of-N 赛马与多角色自定义编排预设。
+
+### 新增 Added
+
+- **重型并发与流水线模式增强**
+  - `multimodel_parallel` 新增 `mode: "race"`（Best-of-N 赛马，强制 `worktree` 隔离，首过 `verifyCmd` 即胜出并取消其余分支，默认屏蔽官方付费高倍率通道）。
+  - `multimodel_pipeline` 支持 `dependsOn` / `when` DAG 条件编排、`reviewBy` 异构审校自动返工闭环、以及只读 `contractFile` 共享契约。
+  - `multimodel_orchestration` 新增自定义预设保存/编辑/删除与 2026.10–12 国产新模型矩阵对齐（含 `deep-repo`、`fullstack-ui` 等）。
+- **全局并发闸门与统一重试总预算（`src/worker/concurrency-gate.mjs`）**
+  - 进程级 FIFO 并发闸门 `getGlobalConcurrencyGate()`（`NEON_DSH_MAX_CONCURRENCY`，默认 6，范围 1..32）防止多并发 `tools/call` 叠加打爆宿主机。
+  - 统一 `createAttemptBudget({ maxTotalAttempts: 4 })`，让 `timeout-resume` 与 `auto-fix` 共享总预算上限。
+- **统一原子状态落盘与跨进程文件锁（`src/state/json-store.mjs`、`src/routes/route-store.mjs`）**
+  - 提供 `writeJsonAtomic` / `writeTextAtomic`（Windows `EPERM/EBUSY` 重试）、`readJsonSafe`（损坏 JSON 自动隔离备份 `.corrupt` 并告警）、`withFileLock` / `withFileLockSync`（`O_EXCL` + stale 锁回收）。
+  - `health-cooldown.mjs` 与 `quota-service.mjs` 接入磁盘持久化（`<DATA_DIR>/route-health.json`、`quota-cache.json`）及配额探测 single-flight 并发去重。
+- **Windows DPAPI 凭据保护（`src/accounts/secret-store.mjs`）**
+  - 接入插件自有账号池与 custom-api 密钥读取，提供 `CurrentUser` 作用域加密落盘（向下兼容历史明文）及 `icacls` / `0o600` 文件 ACL 收紧。
+- **两跳同进程执行器（`src/worker/inprocess-runner.mjs`）**
+  - 重构 `scripts/dsh-worker.mjs` 导出 `runDshWorker()`，默认跳过中间 `node` 子进程（支持 `NEON_DSH_SPAWN_WORKER=1` 回退），并支持按 `allowPaths` 过滤 `git status`。
+- **面板大文件拆分与预构建（`scripts/build-panel.mjs`）**
+  - 拆分超大面板模块 `02d-dispatch-render.js` 与 `07c-connectors-list.js`；新增 `npm run build:panel` 生成 `resources/panel/dist/panel.built.html` 与 SHA-256 清单，配合 `panel-loader.mjs` `(mtimeMs, size)` 内存缓存实现 O(1) 加载。
+- **领域模块抽离**：从 `server.mjs` 迁出 `src/orchestration/preset-manager.mjs`、`src/worker/failover-classifier.mjs`，并将剩余 MCP 工具全部迁入 `src/mcp/tool-router.mjs`（移除 `callHostTool` 后门）。
+- **新增测试与命令**：`test:race`、`test:state`、`test:secret`、`test:route-store`、`test:inprocess`、`build:panel`；`scripts/smoke-test.mjs` 补齐自包含临时路由与占位夹具。
+
+### 变更 Changed
+
+- `src/worker/verifier.mjs`：拒绝逃逸 `workDir` 的 `cwd` 路径穿越、默认剥离敏感凭据环境变量（`sanitizeVerifyEnv`）、支持 `{ argv: [...] }` 参数化 `shell: false` 执行。
+- `src/routes/model-manager.mjs` 与 `scripts/sync-routes.mjs`：全部路由写盘纳入 `withRoutesLockSync` / `withRoutesLock` 串行保护，并增强 `yaml.parseDocument` AST 兜底解析。
+- 解除 `scripts/test-v19.mjs`、`scripts/test-arch.mjs`、`scripts/test-accounts-auth.mjs` 对 `server.mjs` 源码行号与文本切片的反向锁死；全仓核心代码裸空 `catch {}` 清零。
+
 ## [1.9.0] - 2026-12-16
 
 本版本的主线是**让长任务真正跑得稳、跑得完、跑得可验收**：为 Worker 装上静默空转检测与收尾熔断，把测试/自检闭环搬到宿主进程以绕开 worker 沙箱，新增可串联 1–12 阶段的后台多阶段流水线，并完成面板与服务端核心子系统的模块化拆分；同时增强安装器对 peer 依赖冲突与自定义 DSH 路径的兜底，CI 接入全量离线测试套件。

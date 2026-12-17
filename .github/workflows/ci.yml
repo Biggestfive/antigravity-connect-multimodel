@@ -115,6 +115,24 @@ jobs:
       - name: Test v1.9 MCP end-to-end wiring
         run: npm run test:v19
 
+      - name: Test smoke suite
+        run: npm run test
+
+      - name: Test parallel race mode
+        run: npm run test:race
+
+      - name: Test state persistence & file locks
+        run: npm run test:state
+
+      - name: Test DPAPI secret store
+        run: npm run test:secret
+
+      - name: Test route store & YAML AST
+        run: npm run test:route-store
+
+      - name: Test two-hop in-process runner
+        run: npm run test:inprocess
+
       # Windows-only: exercises powershell.exe AST validation of the .ps1
       # scripts (sync-routes.ps1 / dsh-worker.ps1) and their BOM contract.
       - name: Test v1.7 PowerShell contract

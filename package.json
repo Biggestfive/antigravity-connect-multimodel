@@ -1,6 +1,6 @@
 {
   "name": "antigravity-connect-multimodel",
-  "version": "1.9.0",
+  "version": "1.10.0",
   "private": true,
   "type": "module",
   "description": "Antigravity multi-model orchestrator plugin with MCP server & MCP Apps UI panel",
