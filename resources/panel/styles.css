@@ -403,6 +403,24 @@ body { margin: 0; overflow: hidden; }
 .orch-ft { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-3) var(--sp-4); padding-top: var(--sp-4); border-top: 1px solid var(--line-subtle); }
 .orch-switch-label { font-size: var(--text-xs); color: var(--fg-muted); cursor: pointer; -webkit-user-select: none; user-select: none; }
 
+/* 预设管理区：更新当前预设 / 另存为新预设 / 删除或恢复默认 */
+.orch-preset-bar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-3) var(--sp-4); min-width: 0; }
+.orch-preset-bar > .hint { flex: 1 1 180px; min-width: 0; }
+.orch-preset-bar > .btn { flex: none; }
+.orch-preset-form {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: var(--sp-4); min-width: 0;
+  padding: var(--sp-4);
+  border: 1px solid var(--line); border-radius: var(--r-sm);
+  background: var(--surface-1);
+}
+.orch-preset-form .field--wide { grid-column: 1 / -1; }
+.orch-preset-form-ft { grid-column: 1 / -1; display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-3); min-width: 0; }
+@media (max-width: 420px) {
+  .orch-preset-bar > .hint { flex-basis: 100%; }
+  .orch-preset-bar > .btn { flex: 1 1 auto; }
+}
+
 /* ============================================================
    Workbench — composer
    ============================================================ */

@@ -165,14 +165,14 @@ export function createTools({
     {
       name: 'multimodel_orchestration',
       description:
-        '读取或设定【规划架构 planner / 编码执行 executor / 审核复核 reviewer】三个阶段的默认模型、思考强度与上下文窗口，或切换内置预设（flagship-balanced 旗舰均衡 / fast-frugal 极速省积分 / fullstack-ui 全栈前端 / deep-repo 整仓深水区 / zero-cost 零积分免费），或设为 auto 交由大模型自主编排。设定会持久化到插件数据；deepseek_code / deepseek_parallel 不会自动套用，需由主模型按这里的设定显式传 route/model。',
+        '读取或设定【规划架构 planner / 编码执行 executor / 审核复核 reviewer】三个阶段的默认模型、思考强度与上下文窗口，或切换预设（内置 flagship-balanced 旗舰均衡 / fast-frugal 极速省积分 / fullstack-ui 全栈前端 / deep-repo 整仓深水区 / zero-cost 零积分免费，以及用户自建/覆写的预设），或设为 auto 交由大模型自主编排。也可以用 save_preset 把一套角色绑定存成预设（对内置预设 id 即"覆写"，不传 presetId 即新建自建预设）、用 delete_preset 删除自建预设或把内置预设恢复默认。设定会持久化到插件数据；deepseek_code / deepseek_parallel 不会自动套用，需由主模型按这里的设定显式传 route/model。',
       inputSchema: {
         type: 'object',
         properties: {
           action: {
             type: 'string',
-            enum: ['get', 'set', 'apply_preset', 'reset_auto'],
-            description: 'get：读取当前编排；set：写入角色绑定或模式；apply_preset：套用 presetId 预设；reset_auto：清空固定绑定交给大模型自主编排。',
+            enum: ['get', 'set', 'apply_preset', 'reset_auto', 'save_preset', 'delete_preset'],
+            description: 'get：读取当前编排与全部预设；set：写入角色绑定或模式；apply_preset：套用 presetId 预设；reset_auto：清空固定绑定交给大模型自主编排；save_preset：把 planner/executor/reviewer 绑定存成预设（presetId 命中内置即覆写，省略即新建）；delete_preset：删除自建预设或把内置预设恢复默认。',
           },
           mode: {
             type: 'string',
@@ -181,7 +181,19 @@ export function createTools({
           },
           presetId: {
             type: 'string',
-            description: `内置预设 id：${ORCHESTRATION_PRESETS.map((p) => p.id).join(' / ')}。`,
+            description: `预设 id：内置 ${ORCHESTRATION_PRESETS.map((p) => p.id).join(' / ')}，以及自定义/覆写预设 id（用 action=get 的 orchestrationPresets 查询）。save_preset 时命中内置 id 即保存为覆写记录，省略则新建 custom-<时间戳> 预设。`,
+          },
+          presetName: {
+            type: 'string',
+            description: 'save_preset 的预设显示名（新建预设必填；覆写内置预设时可省略，默认沿用原名）。',
+          },
+          presetDesc: {
+            type: 'string',
+            description: 'save_preset 的预设说明（可省略，默认沿用原说明或自动生成）。',
+          },
+          applyPreset: {
+            type: 'boolean',
+            description: 'save_preset 保存后是否同时把当前编排切换到该预设（默认 true；传 false 只保存不切换）。',
           },
           planner: orchestrationRoleSchema('规划架构 planner'),
           executor: orchestrationRoleSchema('编码执行 executor'),

@@ -11,6 +11,7 @@ PanelModules.define('init', [
   'model-settings',
   'custom-api',
   'connectors-orchestration',
+  'orch-presets',
 ], function (ctx) {
   'use strict';
   var sb = ctx['state-bridge'];
@@ -78,6 +79,8 @@ PanelModules.define('init', [
   var persistOrchestration = orch.persistOrchestration;
   var renderOrchestration = orch.renderOrchestration;
   var effectiveOrchAttach = orch.effectiveOrchAttach;
+  var orchPresets = ctx['orch-presets'];
+  var initOrchPresets = orchPresets.initOrchPresets;
 
   // ---------- tabs ----------
   // 旧版 5 Tab 名 → 新版 3 视图：历史调用（switchTab('jobs') / switchTab('connectors')）继续可用。
@@ -241,6 +244,8 @@ PanelModules.define('init', [
   });
   $('orchAttachLabel').addEventListener('click', function () { $('orchAttach').click(); });
   $('orchSaveBtn').addEventListener('click', function () { persistOrchestration(true); });
+  // 预设管理（更新当前预设 / 另存为新预设 / 删除或恢复默认）由 07b-orch-presets.js 接管。
+  initOrchPresets();
   $('task').addEventListener('keydown', function (event) {
     if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
       event.preventDefault();

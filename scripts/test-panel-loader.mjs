@@ -95,6 +95,15 @@ const KEY_IDS = [
   'orchPresets',
   'orchRoles',
   'orchSaveBtn',
+  'orchPresetBar',
+  'orchPresetSaveBtn',
+  'orchPresetNewBtn',
+  'orchPresetResetBtn',
+  'orchPresetForm',
+  'orchPresetNameInput',
+  'orchPresetDescInput',
+  'orchPresetConfirmBtn',
+  'orchPresetCancelBtn',
   'tabbtn-dispatch',
   'tabbtn-quota',
   'tabbtn-manage',
@@ -136,6 +145,19 @@ const HEAVY_IDS = [
   'heavyModePreview',
   'heavyCopyBtn',
   'heavySyncBtn',
+]
+
+// Ids of the preset-management bar / inline "save as new preset" form inside #orchBody.
+const ORCH_PRESET_IDS = [
+  'orchPresetBar',
+  'orchPresetSaveBtn',
+  'orchPresetNewBtn',
+  'orchPresetResetBtn',
+  'orchPresetForm',
+  'orchPresetNameInput',
+  'orchPresetDescInput',
+  'orchPresetConfirmBtn',
+  'orchPresetCancelBtn',
 ]
 
 console.log('panel-loader self-check')
@@ -273,6 +295,12 @@ check('every split file stays under ' + MAX_MODULE_LINES + ' lines', () => {
   assert(tooBig.length === 0, 'oversized files: ' + tooBig.map((f) => f.name + '=' + f.lines).join(', '))
 })
 
+check('every split file stays strictly below ' + MAX_MODULE_LINES + ' lines', () => {
+  const all = [listing.shell, listing.styles, ...listing.modules]
+  const atLimit = all.filter((f) => f.lines >= MAX_MODULE_LINES)
+  assert(atLimit.length === 0, 'files at/over the red line: ' + atLimit.map((f) => f.name + '=' + f.lines).join(', '))
+})
+
 check('no module contains a raw closing </script> tag', () => {
   for (const mod of listing.modules) {
     const code = fs.readFileSync(path.join(JS_DIR, mod.name), 'utf8')
@@ -375,6 +403,73 @@ check('init declares usage-viz and binds the check-in probe button', () => {
   assert(/'usage-viz'/.test(code), 'init does not declare the usage-viz dependency')
   assert(code.includes('checkinProbeBtn'), 'init does not bind #checkinProbeBtn')
   assert(code.includes('renderUsageViz'), 'init never refreshes the usage visualization')
+})
+
+check('assembled HTML carries the preset-management DOM ids inside #orchBody', () => {
+  const missing = ORCH_PRESET_IDS.filter((id) => !html.includes('id="' + id + '"'))
+  assert(missing.length === 0, 'missing preset ids: ' + missing.join(', '))
+  // 内联新建表单默认折叠；按钮按当前状态由 07b-orch-presets.js 显隐。
+  assert(/<div[^>]*id="orchPresetForm"[^>]*\shidden/.test(html), '#orchPresetForm must default to hidden')
+  assert(/<button[^>]*id="orchPresetSaveBtn"[^>]*\shidden/.test(html), '#orchPresetSaveBtn must default to hidden')
+  assert(/<button[^>]*id="orchPresetResetBtn"[^>]*\shidden/.test(html), '#orchPresetResetBtn must default to hidden')
+  assert(/<button[^>]*id="orchPresetNewBtn"[^>]*>/.test(html), '#orchPresetNewBtn must be a <button> element')
+  // 整个预设管理区必须落在 #orchBody 之内（明细折叠时不外泄）。
+  const bodyAt = html.indexOf('id="orchBody"')
+  const endAt = html.indexOf('class="card composer-card"')
+  assert(bodyAt >= 0 && endAt > bodyAt, '#orchBody is not delimited by the composer card')
+  const body = html.slice(bodyAt, endAt)
+  const outside = ORCH_PRESET_IDS.filter((id) => !body.includes('id="' + id + '"'))
+  assert(outside.length === 0, 'preset controls outside #orchBody: ' + outside.join(', '))
+  // 样式必须复用现有编排样式族（窄屏 / 深浅色主题都靠 CSS 变量）。
+  const styles = fs.readFileSync(path.join(PANEL_DIR, 'styles.css'), 'utf8')
+  assert(/\.orch-preset-bar\s*\{/.test(styles), 'styles.css is missing .orch-preset-bar')
+  assert(/\.orch-preset-form\s*\{/.test(styles), 'styles.css is missing .orch-preset-form')
+})
+
+check('orch-presets module is registered and mounted by init', () => {
+  const file = listing.modules.find((m) => m.name === '07b-orch-presets.js')
+  assert(file, 'missing js module 07b-orch-presets.js')
+  const code = fs.readFileSync(path.join(JS_DIR, file.name), 'utf8')
+  const re = /PanelModules\.define\s*\(\s*(['"])(.*?)\1\s*,\s*\[([^\]]*)\]/
+  const match = re.exec(code)
+  assert(match, file.name + ' is not wrapped in PanelModules.define(...)')
+  assert(match[2] === 'orch-presets', file.name + ' defines "' + match[2] + '", expected "orch-presets"')
+  const deps = match[3].split(',').map((d) => d.trim().replace(/^['"]|['"]$/g, '')).filter(Boolean)
+  assert(
+    JSON.stringify(deps) === JSON.stringify(['state-bridge', 'connectors-orchestration']),
+    file.name + ' deps are ' + JSON.stringify(deps)
+  )
+  for (const token of [
+    'save_preset',
+    'delete_preset',
+    'applyPreset: true',
+    'presetName',
+    'presetDesc',
+    'lastPresetId',
+    'overridesBuiltin',
+    'applyOrchPayload',
+    'renderOrchestration',
+    'orchPresetSaveBtn',
+    'orchPresetNewBtn',
+    'orchPresetResetBtn',
+    'orchPresetForm',
+    'orchPresetNameInput',
+    'orchPresetDescInput',
+    'orchPresetConfirmBtn',
+    'orchPresetCancelBtn',
+  ]) {
+    assert(code.includes(token), file.name + ' does not wire ' + token)
+  }
+  // 07-connectors-orchestration.js 已接近 900 行红线：预设 CRUD 不允许回流到那里。
+  const orch07 = fs.readFileSync(path.join(JS_DIR, '07-connectors-orchestration.js'), 'utf8')
+  assert(!orch07.includes('save_preset'), '07-connectors-orchestration.js must not own the preset CRUD')
+  assert(!orch07.includes('delete_preset'), '07-connectors-orchestration.js must not own the preset CRUD')
+
+  const init = listing.modules.find((m) => m.name === '08-init.js')
+  assert(init, 'missing js module 08-init.js')
+  const initCode = fs.readFileSync(path.join(JS_DIR, init.name), 'utf8')
+  assert(/'orch-presets'/.test(initCode), 'init does not declare the orch-presets dependency')
+  assert(initCode.includes('initOrchPresets'), 'init never mounts the preset-management bar')
 })
 
 check('topbar exposes the restart button and init wires it', () => {

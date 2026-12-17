@@ -82,6 +82,31 @@
               <span class="hint" id="orchSaveStatus" role="status" aria-live="polite"></span>
               <button class="btn btn--sm" type="button" id="orchSaveBtn">保存编排</button>
             </div>
+            <!-- 预设管理：更新当前预设 / 另存为新预设 / 删除或恢复默认（由 07b-orch-presets.js 接管） -->
+            <div class="orch-preset-bar" id="orchPresetBar" role="group" aria-label="编排预设管理">
+              <span class="hint" id="orchPresetBarHint"></span>
+              <span class="sp"></span>
+              <span class="hint" id="orchPresetStatus" role="status" aria-live="polite"></span>
+              <button class="btn btn--xs" type="button" id="orchPresetSaveBtn" hidden>更新当前预设</button>
+              <button class="btn btn--xs" type="button" id="orchPresetNewBtn" aria-expanded="false" aria-controls="orchPresetForm">另存为新预设</button>
+              <button class="btn btn--ghost btn--xs" type="button" id="orchPresetResetBtn" hidden>删除预设</button>
+            </div>
+            <div class="orch-preset-form" id="orchPresetForm" hidden>
+              <div class="field">
+                <label class="field-label" for="orchPresetNameInput">预设名</label>
+                <input class="input input--sm" id="orchPresetNameInput" type="text" maxlength="40" placeholder="例如：我的前端省积分" autocomplete="off" spellcheck="false">
+              </div>
+              <div class="field field--wide">
+                <label class="field-label" for="orchPresetDescInput">说明（可选）</label>
+                <input class="input input--sm" id="orchPresetDescInput" type="text" maxlength="160" placeholder="一句话描述这个预设的三角色分工" autocomplete="off">
+              </div>
+              <div class="orch-preset-form-ft">
+                <span class="hint">保存当前三角色设置并立即套用。</span>
+                <span class="sp"></span>
+                <button class="btn btn--xs" type="button" id="orchPresetCancelBtn">取消</button>
+                <button class="btn btn--primary btn--xs" type="button" id="orchPresetConfirmBtn">保存</button>
+              </div>
+            </div>
           </div>
         </section>
 

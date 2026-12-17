@@ -44,7 +44,10 @@ export function createToolRouter(deps = {}) {
     describeRuntime,
     getOrchestrationState,
     updateOrchestrationState,
-    ORCHESTRATION_PRESETS,
+    // 预设目录不再直接读内置常量：listOrchestrationPresets() 会叠加用户自建/覆写记录。
+    listOrchestrationPresets,
+    saveOrchestrationPreset,
+    deleteOrchestrationPreset,
     ORCHESTRATION_ROLE_NAMES,
     buildUsageStats,
     getQuota,
@@ -191,7 +194,7 @@ export function createToolRouter(deps = {}) {
           jobs: jobsSnapshot(),
           runtime: describeRuntime(),
           orchestration: getOrchestrationState(),
-          orchestrationPresets: ORCHESTRATION_PRESETS,
+          orchestrationPresets: listOrchestrationPresets(),
         },
         isError: false,
       }
@@ -204,8 +207,53 @@ export function createToolRouter(deps = {}) {
             ok: true,
             action,
             orchestration: getOrchestrationState(),
-            orchestrationPresets: ORCHESTRATION_PRESETS,
+            orchestrationPresets: listOrchestrationPresets(),
           }
+          return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }], structuredContent: res, isError: false }
+        }
+        if (action === 'save_preset') {
+          // 角色绑定沿用 set 的取法；没给角色时由 saveOrchestrationPreset 回落到
+          // 「该预设原有绑定」/「当前编排」，实现「把当前编排存成预设」。
+          const roles = {}
+          for (const role of ORCHESTRATION_ROLE_NAMES) {
+            if (args[role] !== undefined) roles[role] = args[role]
+          }
+          const saved = saveOrchestrationPreset({
+            presetId: args.presetId,
+            name: args.presetName !== undefined ? args.presetName : args.name,
+            description: args.presetDesc !== undefined ? args.presetDesc : args.description,
+            roles: Object.keys(roles).length ? roles : null,
+            apply: args.applyPreset,
+          })
+          const res = {
+            ok: true,
+            action,
+            presetId: saved.presetId,
+            preset: saved.preset,
+            applied: saved.applied,
+            overridesBuiltin: saved.overridesBuiltin,
+            orchestration: saved.orchestration || getOrchestrationState(),
+            orchestrationPresets: listOrchestrationPresets(),
+          }
+          if (Array.isArray(saved.warnings) && saved.warnings.length) res.warnings = saved.warnings
+          return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }], structuredContent: res, isError: false }
+        }
+        if (action === 'delete_preset') {
+          if (!args.presetId) {
+            return { content: [{ type: 'text', text: 'delete_preset 需要 presetId' }], isError: true }
+          }
+          const removed = deleteOrchestrationPreset(args.presetId)
+          const res = {
+            ok: true,
+            action,
+            presetId: removed.presetId,
+            removed: removed.removed,
+            restored: removed.restored,
+            applied: removed.applied,
+            orchestration: removed.orchestration || getOrchestrationState(),
+            orchestrationPresets: listOrchestrationPresets(),
+          }
+          if (Array.isArray(removed.warnings) && removed.warnings.length) res.warnings = removed.warnings
           return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }], structuredContent: res, isError: false }
         }
         let patch = null
@@ -235,7 +283,7 @@ export function createToolRouter(deps = {}) {
           }
         } else {
           return {
-            content: [{ type: 'text', text: `未知 action '${args.action}'（可用：get / set / apply_preset / reset_auto）` }],
+            content: [{ type: 'text', text: `未知 action '${args.action}'（可用：get / set / apply_preset / reset_auto / save_preset / delete_preset）` }],
             isError: true,
           }
         }
@@ -393,7 +441,7 @@ export function createToolRouter(deps = {}) {
           ok: true,
           action,
           orchestration: getOrchestrationState(),
-          orchestrationPresets: ORCHESTRATION_PRESETS,
+          orchestrationPresets: listOrchestrationPresets(),
         }
         return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }], structuredContent: res, isError: false }
       }
@@ -548,7 +596,7 @@ export function createToolRouter(deps = {}) {
         ...saved,
         usageStats: buildUsageStats(saved.history),
         orchestration: getOrchestrationState(),
-        orchestrationPresets: ORCHESTRATION_PRESETS,
+        orchestrationPresets: listOrchestrationPresets(),
       }
       return {
         content: [{ type: 'text', text: JSON.stringify(withUsage) }],

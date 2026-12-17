@@ -436,13 +436,13 @@ const ORCHESTRATION_PRESETS = [
     id: 'fullstack-ui',
     name: '全栈前端',
     description:
-      '规划交给 MiniMax-M4（12.03 正式版，UI 审美 + 原生多模态，x0.35）把握多文件前端落地，执行用 qwenwork/deepseek-flash（x0.1，1M）写后端/终端，审核用 qwenwork/glm-5.4 max 把关。',
+      '规划交给 MiniMax-M4（12.03 正式版，UI 审美 + 原生多模态，x0.35）把握多文件前端落地，执行用 qwenwork/deepseek-flash（x0.1，1M）写后端/终端，审核复核交给 MiniMax-M4 xhigh 把关（同源异构：与规划同模型、与执行异通道，界面与交互一致性由它终审）。',
     badge: '前端',
     mode: 'preset',
     roles: {
       planner: { route: 'workbuddy', model: 'minimax-m4', thinkingEffort: 'high' },
       executor: { route: 'qwenwork', model: 'deepseek-flash', thinkingEffort: 'high' },
-      reviewer: { route: 'qwenwork', model: 'glm-5.4', thinkingEffort: 'max' },
+      reviewer: { route: 'workbuddy', model: 'minimax-m4', thinkingEffort: 'xhigh' },
     },
   },
   {
@@ -485,7 +485,7 @@ function defaultOrchestration() {
 function findOrchestrationPreset(id) {
   if (!id) return null
   const key = String(id).trim().toLowerCase()
-  return ORCHESTRATION_PRESETS.find((p) => p.id === key) || null
+  return listOrchestrationPresets().find((p) => p.id === key) || null
 }
 
 // Stored role spec -> canonical shape, or null when unbound / unusable.
@@ -502,6 +502,109 @@ function normalizeOrchestrationRole(spec) {
     const cw = Number(spec.contextWindow)
     if (Number.isFinite(cw) && cw > 0) out.contextWindow = Math.round(cw)
   }
+  return out
+}
+
+// ---------- user-defined orchestration presets ----------
+//
+// ORCHESTRATION_PRESETS stays the read-only built-in catalogue. Whatever the user saves lives in
+// `readPanelState().customOrchestrationPresets` and comes in two flavours:
+//   * an entry whose id matches a built-in preset  -> an override record (`overridesBuiltin: true`)
+//   * an entry with a new id                       -> a brand-new preset of the user's own
+// `listOrchestrationPresets()` merges both on top of the built-ins, so every reader (tools, panel,
+// preset lookup) sees one single list.
+const CUSTOM_PRESET_ID_PATTERN = /[^a-z0-9_-]+/g
+
+// Any user-supplied id becomes a safe slug: lower-case `[a-z0-9-_]`, no leading/trailing dashes.
+function slugifyPresetId(value) {
+  if (value === undefined || value === null) return ''
+  return String(value)
+    .trim()
+    .toLowerCase()
+    .replace(CUSTOM_PRESET_ID_PATTERN, '-')
+    .replace(/-{2,}/g, '-')
+    .replace(/^[-_]+|[-_]+$/g, '')
+    .slice(0, 48)
+    .replace(/[-_]+$/g, '')
+}
+
+// One stored record -> canonical shape, or null when it cannot describe a preset at all.
+function normalizeStoredPreset(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const id = slugifyPresetId(raw.id)
+  // `auto` is the built-in "let the main model decide" mode: never overridable, never a custom id.
+  if (!id || id === 'auto') return null
+  const roles = {}
+  let boundRoleCount = 0
+  for (const role of ORCHESTRATION_ROLE_NAMES) {
+    const spec = raw.roles && typeof raw.roles === 'object' && !Array.isArray(raw.roles) ? raw.roles[role] : null
+    roles[role] = normalizeOrchestrationRole(spec)
+    if (roles[role]) boundRoleCount += 1
+  }
+  // A preset without a single bound role is meaningless; drop it instead of showing a dead entry.
+  if (!boundRoleCount) return null
+  const name = typeof raw.name === 'string' && raw.name.trim() ? raw.name.trim().slice(0, 60) : `自定义预设 ${id}`
+  const description = typeof raw.description === 'string' && raw.description.trim()
+    ? raw.description.trim().slice(0, 400)
+    : '用户自定义编排预设。'
+  const badge = typeof raw.badge === 'string' && raw.badge.trim() ? raw.badge.trim().slice(0, 12) : '自定义'
+  const overridesBuiltin = raw.overridesBuiltin === true
+  const out = { id, name, description, badge, mode: 'preset', roles, custom: true }
+  if (overridesBuiltin) out.overridesBuiltin = true
+  return out
+}
+
+function normalizeStoredCustomPresets(raw) {
+  if (!Array.isArray(raw)) return []
+  const out = []
+  const seen = new Set()
+  for (const item of raw) {
+    const preset = normalizeStoredPreset(item)
+    if (!preset || seen.has(preset.id)) continue
+    seen.add(preset.id)
+    out.push(preset)
+  }
+  return out
+}
+
+// Read just the custom-preset records straight off disk. Kept separate from readPanelState() on
+// purpose: readPanelState() normalises `orchestration` through findOrchestrationPreset(), which in
+// turn lists presets - going through readPanelState() here would recurse forever.
+function readStoredCustomPresets() {
+  try {
+    if (fs.existsSync(STATE_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'))
+      return normalizeStoredCustomPresets(parsed && parsed.customOrchestrationPresets)
+    }
+  } catch {}
+  return []
+}
+
+// Full preset catalogue: built-ins in their declared order (overridden in place when the user saved
+// a same-id record), then every user-created preset in save order.
+function listOrchestrationPresets() {
+  const stored = readStoredCustomPresets()
+  const overrides = new Map()
+  const additions = []
+  for (const item of stored) {
+    if (ORCHESTRATION_PRESETS.some((p) => p.id === item.id)) overrides.set(item.id, item)
+    else additions.push(item)
+  }
+  const out = ORCHESTRATION_PRESETS.map((preset) => {
+    if (preset.mode === 'auto') return { ...preset, roles: { ...preset.roles } }
+    const override = overrides.get(preset.id)
+    if (!override) return { ...preset, roles: { ...preset.roles } }
+    return {
+      ...preset,
+      name: override.name || preset.name,
+      description: override.description || preset.description,
+      roles: { ...override.roles },
+      // 仍然是「内置预设，只是被用户改过」：面板据此把按钮显示成「恢复默认」而不是「删除」。
+      custom: false,
+      overridesBuiltin: true,
+    }
+  })
+  for (const item of additions) out.push({ ...item, roles: { ...item.roles } })
   return out
 }
 
@@ -607,7 +710,7 @@ function updateOrchestrationState(patch) {
     const preset = findOrchestrationPreset(input.presetId)
     if (!preset) {
       throw new Error(
-        `未知编排预设 '${input.presetId}'（可用：${ORCHESTRATION_PRESETS.map((p) => p.id).join('、')}）`,
+        `未知编排预设 '${input.presetId}'（可用：${listOrchestrationPresets().map((p) => p.id).join('、')}）`,
       )
     }
     appliedPreset = preset
@@ -631,7 +734,7 @@ function updateOrchestrationState(patch) {
     if (!appliedPreset) {
       const preset = findOrchestrationPreset(presetId)
       if (!preset || preset.mode === 'auto') {
-        const ids = ORCHESTRATION_PRESETS.filter((p) => p.mode !== 'auto').map((p) => p.id).join('、')
+        const ids = listOrchestrationPresets().filter((p) => p.mode !== 'auto').map((p) => p.id).join('、')
         throw new Error(`preset 模式需要指定 presetId（可用：${ids}）`)
       }
       appliedPreset = preset
@@ -711,6 +814,169 @@ function updateOrchestrationState(patch) {
   return { ok: true, orchestration: getOrchestrationState(), warnings }
 }
 
+// Save a preset. A built-in id (never `auto`) is stored as an override record - the constant stays
+// untouched - while a fresh id creates a preset of the user's own. Roles left out fall back to
+// "whatever this preset already had" (override) / "the current bindings" (new preset), so the panel
+// can save the live orchestration with one click. `apply !== false` also switches the current
+// orchestration onto the saved preset.
+function saveOrchestrationPreset(input) {
+  const args = input && typeof input === 'object' && !Array.isArray(input) ? input : {}
+  const requestedRaw = args.presetId === undefined || args.presetId === null ? '' : String(args.presetId).trim()
+  const requestedId = slugifyPresetId(requestedRaw)
+  if (requestedId === 'auto') {
+    throw new Error("'auto'（大模型自主架构）是内置模式，不能保存成预设；请换一个预设 id")
+  }
+  const stored = readStoredCustomPresets()
+  const builtin = requestedId
+    ? ORCHESTRATION_PRESETS.find((p) => p.id === requestedId && p.mode !== 'auto') || null
+    : null
+  const previous = requestedId ? stored.find((p) => p.id === requestedId) || null : null
+
+  // No id at all = a brand-new preset. `custom-<timestamp>` can neither shadow a built-in nor an
+  // existing user preset, and stays inside the safe-slug alphabet.
+  let presetId = requestedId
+  if (!presetId) {
+    let stamp = Date.now()
+    while (
+      stored.some((p) => p.id === `custom-${stamp}`)
+      || ORCHESTRATION_PRESETS.some((p) => p.id === `custom-${stamp}`)
+    ) {
+      stamp += 1
+    }
+    presetId = `custom-${stamp}`
+  }
+
+  const requestedName = typeof args.name === 'string' ? args.name.trim() : ''
+  const name = (requestedName || (builtin ? builtin.name : (previous ? previous.name : ''))).slice(0, 60)
+  if (!name) throw new Error('新建编排预设需要名称：请传 presetName（或 name）')
+
+  const requestedDesc = typeof args.description === 'string' ? args.description.trim() : ''
+  const description = (
+    requestedDesc
+    || (builtin ? builtin.description : (previous ? previous.description : ''))
+    || `用户自定义编排预设（${presetId}）。`
+  ).slice(0, 400)
+  const requestedBadge = typeof args.badge === 'string' ? args.badge.trim() : ''
+  const badge = (
+    requestedBadge
+    || (builtin ? builtin.badge : (previous ? previous.badge : '自定义'))
+    || '自定义'
+  ).slice(0, 12)
+
+  const providedRoles = args.roles && typeof args.roles === 'object' && !Array.isArray(args.roles) ? args.roles : null
+  // 新预设且没给角色时，把当前正在用的绑定存成预设（「把当前编排保存为预设」）。
+  const currentRoles = getOrchestrationState().roles || {}
+  const saveWarnings = []
+  const roles = {}
+  let boundRoleCount = 0
+  for (const role of ORCHESTRATION_ROLE_NAMES) {
+    let fallback = null
+    if (previous && previous.roles) fallback = previous.roles[role]
+    else if (builtin && builtin.roles) fallback = builtin.roles[role]
+    else fallback = currentRoles[role] || null
+    const supplied = providedRoles && Object.prototype.hasOwnProperty.call(providedRoles, role)
+      ? providedRoles[role]
+      : fallback
+    // An unusable binding is a warning, not a rejection: the preset is still worth saving (the panel
+    // shows "先启用该模型"), exactly like switching to a preset whose model got disabled meanwhile.
+    const err = validateRoleSpec(role, supplied)
+    if (err) saveWarnings.push(`${err}（预设 ${presetId} 仍已保存；派单前请先启用该模型或改用其它预设）`)
+    roles[role] = normalizeOrchestrationRole(supplied)
+    if (roles[role]) boundRoleCount += 1
+  }
+  if (!boundRoleCount) {
+    throw new Error(`预设「${name}」至少要绑定一个角色（planner / executor / reviewer）`)
+  }
+
+  const record = normalizeStoredPreset({
+    id: presetId,
+    name,
+    description,
+    badge,
+    mode: 'preset',
+    roles,
+    custom: true,
+    overridesBuiltin: !!builtin,
+  })
+  if (!record) throw new Error(`无法保存预设「${name}」：角色绑定全部不可用`)
+
+  const state = readPanelState()
+  const records = Array.isArray(state.customOrchestrationPresets) ? state.customOrchestrationPresets.slice() : []
+  const at = records.findIndex((p) => p.id === presetId)
+  if (at >= 0) records[at] = record
+  else records.push(record)
+  state.customOrchestrationPresets = records
+  writePanelState(state)
+
+  const apply = args.apply !== false
+  const warnings = []
+  let orchestration = getOrchestrationState()
+  if (apply) {
+    const applied = updateOrchestrationState({ mode: 'preset', presetId })
+    orchestration = applied.orchestration || orchestration
+    if (Array.isArray(applied.warnings)) warnings.push(...applied.warnings)
+  } else {
+    warnings.push(...saveWarnings)
+  }
+  return {
+    ok: true,
+    presetId,
+    preset: record,
+    applied: apply,
+    overridesBuiltin: !!builtin,
+    orchestration,
+    warnings,
+  }
+}
+
+// Drop a saved preset record. For a built-in id that means "restore the shipped default"; for a
+// user-created preset it means "delete". If the preset was the active one, the live orchestration is
+// moved back onto the built-in default (restore) or onto `custom` keeping today's roles (delete),
+// so nobody's stage bindings vanish because a preset record was removed.
+function deleteOrchestrationPreset(presetId) {
+  const requested = presetId === undefined || presetId === null ? '' : String(presetId).trim()
+  const id = slugifyPresetId(requested)
+  if (!id) throw new Error('delete_preset 需要 presetId')
+  if (id === 'auto') {
+    throw new Error("'auto'（大模型自主架构）是内置模式，不能删除；如需清空固定绑定请用 action=reset_auto")
+  }
+  const builtin = ORCHESTRATION_PRESETS.find((p) => p.id === id && p.mode !== 'auto') || null
+  const state = readPanelState()
+  const before = Array.isArray(state.customOrchestrationPresets) ? state.customOrchestrationPresets.slice() : []
+  const after = before.filter((p) => p.id !== id)
+  const removed = after.length !== before.length
+  if (!removed && !builtin) {
+    throw new Error(`未知编排预设 '${presetId}'（可用：${listOrchestrationPresets().map((p) => p.id).join('、')}）`)
+  }
+  // Read the active record BEFORE the write: once the record is gone, normalizeStoredOrchestration()
+  // can no longer resolve `presetId`, which would hide the fact that the deleted preset was in use.
+  const activeBefore = getOrchestrationState()
+  if (removed) {
+    state.customOrchestrationPresets = after
+    writePanelState(state)
+  }
+  const wasActive = activeBefore.mode === 'preset' && activeBefore.presetId === id
+  const warnings = []
+  if (wasActive) {
+    const next = builtin
+      ? updateOrchestrationState({ mode: 'preset', presetId: id })
+      : updateOrchestrationState({ mode: 'custom' })
+    if (Array.isArray(next.warnings)) warnings.push(...next.warnings)
+  }
+  return {
+    ok: true,
+    presetId: id,
+    // removed: 磁盘上的用户记录被删掉了（内置预设没被覆写时为 false）
+    removed,
+    // restored: 内置预设且确实撤掉了覆写 -> 等于「恢复默认」
+    restored: !!(removed && builtin),
+    // applied: 当前编排原本正用着这个预设，已随之切走 / 同步回默认
+    applied: wasActive,
+    orchestration: getOrchestrationState(),
+    warnings,
+  }
+}
+
 function readPanelState() {
   try {
     if (fs.existsSync(STATE_FILE)) {
@@ -719,10 +985,11 @@ function readPanelState() {
         prefs: parsed && typeof parsed.prefs === 'object' && parsed.prefs ? parsed.prefs : {},
         history: Array.isArray(parsed && parsed.history) ? parsed.history.slice(0, MAX_HISTORY) : [],
         orchestration: normalizeStoredOrchestration(parsed && parsed.orchestration),
+        customOrchestrationPresets: normalizeStoredCustomPresets(parsed && parsed.customOrchestrationPresets),
       }
     }
   } catch {}
-  return { prefs: {}, history: [], orchestration: defaultOrchestration() }
+  return { prefs: {}, history: [], orchestration: defaultOrchestration(), customOrchestrationPresets: [] }
 }
 
 function writePanelState(state) {
@@ -731,6 +998,7 @@ function writePanelState(state) {
     prefs: state && typeof state.prefs === 'object' && state.prefs ? state.prefs : {},
     history: Array.isArray(state && state.history) ? state.history.slice(0, MAX_HISTORY) : [],
     orchestration: normalizeStoredOrchestration(state && state.orchestration),
+    customOrchestrationPresets: normalizeStoredCustomPresets(state && state.customOrchestrationPresets),
   }
   const tmp = STATE_FILE + `.tmp-${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`
   fs.writeFileSync(tmp, JSON.stringify(safe, null, 2), 'utf8')
@@ -2572,6 +2840,9 @@ const { callTool } = createToolRouter({
   describeRuntime,
   getOrchestrationState,
   updateOrchestrationState,
+  listOrchestrationPresets,
+  saveOrchestrationPreset,
+  deleteOrchestrationPreset,
   ORCHESTRATION_PRESETS,
   ORCHESTRATION_ROLE_NAMES,
   buildUsageStats,
