@@ -2937,15 +2937,20 @@ export async function runWorkbuddyCheckin({ dshHome, fetchImpl, force = false } 
   }
 }
 
-/** A stable 16-digit numeric device id, derived per account (Trae keys check-ins on it). */
-function traeCheckinDeviceId(accountId) {
-  const digest = createHash('sha256').update(`trae-checkin\0${os.hostname()}\0${accountId}`).digest()
-  let digits = ''
-  for (const byte of digest) {
-    digits += String(byte % 10)
-    if (digits.length >= 16) break
-  }
-  return digits.slice(0, 16)
+/**
+ * A 16-digit numeric device id in `[10^15, 10^16)`, derived per account (Trae keys check-ins on it).
+ * With no retry arguments it is stable across restarts; the `(attempt, round)` variant yields a
+ * fresh id used to escape a `9074` ("too many participants") device blackout on the same day.
+ * Matches the upstream dsh-connect-trae device-id derivation.
+ */
+function traeCheckinDeviceId(accountId, attempt = 0, round = 0) {
+  const seed = attempt > 0
+    ? (round > 0
+      ? `trae-checkin\0${os.hostname()}\0${accountId}\0retry\0${Math.trunc(attempt)}\0round\0${Math.trunc(round)}`
+      : `trae-checkin\0${os.hostname()}\0${accountId}\0retry\0${Math.trunc(attempt)}`)
+    : `trae-checkin\0${os.hostname()}\0${accountId}`
+  const value = BigInt('0x' + createHash('sha256').update(seed).digest().subarray(0, 8).toString('hex'))
+  return String(1000000000000000n + (value % 9000000000000000n))
 }
 
 /** The credential file Trae accounts are imported into. */
@@ -2985,8 +2990,10 @@ async function traeCheckinRequest(account, requestPath, deviceId, doFetch) {
  *
  * `x-device-id` is sent on BOTH calls: Trae keys the daily slot on it, so without it the read
  * cannot tell "this device already claimed" from "never claimed" and the claim is refused
- * (`9004`). The id is derived from the machine + account, so it is stable across restarts and
- * distinct per account (upstream's opt-in "per-account device" behaviour).
+ * (`9004`). The base id is derived from the machine + account, so it is stable across restarts
+ * and distinct per account (upstream's opt-in "per-account device" behaviour). When a claim is
+ * refused with `9074` (device blacked out for the day), the claim is retried with freshly
+ * derived ids instead of failing permanently for the rest of the day.
  *
  * @param {{ dshHome?: string, fetchImpl?: Function, force?: boolean }} [options]
  * @returns {Promise<{ ok: boolean, route: 'trae', day: string, claimed: number,
@@ -3068,16 +3075,30 @@ export async function runTraeCheckin({ dshHome, fetchImpl, force = false } = {})
       continue
     }
 
-    const claim = await traeCheckinRequest(account, TRAE_CHECKIN_CLAIM_PATH, deviceId, doFetch)
+    // Trae can blacklist a derived device id for the day and answer `9074` ("too many
+    // participants"). Rotate to a fresh id (attempt 1..3, salted with the sweep's failure
+    // round) and immediately resend the claim; stop on any answer other than `9074`.
+    const retryRound = numberOrZero(base.failures)
+    let claimDeviceId = deviceId
+    let claim
+    let claimPayload
+    let claimCode
+    let claimMessage
+    for (let attempt = 0; attempt <= 3; attempt += 1) {
+      if (attempt > 0) claimDeviceId = traeCheckinDeviceId(account.accountId, attempt, retryRound)
+      claim = await traeCheckinRequest(account, TRAE_CHECKIN_CLAIM_PATH, claimDeviceId, doFetch)
+      if (!claim.ok) break
+      claimPayload = isPlainObject(claim.payload) ? claim.payload : {}
+      claimCode = typeof claimPayload.code === 'number' ? claimPayload.code : 0
+      claimMessage = typeof claimPayload.message === 'string' ? claimPayload.message.slice(0, 160) : ''
+      if (claimCode !== TRAE_CHECKIN_BUSY) break
+    }
     if (!claim.ok) {
       rows.push({ ...rowBase, status: 'failed', error: claim.error })
       failed += 1
       errors.push(claim.error)
       continue
     }
-    const claimPayload = isPlainObject(claim.payload) ? claim.payload : {}
-    const claimCode = typeof claimPayload.code === 'number' ? claimPayload.code : 0
-    const claimMessage = typeof claimPayload.message === 'string' ? claimPayload.message.slice(0, 160) : ''
     if (claimCode === 0) {
       rows.push({ ...rowBase, status: 'claimed', credit: credits })
       doneIds.add(account.accountId)

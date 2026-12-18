@@ -1603,6 +1603,46 @@ async function testPoolRotationAndCheckin() {
     assert(traeState.scopeSize === 2 && traeState.failures === 0, 'scope size and failures are recorded')
     ok('runTraeCheckin claims with x-device-id and writes an upstream-compatible progress file')
 
+    // -- e2) 9074 recovery: a blacked-out device id is rotated and the claim retried at once --
+    const busyHome = path.join(root, 'trae-busy-home')
+    fs.mkdirSync(busyHome, { recursive: true })
+    const busyToken = 'trae-checkin-busy-token'
+    fs.writeFileSync(path.join(busyHome, '.trae-auth.cn.json'), JSON.stringify({
+      updatedAt: new Date().toISOString(),
+      credentials: [
+        { accessToken: busyToken, accountName: 'trae-忙', userId: 't-busy', host: 'https://api.trae.cn', edition: 'cn', expiredAt: now + 86400e3 },
+      ],
+    }, null, 2), 'utf8')
+    const busyClaimDevices = []
+    let busyClaimCount = 0
+    const busyFetch = async (url, init = {}) => {
+      assert(init.method === 'POST', 'Trae 9074 retry calls are POST')
+      if (url === 'https://api.trae.cn/trae/api/v2/ug/checkin_credits/status') {
+        return jsonResponse({ code: 0, checked_in: false, credits: 10, enable: true })
+      }
+      if (url === 'https://api.trae.cn/trae/api/v2/ug/checkin_credits/claim') {
+        busyClaimCount += 1
+        const device = String((init.headers && init.headers['x-device-id']) || '')
+        busyClaimDevices.push(device)
+        // First claim with the stable id is refused (9074); the rotated id succeeds.
+        return busyClaimCount === 1
+          ? jsonResponse({ code: 9074, message: 'current participants too many' })
+          : jsonResponse({ code: 0, message: 'ok' })
+      }
+      throw new Error('unexpected trae 9074 fetch: ' + url)
+    }
+
+    const busyRun = await runTraeCheckin({ dshHome: busyHome, fetchImpl: busyFetch })
+    assert(busyRun.ok === true, 'the 9074 retry sweep succeeds: ' + JSON.stringify(busyRun))
+    assert(busyRun.claimed === 1 && busyRun.failed === 0,
+      'the retry claims once and loses no account: ' + JSON.stringify({ c: busyRun.claimed, f: busyRun.failed }))
+    assert(busyClaimCount === 2, 'the claim is retried exactly once after 9074, got ' + busyClaimCount)
+    assert(busyClaimDevices.length === 2 && /^\d{16}$/.test(busyClaimDevices[0]) && /^\d{16}$/.test(busyClaimDevices[1]),
+      'both claims carry 16-digit numeric device ids: ' + JSON.stringify(busyClaimDevices))
+    assert(busyClaimDevices[0] !== busyClaimDevices[1],
+      'the retry uses a DIFFERENT x-device-id (no permanent 9074 deadlock): ' + JSON.stringify(busyClaimDevices))
+    ok('runTraeCheckin rotates x-device-id and recovers from a 9074 refusal')
+
     // -- f) getCheckinStatus summarises both channels for the same Beijing day --
     const status = getCheckinStatus({ dshHome: home })
     assert(status.ok === true && status.day === checkinDayBeijing(), 'the status is for today (Beijing)')
