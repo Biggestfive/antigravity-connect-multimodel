@@ -565,15 +565,25 @@ export function createWorkerDispatcher(deps = {}) {
     if (inp.autoFallback === false) return []
     const currentRoute = String(inp.route || '').trim().toLowerCase()
     const currentModel = inp.model ? String(inp.model).trim() : ''
+    // Strip only trailing date suffixes (-YYYY-MM-DD, -YYYYMMDD, -MMDD). Version-like
+    // suffixes such as -v4, -m4 or -1000 are part of the model identity and stay intact.
+    const DATE_SUFFIX_RE = /(?:-\d{4}-\d{2}-\d{2}|-\d{8}|-(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01]))$/
+    const normalizeModelBase = (id) => String(id == null ? '' : id).trim().toLowerCase().replace(DATE_SUFFIX_RE, '')
     const findEquivalent = (models, wanted) => {
       if (!wanted) return null
       const w = String(wanted).trim().toLowerCase()
       const exact = models.find((m) => String(m && m.id || '').toLowerCase() === w)
       if (exact) return exact
-      const group = MODEL_EQUIVALENCE_GROUPS.find((g) => g.some((x) => x.toLowerCase() === w))
+      const wn = normalizeModelBase(w)
+      const normalized = models.find((m) => normalizeModelBase(m && m.id) === wn)
+      if (normalized) return normalized
+      const group = MODEL_EQUIVALENCE_GROUPS.find((g) => g.some((x) => x.toLowerCase() === w || normalizeModelBase(x) === wn))
       if (!group) return null
-      const set = new Set(group.map((x) => x.toLowerCase()))
-      return models.find((m) => set.has(String(m && m.id || '').toLowerCase())) || null
+      const set = new Set(group.flatMap((x) => [x.toLowerCase(), normalizeModelBase(x)]))
+      return models.find((m) => {
+        const mid = String(m && m.id || '').trim().toLowerCase()
+        return set.has(mid) || set.has(normalizeModelBase(mid))
+      }) || null
     }
     const candidates = []
     let routes = []

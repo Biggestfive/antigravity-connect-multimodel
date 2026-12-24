@@ -394,6 +394,45 @@ async function dispatcherChecks() {
     JSON.stringify(strippedCandidate),
   )
 
+  // Auto-fallback model equivalence with date-suffixed model IDs.
+  const dateCatalog = [
+    { route: 'qwenwork', models: [{ id: 'deepseek-flash' }] },
+    { route: 'maas', models: [{ id: 'deepseek-v4.1-flash-1214' }] },
+    { route: 'glm', models: [{ id: 'glm-5.4-2026-12-14' }] },
+    { route: 'foo', models: [{ id: 'foo' }] },
+  ]
+  const { buildFallbackCandidates: buildDateCandidates } = makeDispatcher({ listRoutes: () => dateCatalog })
+  const flashBase = buildDateCandidates({ route: 'qwenwork', model: 'deepseek-v4.1-flash', autoFallback: true })
+  check(
+    flashBase.some((c) => c.route === 'maas' && c.model === 'deepseek-v4.1-flash-1214'),
+    '日期后缀等价：deepseek-v4.1-flash 命中 maas/deepseek-v4.1-flash-1214',
+    JSON.stringify(flashBase),
+  )
+  const flashAlias = buildDateCandidates({ route: 'qwenwork', model: 'deepseek-flash', autoFallback: true })
+  check(
+    flashAlias.some((c) => c.route === 'maas' && c.model === 'deepseek-v4.1-flash-1214'),
+    '等价组 + 日期后缀：deepseek-flash 命中 maas/deepseek-v4.1-flash-1214',
+    JSON.stringify(flashAlias),
+  )
+  const flashReverse = buildDateCandidates({ route: 'maas', model: 'deepseek-v4.1-flash-1214', autoFallback: true })
+  check(
+    flashReverse.some((c) => c.route === 'qwenwork' && c.model === 'deepseek-flash'),
+    '反向等价组匹配：deepseek-v4.1-flash-1214 命中 qwenwork/deepseek-flash',
+    JSON.stringify(flashReverse),
+  )
+  const glmDated = buildDateCandidates({ route: 'qwenwork', model: 'glm-5.4', autoFallback: true })
+  check(
+    glmDated.some((c) => c.route === 'glm' && c.model === 'glm-5.4-2026-12-14'),
+    '日期后缀等价：glm-5.4 命中 glm-5.4-2026-12-14',
+    JSON.stringify(glmDated),
+  )
+  const nonDateVersion = buildDateCandidates({ route: 'maas', model: 'foo-1000', autoFallback: true })
+  check(
+    nonDateVersion.length === 0,
+    '非日期版本号不误匹配：foo-1000 不命中 foo',
+    JSON.stringify(nonDateVersion),
+  )
+
   step('2c. runParallelTasks：失败子任务的顶层 error 摘要')
   const failing = makeDispatcher({
     runWorkerWithFallback: async (input) => (input.role === 'a'
