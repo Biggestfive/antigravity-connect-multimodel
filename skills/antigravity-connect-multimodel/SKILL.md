@@ -1,12 +1,12 @@
 ---
 name: antigravity-connect-multimodel
-description: 多模型决策-执行编排。主模型规划/审计/验收，通过 antigravity-connect-multimodel_multimodel MCP 按 2026.10–12 国产新模型能力边界与成本梯度，调度 WorkBuddy/QwenWork/Trae/Doubao 真实通道单兵或并发编码。写代码/改代码/修 bug/重构且用户未要求"自己改"时触发。
+description: 多模型决策-执行编排。主模型规划/审计/验收，通过 antigravity-connect-multimodel_multimodel MCP 按 2026.10–12 国产新模型能力边界与成本梯度，调度 WorkBuddy/QwenWork/Trae/Doubao 与用户已启用的第三方 API (custom-api) 通道单兵或并发编码。写代码/改代码/修 bug/重构且用户未要求"自己改"时触发。
 ---
 
 # MultiModel 2026.10–12 旗舰分工与极速编排（省 Token 版）
 
-> **零探测原则**：直接按 §2/§3 矩阵派单，**不要每次先调 `deepseek_models` 拉大段 JSON**（仅当用户问可用模型、选型报错或换冷门模型时查）；面板 JSON 勿在对话复述。
-> **额度红线**：只走下表列出的非官方通道（`workbuddy` / `qwenwork` / `trae` / `doubao`）；**非用户明确要求，禁止动用 `apikey` / `account` 官方付费额度**。下表未出现的 route/model 本机未启用，**严禁臆造 route 或 model id**。
+> **按需轻量探测**：不要每次派单都调 `deepseek_models` 拉大段 JSON；但**新会话首次派单前、选型报错或怀疑用户新增了第三方 API 时**，先调一次 `deepseek_models`，记住本机已启用的 `kind: "custom-api"` 通道与模型清单（后续直接复用，**勿在对话复述 JSON**）。
+> **额度红线**：允许自主调度所有非官方通道——包括内置连接器（`workbuddy` / `qwenwork` / `trae` / `doubao`）以及用户已启用的第三方 API（`kind: "custom-api"`）；**仅官方付费通道 `apikey` / `account` 未经用户明确要求禁止动用**。未在 `deepseek_models` 启用且未在下表列出的 route/model，**严禁臆造**。
 
 ## 1. MCP 工具速查（server: `antigravity-connect-multimodel_multimodel`）
 
@@ -39,6 +39,12 @@ description: 多模型决策-执行编排。主模型规划/审计/验收，通�
 | **蚂蚁 Ling-3.1-Flash**（10 月中旬开源 · 560B MoE / 25B 激活 · 7:1 混合线性注意力 · 1M） | `qwenwork/ling-3.1-flash`（x0.1, 1M, low/medium/high/xhigh） | — | 线性注意力 KV 显存开销极低，超长文档/日志/1M 长对话与工具调用吞吐极快，x0.1 极省 | 偏纯文本/代码/终端，**无原生视觉多模态** |
 | **字节豆包 2.1**（Pro / Turbo · 256k） | `doubao/5`（2.1 Pro） | `doubao/3`（2.1 Turbo） | 中文文档、方案撰写、独立中小模块；走豆包独立套餐池，不抢其他通道积分 | 256k 上限，不适合超大仓 |
 | **0 积分免费主力** | `workbuddy/hy4flash-free`（x0, 960k） | `qwenwork/flash`（x0, 1M） | 0 积分做单测、类型标注、格式化、只读检索与试错 | 复杂架构与疑难 Bug 必须升级 |
+
+### 第三方 API（`kind: "custom-api"`）自主选路规则（通用，不限通道名）
+
+- **同等看待，自主参与选型**：任何通过 `deepseek_models` 查到的已启用 `kind: "custom-api"` 通道，只要其模型 ID 与 §2 矩阵同类或同族（包括完全同名或带版本/日期后缀，如 `deepseek-v4.1-flash-*`、`minimax-m4`、`glm-5.4`、`qwen4-max`、`kimi-k3.1-pro`、`ling-3.1-flash` 等），都应按所属模型家族的能力边界与 §2 同等纳入自主选型，**不要只盯着 4 个内置连接器**。
+- **优先考虑分流的场景**：① 并发派单（`multimodel_parallel`）需要跨通道分散压力、避免同通道抢池/限流时；② 内置连接器近期频繁出现 `stall_timeout` / `hard_timeout` / `max_tool_calls` / 限流 / 额度不足时；③ `custom-api` 中有内置连接器未启用或版本更新的同族模型时。
+- **安全边界**：`custom-api` 仍须遵守“只选用户已启用的模型”原则；新发现的未知冷门模型仅在明确匹配任务或用户点名时选用，不盲目调用非代码类模型（如 TTS / 生图 / 专用决策小模型）。
 
 ### 三档派单决策树（先判规模与成本，再选模型）
 
