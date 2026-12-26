@@ -65,6 +65,7 @@ PanelModules.define('init', [
   var refreshMgrRowStates = ms.refreshMgrRowStates;
   var renderMgrList = ms.renderMgrList;
   var saveManagedModels = ms.saveManagedModels;
+  var refreshManagedModels = ms.refreshManagedModels;
   var customApi = ctx['custom-api'];
   var openCustomForm = customApi.openCustomForm;
   var closeCustomForm = customApi.closeCustomForm;
@@ -201,6 +202,7 @@ PanelModules.define('init', [
     refreshMgrRowStates();
   });
   $('mgrSaveBtn').addEventListener('click', saveManagedModels);
+  if ($('mgrRefreshBtn')) $('mgrRefreshBtn').addEventListener('click', refreshManagedModels);
   $('mgrAddBtn').addEventListener('click', addMgrManualModel);
   $('mgrAddInput').addEventListener('keydown', function (e) {
     if (e.key !== 'Enter') return;

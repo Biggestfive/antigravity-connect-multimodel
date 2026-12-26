@@ -175,6 +175,139 @@ export function createToolRouter(deps = {}) {
   }
 
   /**
+   * Refresh the model catalog of one route according to its channel type:
+   * - custom-api: rescan the upstream /models endpoint and merge the result into the saved
+   *   provider. User-added models are preserved, newly discovered models are appended and are
+   *   NOT auto-enabled (avoiding accidental TTS/image models), and the stored API key is kept.
+   * - workbuddy / trae (route yml backed by the model manager): sync the desktop route catalog.
+   * - other channels (defaultModels channels and official apikey/account routes): reload the local
+   *   channels.json route list and report the current catalog.
+   */
+  async function refreshRouteModels(route) {
+    const key = String(route || '').trim().toLowerCase()
+    if (!key) throw new Error('route is required')
+    const meta = listRoutes().find((r) => String(r.route || '').toLowerCase() === key)
+    if (!meta) throw new Error(`unknown route: ${key}`)
+
+    if (meta.kind === 'custom-api') {
+      const scanned = await scanCustomProvider({ route: key })
+      const existing = listCustomProviders().find((p) => p.route === key)
+      if (!existing) throw new Error(`custom provider '${key}' not found`)
+      const existingModels = Array.isArray(existing.models) ? existing.models : []
+      const scannedModels = Array.isArray(scanned && scanned.models) ? scanned.models : []
+      const existingIds = new Set(existingModels.map((m) => String((m && m.id) || '')).filter(Boolean))
+      const scanById = new Map()
+      for (const m of scannedModels) {
+        const id = String((m && m.id) || '')
+        if (id) scanById.set(id, m)
+      }
+      // Refresh metadata of existing models from the scan while keeping their enabled state.
+      const mergedModels = existingModels.map((m) => {
+        const id = String((m && m.id) || '')
+        const fresh = scanById.get(id)
+        if (!fresh) return { ...m }
+        return {
+          ...m,
+          ...fresh,
+          ...(m && m.enabled !== undefined ? { enabled: m.enabled } : {}),
+        }
+      })
+      const addedModels = []
+      for (const [id, m] of scanById) {
+        if (existingIds.has(id)) continue
+        existingIds.add(id)
+        addedModels.push(id)
+        mergedModels.push({ ...m })
+      }
+      let enabledModelIds = Array.isArray(existing.enabledModelIds) ? [...existing.enabledModelIds] : []
+      if (!enabledModelIds.length && mergedModels.length) enabledModelIds = [String(mergedModels[0].id)]
+      const saved = saveCustomProvider({
+        route: key,
+        displayName: existing.displayName,
+        api: existing.api,
+        baseURL: existing.baseURL,
+        models: mergedModels,
+        enabledModelIds,
+        modelSettings: existing.modelSettings,
+      })
+      return {
+        ok: true,
+        route: key,
+        source: 'custom_api_scan',
+        refreshed: true,
+        scannedCount: scannedModels.length,
+        addedModels,
+        addedCount: addedModels.length,
+        removedCount: 0,
+        totalCatalog: mergedModels.length,
+        models: (saved && saved.catalog && saved.catalog.models) || mergedModels,
+        catalog: (saved && saved.catalog) || null,
+        routes: (saved && saved.routes) || listRoutes(),
+      }
+    }
+
+    if (meta.supportsModelManager && meta.modelManagerMode !== 'defaultModels') {
+      let beforeIds = new Set()
+      try {
+        const before = getRouteCatalog(key)
+        beforeIds = new Set(
+          (Array.isArray(before && before.models) ? before.models : [])
+            .map((m) => String((m && m.id) || ''))
+            .filter(Boolean),
+        )
+      } catch {
+        beforeIds = new Set()
+      }
+      const sync = await runSyncRoutes({ dryRun: false, discover: false })
+      const catalog = getRouteCatalog(key)
+      const newModels = Array.isArray(catalog && catalog.models) ? catalog.models : []
+      const newIds = new Set(newModels.map((m) => String((m && m.id) || '')).filter(Boolean))
+      const addedModels = [...newIds].filter((id) => !beforeIds.has(id))
+      let removedCount = 0
+      for (const id of beforeIds) {
+        if (!newIds.has(id)) removedCount += 1
+      }
+      return {
+        ok: true,
+        route: key,
+        source: 'sync_routes',
+        refreshed: true,
+        syncOk: !!(sync && sync.ok),
+        addedModels,
+        addedCount: addedModels.length,
+        removedCount,
+        totalCatalog: newModels.length,
+        models: newModels,
+        catalog,
+        routes: listRoutes(),
+      }
+    }
+
+    const routes = listRoutes()
+    let catalog = null
+    let models = []
+    if (meta.supportsModelManager) {
+      catalog = getRouteCatalog(key)
+      models = Array.isArray(catalog && catalog.models) ? catalog.models : []
+    } else {
+      models = (Array.isArray(meta.models) ? meta.models : []).map((m) => ({ ...m, enabled: true }))
+    }
+    return {
+      ok: true,
+      route: key,
+      source: 'channels.json',
+      refreshed: false,
+      addedModels: [],
+      addedCount: 0,
+      removedCount: 0,
+      totalCatalog: models.length,
+      models,
+      catalog: catalog || null,
+      routes,
+    }
+  }
+
+  /**
    * Best-of-N pre-flight gate. Returns the rejection message, or null when the batch may run.
    *
    * 1. A race needs an objective referee: without any verifyCmd nothing can decide which branch won.
@@ -330,9 +463,14 @@ export function createToolRouter(deps = {}) {
     }
     if (name === 'deepseek_manage_models') {
       try {
-        const res = args.action === 'set'
-          ? setRouteEnabledModels(args.route, args.enabledModelIds, args.modelSettings)
-          : getRouteCatalog(args.route)
+        let res
+        if (args.action === 'refresh') {
+          res = await refreshRouteModels(args.route)
+        } else if (args.action === 'set') {
+          res = setRouteEnabledModels(args.route, args.enabledModelIds, args.modelSettings)
+        } else {
+          res = getRouteCatalog(args.route)
+        }
         return {
           content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
           structuredContent: res,
@@ -595,6 +733,18 @@ export function createToolRouter(deps = {}) {
       if (action === 'manageModelsSet') {
         try {
           const res = setRouteEnabledModels(args.route, args.enabledModelIds, args.modelSettings)
+          return {
+            content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
+            structuredContent: res,
+            isError: false,
+          }
+        } catch (err) {
+          return { content: [{ type: 'text', text: String(err && err.message || err) }], isError: true }
+        }
+      }
+      if (action === 'manageModelsRefresh') {
+        try {
+          const res = await refreshRouteModels(args.route)
           return {
             content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
             structuredContent: res,

@@ -1291,6 +1291,7 @@ body { margin: 0; overflow: hidden; }
           <div class="card-hd">
             <h2 class="card-title">模型目录</h2>
             <span class="sp"></span>
+            <button class="btn btn--xs" type="button" id="mgrRefreshBtn" title="刷新当前通道的模型型号">刷新模型</button>
             <span class="section-count" id="mgrCount">已启用 0 / 0</span>
           </div>
           <div class="card-bd">
@@ -5379,13 +5380,19 @@ PanelModules.define('manage-tools', ['state-bridge', 'dispatch'], function (ctx)
   async function callManageModelsTool(payload) {
     var p = payload || {};
     var isSet = p.action === 'set';
+    // refresh 会联网重扫通道的模型型号（custom-api 走 /models 扫描，DSH 通道走路由同步），
+    // 比纯本地读目录慢得多，因此单独放宽超时；list / set 保持原有的 15s。
+    var isRefresh = p.action === 'refresh';
+    var timeoutMs = isRefresh ? 45000 : 15000;
     var ids = Array.isArray(p.enabledModelIds) ? p.enabledModelIds : [];
     var settings = (p.modelSettings && typeof p.modelSettings === 'object') ? p.modelSettings : null;
     var primaryErr = null;
     try {
-      var args = isSet ? { action: 'set', route: p.route, enabledModelIds: ids } : { action: 'list', route: p.route };
+      var args = isSet
+        ? { action: 'set', route: p.route, enabledModelIds: ids }
+        : (isRefresh ? { action: 'refresh', route: p.route } : { action: 'list', route: p.route });
       if (isSet && settings) args.modelSettings = settings;
-      var sc = await callServerTool('deepseek_manage_models', args, 15000);
+      var sc = await callServerTool('deepseek_manage_models', args, timeoutMs);
       var res = normalizeManageResult(sc);
       if (res.ok) return res;
       primaryErr = new Error(res.error || '模型目录操作失败');
@@ -5395,9 +5402,9 @@ PanelModules.define('manage-tools', ['state-bridge', 'dispatch'], function (ctx)
     try {
       var args2 = isSet
         ? { action: 'manageModelsSet', route: p.route, enabledModelIds: ids }
-        : { action: 'manageModelsList', route: p.route };
+        : (isRefresh ? { action: 'manageModelsRefresh', route: p.route } : { action: 'manageModelsList', route: p.route });
       if (isSet && settings) args2.modelSettings = settings;
-      var sc2 = await callServerTool('neon_dsh_state', args2, 15000);
+      var sc2 = await callServerTool('neon_dsh_state', args2, timeoutMs);
       var res2 = normalizeManageResult(sc2);
       if (res2.ok) return res2;
       throw new Error(res2.error || '模型目录操作失败');
@@ -5641,6 +5648,82 @@ PanelModules.define('model-settings', ['state-bridge', 'dispatch', 'manage-tools
     syncMgrCustomUi();
   }
 
+  // 刷新当前通道的模型型号：让后端重新扫描 / 同步一次目录，再用返回的 catalog 就地重建列表。
+  // 固定模型通道同样允许点击（后端会回落到重载本地 channels.json 目录）。
+  async function refreshManagedModels() {
+    if (!state.mgrRoute) return;
+    var route = state.mgrRoute;
+    var btn = $('mgrRefreshBtn');
+    if (btn) {
+      btn.disabled = true;
+      btn.setAttribute('aria-busy', 'true');
+      btn.textContent = '刷新中…';
+    }
+    try {
+      var sc = await callManageModelsTool({ action: 'refresh', route: route });
+      if (Array.isArray(sc.routes)) services.call('setRoutes', sc.routes);
+      // 刷新期间可能已切到别的通道，丢弃过期响应，避免覆盖当前 UI
+      if (route !== state.mgrRoute) return;
+
+      var catalogModels = (sc.catalog && Array.isArray(sc.catalog.models)) ? sc.catalog.models : null;
+      var custom = isCustomRoute(route);
+      var r = routeById(route);
+      var supported = !!(r && r.supportsModelManager);
+      if (catalogModels && (supported || custom)) {
+        state.mgrSupported = true;
+        state.mgrRows = {};
+        state.mgrModels = catalogModels;
+        state.mgrSelected = {};
+        state.mgrInitial = {};
+        state.mgrSettings = {};
+        state.mgrInitialSettings = {};
+        state.mgrModels.forEach(function (m) {
+          state.mgrSelected[m.id] = !!m.enabled;
+          state.mgrInitial[m.id] = !!m.enabled;
+          var initCtx = pickInitialContextWindow(m);
+          var initEff = pickInitialEffort(m);
+          state.mgrSettings[m.id] = { contextWindow: initCtx, thinkingEffort: initEff };
+          state.mgrInitialSettings[m.id] = { contextWindow: initCtx, thinkingEffort: initEff };
+        });
+        $('mgrAllBtn').disabled = false;
+        $('mgrInvertBtn').disabled = false;
+        $('mgrSaveBtn').disabled = false;
+        // custom-api 的通道元信息（baseURL / 已启用模型）可能被后端改写，下次按最新重拉
+        if (custom) state.customProvidersLoaded = false;
+        syncMgrCustomUi();
+        renderMgrList();
+      } else {
+        // 后端未回传可用 catalog：退回常规加载（固定模型通道会显示友好提示）
+        await loadManagedModels(route);
+      }
+
+      var total = catalogModels ? catalogModels.length : state.mgrModels.length;
+      if (typeof sc.totalCatalog === 'number') total = sc.totalCatalog;
+      else if (typeof sc.total === 'number') total = sc.total;
+      var addedCount = typeof sc.addedCount === 'number' ? sc.addedCount : 0;
+      var source = sc.source;
+      var text;
+      if (source === 'custom_api_scan') {
+        text = '已刷新 ' + route + '：共 ' + total + ' 个模型';
+        if (addedCount > 0) text += '（新增 ' + addedCount + ' 个，默认未启用）';
+      } else if (source === 'sync_routes') {
+        text = '已同步 ' + route + ' 模型目录：共 ' + total + ' 个';
+        if (addedCount > 0) text += '（新增 ' + addedCount + ' 个）';
+      } else {
+        text = '已重载 ' + route + ' 本地模型目录：共 ' + total + ' 个';
+      }
+      showToast(text, 'ok');
+    } catch (err) {
+      showToast('刷新模型失败：' + ((err && err.message) || String(err)), 'err');
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.removeAttribute('aria-busy');
+        btn.textContent = '刷新模型';
+      }
+    }
+  }
+
   async function loadManagedModels(route) {
     var r = routeById(route);
     var custom = !!(r && r.kind === 'custom-api');
@@ -5880,6 +5963,7 @@ PanelModules.define('model-settings', ['state-bridge', 'dispatch', 'manage-tools
     refreshMgrRowStates: refreshMgrRowStates,
     toggleMgrModel: toggleMgrModel,
     setMgrUnavailable: setMgrUnavailable,
+    refreshManagedModels: refreshManagedModels,
     loadManagedModels: loadManagedModels,
     buildMiniField: buildMiniField,
     bindMiniSelect: bindMiniSelect,
@@ -8040,6 +8124,7 @@ PanelModules.define('init', [
   var refreshMgrRowStates = ms.refreshMgrRowStates;
   var renderMgrList = ms.renderMgrList;
   var saveManagedModels = ms.saveManagedModels;
+  var refreshManagedModels = ms.refreshManagedModels;
   var customApi = ctx['custom-api'];
   var openCustomForm = customApi.openCustomForm;
   var closeCustomForm = customApi.closeCustomForm;
@@ -8176,6 +8261,7 @@ PanelModules.define('init', [
     refreshMgrRowStates();
   });
   $('mgrSaveBtn').addEventListener('click', saveManagedModels);
+  if ($('mgrRefreshBtn')) $('mgrRefreshBtn').addEventListener('click', refreshManagedModels);
   $('mgrAddBtn').addEventListener('click', addMgrManualModel);
   $('mgrAddInput').addEventListener('keydown', function (e) {
     if (e.key !== 'Enter') return;

@@ -609,13 +609,19 @@ PanelModules.define('manage-tools', ['state-bridge', 'dispatch'], function (ctx)
   async function callManageModelsTool(payload) {
     var p = payload || {};
     var isSet = p.action === 'set';
+    // refresh 会联网重扫通道的模型型号（custom-api 走 /models 扫描，DSH 通道走路由同步），
+    // 比纯本地读目录慢得多，因此单独放宽超时；list / set 保持原有的 15s。
+    var isRefresh = p.action === 'refresh';
+    var timeoutMs = isRefresh ? 45000 : 15000;
     var ids = Array.isArray(p.enabledModelIds) ? p.enabledModelIds : [];
     var settings = (p.modelSettings && typeof p.modelSettings === 'object') ? p.modelSettings : null;
     var primaryErr = null;
     try {
-      var args = isSet ? { action: 'set', route: p.route, enabledModelIds: ids } : { action: 'list', route: p.route };
+      var args = isSet
+        ? { action: 'set', route: p.route, enabledModelIds: ids }
+        : (isRefresh ? { action: 'refresh', route: p.route } : { action: 'list', route: p.route });
       if (isSet && settings) args.modelSettings = settings;
-      var sc = await callServerTool('deepseek_manage_models', args, 15000);
+      var sc = await callServerTool('deepseek_manage_models', args, timeoutMs);
       var res = normalizeManageResult(sc);
       if (res.ok) return res;
       primaryErr = new Error(res.error || '模型目录操作失败');
@@ -625,9 +631,9 @@ PanelModules.define('manage-tools', ['state-bridge', 'dispatch'], function (ctx)
     try {
       var args2 = isSet
         ? { action: 'manageModelsSet', route: p.route, enabledModelIds: ids }
-        : { action: 'manageModelsList', route: p.route };
+        : (isRefresh ? { action: 'manageModelsRefresh', route: p.route } : { action: 'manageModelsList', route: p.route });
       if (isSet && settings) args2.modelSettings = settings;
-      var sc2 = await callServerTool('neon_dsh_state', args2, 15000);
+      var sc2 = await callServerTool('neon_dsh_state', args2, timeoutMs);
       var res2 = normalizeManageResult(sc2);
       if (res2.ok) return res2;
       throw new Error(res2.error || '模型目录操作失败');
