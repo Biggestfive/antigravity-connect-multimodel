@@ -69,6 +69,9 @@ export function createToolRouter(deps = {}) {
     checkConnectors,
     updateConnectors,
     runSyncRoutes,
+    // 直连连接器刷新模型目录（src/routes/connector-catalog-refresh.mjs，经 server.mjs 注入）。
+    // 可选依赖：旧宿主未传入时 refreshRouteModels 照旧走本地同步 / channels.json 重载。
+    refreshConnectorModels,
     listCustomProviders,
     scanCustomProvider,
     saveCustomProvider,
@@ -179,9 +182,12 @@ export function createToolRouter(deps = {}) {
    * - custom-api: rescan the upstream /models endpoint and merge the result into the saved
    *   provider. User-added models are preserved, newly discovered models are appended and are
    *   NOT auto-enabled (avoiding accidental TTS/image models), and the stored API key is kept.
-   * - workbuddy / trae (route yml backed by the model manager): sync the desktop route catalog.
-   * - other channels (defaultModels channels and official apikey/account routes): reload the local
-   *   channels.json route list and report the current catalog.
+   * - workbuddy / trae (route yml backed by the model manager): first ask the connector itself for
+   *   its latest catalog (source: 'connector_live'); when that misses, fall back to syncing the
+   *   desktop route catalog and report `liveError`.
+   * - other channels (defaultModels channels and official apikey/account routes): qwenwork also
+   *   tries the live connector first, otherwise reload the local channels.json route list and
+   *   report the current catalog.
    */
   async function refreshRouteModels(route) {
     const key = String(route || '').trim().toLowerCase()
@@ -247,6 +253,25 @@ export function createToolRouter(deps = {}) {
     }
 
     if (meta.supportsModelManager && meta.modelManagerMode !== 'defaultModels') {
+      // 直连优先：连接器自己报的目录才是最新的；命中即写回 routes/<route>.yml 并直接读回目录。
+      const live = typeof refreshConnectorModels === 'function' ? await refreshConnectorModels(key) : null
+      if (live && live.ok) {
+        const catalog = getRouteCatalog(key)
+        const liveModels = (catalog && catalog.models) || []
+        return {
+          ok: true,
+          route: key,
+          source: 'connector_live',
+          refreshed: true,
+          addedModels: live.addedModels || [],
+          addedCount: live.addedCount || 0,
+          removedCount: live.removedCount || 0,
+          totalCatalog: liveModels.length,
+          models: liveModels,
+          catalog,
+          routes: listRoutes(),
+        }
+      }
       let beforeIds = new Set()
       try {
         const before = getRouteCatalog(key)
@@ -280,6 +305,31 @@ export function createToolRouter(deps = {}) {
         models: newModels,
         catalog,
         routes: listRoutes(),
+        liveError: (live && live.error) || null,
+      }
+    }
+
+    // QwenWork 等固定目录通道同样可以直连连接器取最新目录；未命中则照旧重载本地 channels.json。
+    let live = null
+    if (key === 'qwenwork' && typeof refreshConnectorModels === 'function') {
+      live = await refreshConnectorModels(key)
+      if (live && live.ok) {
+        const routes = listRoutes()
+        const catalog = getRouteCatalog(key)
+        const liveModels = (catalog && catalog.models) || []
+        return {
+          ok: true,
+          route: key,
+          source: 'connector_live',
+          refreshed: true,
+          addedModels: live.addedModels || [],
+          addedCount: live.addedCount || 0,
+          removedCount: live.removedCount || 0,
+          totalCatalog: liveModels.length,
+          models: liveModels,
+          catalog,
+          routes,
+        }
       }
     }
 
@@ -304,6 +354,7 @@ export function createToolRouter(deps = {}) {
       models,
       catalog: catalog || null,
       routes,
+      liveError: (live && live.error) || null,
     }
   }
 

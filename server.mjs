@@ -91,6 +91,11 @@ import { createTools } from './src/mcp/tools-schema.mjs'
 // (src/routes/model-manager.mjs). Both are factories fed with the server-scope state below.
 import { createQuotaProviders } from './src/quota/providers.mjs'
 import { createRouteModelManager } from './src/routes/model-manager.mjs'
+// 直连连接器刷新模型目录（src/routes/connector-catalog-refresh.mjs）与路由文件写原语
+// （src/routes/route-store.mjs）：tool-router 的 refreshRouteModels 通过 refreshConnectorModels
+// 回调优先向连接器自身拉取最新模型目录，失败时才回退到本地同步 / channels.json 重载。
+import { refreshConnectorCatalog } from './src/routes/connector-catalog-refresh.mjs'
+import { withRoutesLockSync, writeTextAtomic } from './src/routes/route-store.mjs'
 // The three remaining heavy subsystems, each a factory fed with the server-scope state below:
 //   src/accounts/account-manager.mjs  - connector accounts, native sign-in, rotation, check-in
 //   src/routes/connector-updater.mjs  - connector version check / update + sync routes
@@ -2174,6 +2179,23 @@ const { callTool } = createToolRouter({
   checkConnectors,
   updateConnectors,
   runSyncRoutes,
+  // 直连连接器拉取最新模型目录（可选依赖：旧宿主未接线时 tool-router 会安全跳过）。
+  refreshConnectorModels: (route) => refreshConnectorCatalog(route, {
+    dshHome: effectiveDshHome(),
+    routesDir: ROUTES_DIR,
+    channelsFile: CHANNELS_FILE,
+    yaml: loadYaml(),
+    routeFile: path.join(ROUTES_DIR, `${String(route || '').trim().toLowerCase()}.yml`),
+    pluginRoot: __dirname,
+    findRouteEntryAst,
+    withRoutesLockSync,
+    writeTextAtomic,
+    // 这三个通道文件读写助手由 model-manager 工厂持有（同 CUSTOM_PROVIDER_STORE 的转发写法），
+    // server.mjs 顶层没有同名标识符，这里按请求时转发。
+    backupRoutesFile: (...args) => ROUTE_MODEL_MANAGER.backupRoutesFile(...args),
+    readChannelsDocRaw: (...args) => ROUTE_MODEL_MANAGER.readChannelsDocRaw(...args),
+    writeChannelsFileAtomic: (...args) => ROUTE_MODEL_MANAGER.writeChannelsFileAtomic(...args),
+  }),
   listCustomProviders,
   scanCustomProvider,
   saveCustomProvider,

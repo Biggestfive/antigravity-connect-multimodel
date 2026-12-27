@@ -5706,11 +5706,18 @@ PanelModules.define('model-settings', ['state-bridge', 'dispatch', 'manage-tools
       if (source === 'custom_api_scan') {
         text = '已刷新 ' + route + '：共 ' + total + ' 个模型';
         if (addedCount > 0) text += '（新增 ' + addedCount + ' 个，默认未启用）';
+      } else if (source === 'connector_live') {
+        text = '已直连 ' + route + ' 拉取最新模型：共 ' + total + ' 个';
+        if (addedCount > 0) text += '（新增 ' + addedCount + ' 个，默认未启用）';
       } else if (source === 'sync_routes') {
         text = '已同步 ' + route + ' 模型目录：共 ' + total + ' 个';
         if (addedCount > 0) text += '（新增 ' + addedCount + ' 个）';
       } else {
         text = '已重载 ' + route + ' 本地模型目录：共 ' + total + ' 个';
+      }
+      // 直连未命中、后端已回退本地目录时明确告知，避免把旧目录当成最新结果。
+      if (source !== 'connector_live' && source !== 'custom_api_scan' && sc.liveError) {
+        text += '（直连未命中，已回退本地）';
       }
       showToast(text, 'ok');
     } catch (err) {
