@@ -30,6 +30,7 @@ description: 多模型决策-执行编排。主模型规划/审计/验收，通�
 | 模型（发布 · 定位） | 首选真实通道（倍率 / 上下文 / 档位） | 备选真实通道 | 长板 | 短板与避坑 |
 | :--- | :--- | :--- | :--- | :--- |
 | **DeepSeek-V4.1-Flash**（12.14 升级 1214，10.17 迭代 · 后端/终端主力） | `qwenwork/deepseek-flash`（x0.1, 1M, low/high/max） | `trae/deepseek-v4.1-flash`（x0.06, 350k, low/high/xhigh）<br>`workbuddy/deepseek-v4.1-flash`（x0.11, 1M, low/high/max） | 并行工具调用大幅压缩往返轮次，Terminal-Bench / Computer Use 极强，性价比最高 | 精细 UI 审美不如 M4；`trae` 仅 350k，长程多轮别用 |
+| **Kimi-K3.2-Flash**（与 DeepSeek-Flash 同定位，能力更强） | `workbuddy/kimi-k3.2-flash`（x0.1, low/medium/high/xhigh/max, 视觉） | — | 与 `deepseek-flash` 同属低倍率日常高频主力档，但综合能力更强，且支持图片多模态与工具调用 | 无备选内置通道；超长整仓深水区仍可升级 `kimi-k3.1-pro` |
 | **MiniMax M4**（12.03 · 2.74T MoE / 66B 激活 · 前端 UI + 原生多模态） | `workbuddy/minimax-m4`（x0.35, 1M, low/medium/high/xhigh/max） | `trae/minimax-m4`（x0.37, 350k）<br>`qwenwork/minimax-m4`（x0.64, 500k）<br>`trae/minimax-m4-highspeed`（x0.75, 350k，高速版） | 前端审美与工程落地、原生多模态、3D/游戏/长程编程，价格比同类旗舰低 30–70% | 极端复杂多端架构规划略逊于 K3.1 / GLM-5.4 |
 | **阶跃 Step-5**（12.01 正式版 · 600B MoE / 27B 激活 · 1M） | `qwenwork/step-5`（x0.7, 1M, low/medium/high） | —（`workbuddy` 未启用 step-5，勿写） | 输出 Token 剪枝省 53%，干活利索，复杂软件工程 + 交互渲染强 | 极端长程偶发边缘细节粗糙；牌价 7元/20元 per MTok，x0.7 不算极低 |
 | **智谱 GLM-5.4**（11.23 · 750B Loop Transformer 循环推演 · 原生视觉） | `qwenwork/glm-5.4`（x1.2, 1M, low/high/max） | —（`workbuddy` 未启用 glm-5.4，勿写） | Loop Transformer 反复自纠错，代码与安全审计、泛 Coding、截图视觉对齐最强 | x1.2 倍率偏高 + 高强度思考耗时长，"大炮轰蚊子"式小改别用 |
@@ -42,14 +43,14 @@ description: 多模型决策-执行编排。主模型规划/审计/验收，通�
 
 ### 第三方 API（`kind: "custom-api"`）自主选路规则（通用，不限通道名）
 
-- **同等看待，自主参与选型**：任何通过 `deepseek_models` 查到的已启用 `kind: "custom-api"` 通道，只要其模型 ID 与 §2 矩阵同类或同族（包括完全同名或带版本/日期后缀，如 `deepseek-v4.1-flash-*`、`minimax-m4`、`glm-5.4`、`qwen4-max`、`kimi-k3.1-pro`、`ling-3.1-flash` 等），都应按所属模型家族的能力边界与 §2 同等纳入自主选型，**不要只盯着 4 个内置连接器**。
+- **同等看待，自主参与选型**：任何通过 `deepseek_models` 查到的已启用 `kind: "custom-api"` 通道，只要其模型 ID 与 §2 矩阵同类或同族（包括完全同名或带版本/日期后缀，如 `deepseek-v4.1-flash-*`、`kimi-k3.2-flash`、`minimax-m4`、`glm-5.4`、`qwen4-max`、`kimi-k3.1-pro`、`ling-3.1-flash` 等），都应按所属模型家族的能力边界与 §2 同等纳入自主选型，**不要只盯着 4 个内置连接器**。
 - **优先考虑分流的场景**：① 并发派单（`multimodel_parallel`）需要跨通道分散压力、避免同通道抢池/限流时；② 内置连接器近期频繁出现 `stall_timeout` / `hard_timeout` / `max_tool_calls` / 限流 / 额度不足时；③ `custom-api` 中有内置连接器未启用或版本更新的同族模型时。
 - **安全边界**：`custom-api` 仍须遵守“只选用户已启用的模型”原则；新发现的未知冷门模型仅在明确匹配任务或用户点名时选用，不盲目调用非代码类模型（如 TTS / 生图 / 专用决策小模型）。
 
 ### 三档派单决策树（先判规模与成本，再选模型）
 
 1. **T0 · 0 积分快活**（新增/补单测、类型标注、格式化、批量重命名、只读探索与日志归纳，且失败可重来）：`workbuddy/hy4flash-free`（`high`）或 `qwenwork/flash`；产物验收不过再升 T1。
-2. **T1 · x0.06–0.37 日常主力**（默认档，占全部派单 ~85%）：常规后端/终端改码 → `qwenwork/deepseek-flash`；前端 UI 审美与多文件落地 → `workbuddy/minimax-m4`；截图/视觉对齐的常规开发 → `workbuddy/hy4std`；超长文档/日志吞吐 → `qwenwork/ling-3.1-flash`；中文文档与独立小模块 → `doubao/5`；中小仓极速省钱 → `trae/deepseek-v4.1-flash`(x0.06)。
+2. **T1 · x0.06–0.37 日常主力**（默认档，占全部派单 ~85%）：常规后端/终端/Agent 改码 → `workbuddy/kimi-k3.2-flash`(x0.1，与 `deepseek-flash` 同定位但能力更强、支持视觉) 或 `qwenwork/deepseek-flash`(x0.1，1M 并行工具调用主力)；前端 UI 审美与多文件落地 → `workbuddy/minimax-m4`；截图/视觉对齐的常规开发 → `workbuddy/hy4std`；超长文档/日志吞吐 → `qwenwork/ling-3.1-flash`；中文文档与独立小模块 → `doubao/5`；中小仓极速省钱 → `trae/deepseek-v4.1-flash`(x0.06)。
 3. **T2 · x0.7–1.6 重型攻坚**（必须先说明理由，单次任务再贵也值）：高难重构 + 安全审计 → `qwenwork/glm-5.4`(`max`)；超长整仓深水区/跨文件重构 → `workbuddy/kimi-k3.1-pro`；复杂多端架构或重度视觉理解 → `qwenwork/qwen4-max`；复杂软工 + 交互渲染/状态机 → `qwenwork/step-5`。
 4. **判据**：改动 ≤2 文件且无审美/安全要求 → T0/T1；跨 3–10 文件、有 UI 或渲染 → T1（UI 用 M4）；跨仓/整仓、并发/安全/协议级 → T2。**不确定就先 T1 试一轮**，失败再升级，别一上来用 x1.6。
 
